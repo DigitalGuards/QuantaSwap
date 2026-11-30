@@ -444,3 +444,74 @@ describe("qualified QRL sends", () => {
     },
   );
 });
+
+describe("own lock and assign sender with the swap's own account", () => {
+  const OTHER_ETH = "0x2222222222222222222222222222222222222222";
+  const OTHER_QRL = `Q${"3".repeat(128)}`;
+
+  const qrlHandles = (own: string) => {
+    const qrlRequest = vi.fn(({ method }: { method: string }): Promise<unknown> => {
+      if (method === "qrl_chainId") return Promise.resolve(QRL_LEG.chainIdHex);
+      if (method === "qrl_getBlockByNumber")
+        return Promise.resolve({ number: "0x0", hash: QRL_LEG.genesisHash });
+      if (method === "qrl_sendTransaction") return Promise.resolve(`0x${"12".repeat(32)}`);
+      return Promise.reject(new Error("Unexpected wallet request"));
+    });
+    const handles: LegSenderHandles = {
+      browserProvider: null,
+      ensureSepolia: vi.fn(),
+      qrlAccount: QRL_ACCOUNT,
+      qrlTransport: null,
+      qrlRequest,
+      ownAccounts: { qrl: own },
+    };
+    return { handles, qrlRequest };
+  };
+
+  const ethHandles = (own: string) => {
+    const sendTransaction = vi.fn().mockResolvedValue({ wait: vi.fn() });
+    const signer = { getAddress: vi.fn().mockResolvedValue(ETH_ACCOUNT), sendTransaction };
+    const provider = new BrowserProvider({ request: vi.fn() });
+    provider.getSigner = vi.fn().mockResolvedValue(signer);
+    const handles: LegSenderHandles = {
+      browserProvider: provider,
+      ensureSepolia: vi.fn(),
+      qrlAccount: null,
+      qrlTransport: null,
+      qrlRequest: vi.fn(),
+      ownAccounts: { eth: own },
+    };
+    return { handles, sendTransaction };
+  };
+
+  it("refuses a QRL send from another account before it asks the wallet", async () => {
+    const { handles, qrlRequest } = qrlHandles(OTHER_QRL);
+    await expect(makeLegSender(handles)("qrl", DATA, 1n)).rejects.toThrow(
+      /This step needs the swap's QRL 2.0 account/,
+    );
+    expect(qrlRequest).not.toHaveBeenCalled();
+  });
+
+  it("sends from the swap's own QRL account", async () => {
+    vi.stubGlobal("fetch", settlementFetch());
+    const { handles, qrlRequest } = qrlHandles(QRL_ACCOUNT);
+    await makeLegSender(handles)("qrl", DATA, 1n);
+    expect(qrlRequest).toHaveBeenCalledWith(
+      expect.objectContaining({ method: "qrl_sendTransaction" }),
+    );
+  });
+
+  it("refuses an Ethereum send from another signer before it sends", async () => {
+    const { handles, sendTransaction } = ethHandles(OTHER_ETH);
+    await expect(makeLegSender(handles)("eth", DATA, 1n)).rejects.toThrow(
+      /This step needs the swap's Ethereum account/,
+    );
+    expect(sendTransaction).not.toHaveBeenCalled();
+  });
+
+  it("sends from the swap's own Ethereum signer", async () => {
+    const { handles, sendTransaction } = ethHandles(ETH_ACCOUNT);
+    await makeLegSender(handles)("eth", DATA, 1n);
+    expect(sendTransaction).toHaveBeenCalledTimes(1);
+  });
+});

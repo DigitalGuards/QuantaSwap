@@ -28,6 +28,7 @@ import {
   makePreflightedClaimSender,
   makeSettlementSender,
   sendEthTokenLock,
+  wrongAccountMessage,
 } from "@/lib/legSender";
 import { isQrlAddress } from "@/lib/qrlAddress";
 import {
@@ -391,8 +392,16 @@ export function SwapFlow({
   // Shared with the prelock post flow; see lib/legSender.ts for the
   // transport quirks (extension gas shape, approve targeting).
   const sendOnLeg = useMemo(
-    () => makeLegSender({ browserProvider, ensureSepolia, qrlAccount, qrlTransport, qrlRequest }),
-    [browserProvider, ensureSepolia, qrlRequest, qrlAccount, qrlTransport],
+    () =>
+      makeLegSender({
+        browserProvider,
+        ensureSepolia,
+        qrlAccount,
+        qrlTransport,
+        qrlRequest,
+        ownAccounts: machine ? { eth: machine.ownEth, qrl: machine.ownQrl } : undefined,
+      }),
+    [browserProvider, ensureSepolia, qrlRequest, qrlAccount, qrlTransport, machine],
   );
   const sendClaimOnLeg = useMemo(
     () =>
@@ -743,6 +752,7 @@ export function SwapFlow({
   // state. A read from before the last settlement proves nothing about it.
   const payoutsConfirmed =
     creditsRead && [iLeg, rLeg].every((leg) => creditReadOk.get(leg) === true);
+  const ownAccountOn = (leg: LegKey): string => (leg === "eth" ? ownEth : ownQrl);
   const connectedOn = (leg: LegKey): string | null => (leg === "eth" ? ethAccount : qrlAccount);
 
   // Own-step gate shared by the action button and the status line: every
@@ -783,6 +793,15 @@ export function SwapFlow({
     iState?.status === SwapStatus.Refunded || rState?.status === SwapStatus.Refunded;
   // The button's own terms: gate and canRun. The automatic start adds the
   // swap-level stops below and is never looser than the button.
+  // An own lock or assign is sent from the connected account of its leg, so
+  // that account has to be the swap's own. Claims stay open: claim() pays the
+  // recipient fixed in the escrow whoever sends it, and refund() pays the
+  // escrow's initiator whoever sends it.
+  const wrongAccountFor = (step: Pick<StepModel, "key" | "leg" | "own">): boolean => {
+    if (!step.own || !(step.key.startsWith("lock") || step.key.startsWith("assign"))) return false;
+    const connected = connectedOn(step.leg);
+    return connected !== null && !sameAddr(connected, ownAccountOn(step.leg));
+  };
   const stepRunnable = (step: Pick<StepModel, "key" | "canRun">): boolean =>
     step.canRun && !stepGated(step);
   const ownStepActionable = (step: StepModel): boolean =>
@@ -935,8 +954,6 @@ export function SwapFlow({
     (iState === undefined || nowS < iState.timeout) &&
     claimStepIdx >= 0 &&
     steps[claimStepIdx]?.done === false;
-  const ownAccountOn = (leg: LegKey): string => (leg === "eth" ? ownEth : ownQrl);
-
   const roleLabel =
     swap.role === "maker" ? "your order" : swap.role === "taker" ? "taken order" : "sandbox";
 
@@ -1204,10 +1221,20 @@ export function SwapFlow({
                               note={step.leg === "qrl" ? QRL_BLOCK_NOTE : undefined}
                             />
                           ) : null}
+                          {wrongAccountFor(step) ? (
+                            <p className="text-xs text-amber-400" data-testid="wrong-account-hint">
+                              {wrongAccountMessage(step.leg, ownAccountOn(step.leg))}
+                            </p>
+                          ) : null}
                           <Button
                             size="sm"
                             className="mt-1"
-                            disabled={!stepRunnable(step) || busy !== null || awaitingOwnTx(step)}
+                            disabled={
+                              !stepRunnable(step) ||
+                              busy !== null ||
+                              awaitingOwnTx(step) ||
+                              wrongAccountFor(step)
+                            }
                             onClick={view.action}
                           >
                             {busy === actionKey(step.key, step.leg)

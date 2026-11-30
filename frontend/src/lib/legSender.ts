@@ -8,6 +8,7 @@ import { requireHex } from "@/utils/guards";
 import type { BrowserProvider } from "ethers";
 import { ETH_LEG, QRL_LEG, type LegKey } from "../config";
 import {
+  shortAddr,
   allowanceOf,
   assertDeliveryGasPolicy,
   buildApproveData,
@@ -15,6 +16,7 @@ import {
   settlementGasLimit,
 } from "./htlc";
 import type { QrlTransport } from "../hooks/useQrlWallet";
+import { sameAddr } from "./swapMachine";
 import { assertQip55ExecutionReady } from "./qip55";
 import { assertQrlNetwork } from "./qrlNetwork";
 
@@ -25,7 +27,21 @@ export interface LegSenderHandles {
   /** Active QRL transport; the extension needs an explicit gas limit. */
   qrlTransport: QrlTransport | null;
   qrlRequest: (args: { method: string; params?: unknown[] }) => Promise<unknown>;
+  /** The swap's own account per leg. When set, the sender refuses to ask
+   *  the wallet while the account that would sign differs from it. */
+  ownAccounts?: Partial<Record<LegKey, string>> | undefined;
 }
+
+/** The one sentence shown on a step button and thrown by the sender when the
+ *  connected account is not the swap's own account for that leg. */
+export const wrongAccountMessage = (leg: LegKey, own: string): string =>
+  `This step needs the swap's ${leg === "eth" ? "Ethereum" : "QRL 2.0"} account ${shortAddr(own)}. Connect it to continue.`;
+
+const assertOwnAccount = (h: LegSenderHandles, leg: LegKey, actual: string | null): void => {
+  const own = h.ownAccounts?.[leg];
+  if (own === undefined || actual === null) return;
+  if (!sameAddr(actual, own)) throw new Error(wrongAccountMessage(leg, own));
+};
 
 /** Called with the transaction hash as soon as the wallet returns it, before
  *  the transaction confirms. Presentation only. */
@@ -127,11 +143,13 @@ export const makeLegSender =
       if (!h.browserProvider) throw new Error("Ethereum wallet not connected");
       await h.ensureSepolia();
       const signer = await h.browserProvider.getSigner();
+      if (h.ownAccounts?.eth !== undefined) assertOwnAccount(h, "eth", await signer.getAddress());
       const tx = await signer.sendTransaction({ to: ethTo, data, value: valueWei });
       reportSent(onSent, tx.hash);
       await tx.wait();
     } else {
       if (!h.qrlAccount) throw new Error("QRL wallet not connected");
+      assertOwnAccount(h, "qrl", h.qrlAccount);
       assertQip55ExecutionReady(h.qrlAccount, QRL_LEG.htlc);
       await assertQrlNetwork((method, params) => h.qrlRequest({ method, params }));
       let tx: Record<string, unknown> = {
