@@ -468,9 +468,9 @@ describe("own lock and assign sender with the swap's own account", () => {
     return { handles, qrlRequest };
   };
 
-  const ethHandles = (own: string) => {
+  const ethHandles = (own: string, signerAddress = ETH_ACCOUNT) => {
     const sendTransaction = vi.fn().mockResolvedValue({ wait: vi.fn() });
-    const signer = { getAddress: vi.fn().mockResolvedValue(ETH_ACCOUNT), sendTransaction };
+    const signer = { getAddress: vi.fn().mockResolvedValue(signerAddress), sendTransaction };
     const provider = new BrowserProvider({ request: vi.fn() });
     provider.getSigner = vi.fn().mockResolvedValue(signer);
     const handles: LegSenderHandles = {
@@ -513,5 +513,69 @@ describe("own lock and assign sender with the swap's own account", () => {
     const { handles, sendTransaction } = ethHandles(ETH_ACCOUNT);
     await makeLegSender(handles)("eth", DATA, 1n);
     expect(sendTransaction).toHaveBeenCalledTimes(1);
+  });
+
+  it("refuses a QRL send when the live account changed while the checks ran", async () => {
+    vi.stubGlobal("fetch", settlementFetch());
+    for (const transport of ["extension", "relay"] as const) {
+      let live: string | null = QRL_ACCOUNT;
+      const qrlRequest = vi.fn(({ method }: { method: string }): Promise<unknown> => {
+        // The wallet's account changes while the network checks are awaited.
+        live = OTHER_QRL;
+        if (method === "qrl_chainId") return Promise.resolve(QRL_LEG.chainIdHex);
+        if (method === "qrl_getBlockByNumber")
+          return Promise.resolve({ number: "0x0", hash: QRL_LEG.genesisHash });
+        return Promise.resolve(`0x${"12".repeat(32)}`);
+      });
+      const handles: LegSenderHandles = {
+        browserProvider: null,
+        ensureSepolia: vi.fn(),
+        qrlAccount: QRL_ACCOUNT,
+        qrlTransport: transport === "extension" ? "extension" : null,
+        qrlRequest,
+        ownAccounts: { qrl: QRL_ACCOUNT },
+        liveQrlAccount: () => live,
+      };
+      await expect(makeLegSender(handles)("qrl", DATA, 1n)).rejects.toThrow(
+        /This step needs the swap's QRL 2.0 account/,
+      );
+      expect(
+        qrlRequest.mock.calls.filter(([a]) => a.method === "qrl_sendTransaction"),
+      ).toHaveLength(0);
+    }
+  });
+
+  it("refuses a QRL send when the wallet disconnected before the send", async () => {
+    vi.stubGlobal("fetch", settlementFetch());
+    const { handles, qrlRequest } = qrlHandles(QRL_ACCOUNT);
+    await expect(
+      makeLegSender({ ...handles, liveQrlAccount: () => null })("qrl", DATA, 1n),
+    ).rejects.toThrow(/QRL wallet not connected/);
+    expect(qrlRequest.mock.calls.filter(([a]) => a.method === "qrl_sendTransaction")).toHaveLength(
+      0,
+    );
+  });
+
+  it("refuses the token approve of a lock from another signer", async () => {
+    const { handles, sendTransaction } = ethHandles(OTHER_ETH);
+    const token = `0x${"56".repeat(20)}`;
+    await expect(makeLegSender(handles)("eth", DATA, 0n, token)).rejects.toThrow(
+      /This step needs the swap's Ethereum account/,
+    );
+    expect(sendTransaction).not.toHaveBeenCalled();
+  });
+
+  it("accepts letter-case and address-form variants of the own account", async () => {
+    const checksummed = "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed";
+    const eth = ethHandles(checksummed.toLowerCase(), checksummed);
+    await makeLegSender(eth.handles)("eth", DATA, 1n);
+    expect(eth.sendTransaction).toHaveBeenCalledTimes(1);
+
+    vi.stubGlobal("fetch", settlementFetch());
+    const qrl = qrlHandles(`0x${"2".repeat(128)}`);
+    await makeLegSender(qrl.handles)("qrl", DATA, 1n);
+    expect(qrl.qrlRequest).toHaveBeenCalledWith(
+      expect.objectContaining({ method: "qrl_sendTransaction" }),
+    );
   });
 });

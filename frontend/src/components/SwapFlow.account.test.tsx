@@ -2,6 +2,7 @@
 // An own lock or assign needs the swap's own account on the leg it sends on.
 
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { BrowserProvider } from "ethers";
 import { MemoryRouter } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { LegState } from "@/lib/htlc";
@@ -26,6 +27,9 @@ const sender = { mode: "pending" };
 const sends: string[] = [];
 const dir: { v: "eth->qrl" | "qrl->eth" } = { v: "eth->qrl" };
 const unassigned = { v: false };
+/** On-chain initiator of the maker-funded ETH leg, when it differs from the record. */
+const chainInitiator: { eth: string | null } = { eth: null };
+const realSender = { v: false };
 
 vi.mock("@/lib/htlc", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/htlc")>();
@@ -38,7 +42,7 @@ vi.mock("@/lib/htlc", async (importOriginal) => {
       status,
       initiator: eth
         ? makerFunds
-          ? MAKER_ETH
+          ? (chainInitiator.eth ?? MAKER_ETH)
           : TAKER_ETH
         : makerFunds
           ? `0x${MAKER_QRL.slice(1)}`
@@ -91,8 +95,15 @@ vi.mock("@/lib/legSender", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/legSender")>();
   return {
     ...actual,
-    makeLegSender: () => (leg: string) => {
-      sends.push(leg);
+    makeLegSender: (handles: Parameters<typeof actual.makeLegSender>[0]) =>
+      realSender.v
+        ? actual.makeLegSender(handles)
+        : (leg: string) => {
+            sends.push(leg);
+            return result();
+          },
+    makeSettlementSender: () => (leg: string) => {
+      sends.push(`settle-${leg}`);
       return result();
     },
     makePreflightedClaimSender: () => (leg: string) => {
@@ -158,7 +169,11 @@ beforeEach(() => {
   legStatus.qrl = 0;
   sender.mode = "pending";
   dir.v = "eth->qrl";
+  legTimeoutIn.eth = 7200;
+  legTimeoutIn.qrl = 3600;
   unassigned.v = false;
+  chainInitiator.eth = null;
+  realSender.v = false;
   sends.length = 0;
   vi.spyOn(document, "hasFocus").mockImplementation(() => true);
   vi.spyOn(document, "visibilityState", "get").mockImplementation(() => "visible");
@@ -301,4 +316,145 @@ describe("an own step needs the swap's own account", () => {
       expect(sends).toEqual([sc.sentLeg]);
     });
   }
+});
+
+describe("what the guard leaves alone", () => {
+  it("keeps the lock enabled when only the other leg's account differs", async () => {
+    legStatus.eth = 1;
+    // Taker locks on QRL 2.0; the Ethereum account differs, the QRL one is the swap's own.
+    render(ui("taker", { eth: MAKER_ETH, qrl: TAKER_QRL }));
+    await tick(100);
+    const button = screen.getByRole("button", { name: /^Lock/ });
+    expect(button.hasAttribute("disabled")).toBe(false);
+    expect(screen.queryByTestId("wrong-account-hint")).toBeNull();
+    fireEvent.click(button);
+    await tick(0);
+    expect(sends).toEqual(["qrl"]);
+  });
+
+  it("keeps the claim enabled with a different account", async () => {
+    legStatus.eth = 1;
+    legStatus.qrl = 1;
+    render(ui("maker", { eth: MAKER_ETH, qrl: TAKER_QRL }));
+    await tick(100);
+    const button = screen.getByRole("button", { name: /^Claim/ });
+    expect(button.hasAttribute("disabled")).toBe(false);
+    fireEvent.click(button);
+    await tick(0);
+    expect(sends).toEqual(["claim-qrl"]);
+  });
+
+  it("keeps the refund enabled with a different account", async () => {
+    legStatus.eth = 1;
+    legTimeoutIn.eth = -100;
+    render(ui("maker", { eth: TAKER_ETH, qrl: MAKER_QRL }));
+    await tick(100);
+    const button = screen.getByRole("button", { name: /^Refund/ });
+    expect(button.hasAttribute("disabled")).toBe(false);
+    fireEvent.click(button);
+    await tick(0);
+    expect(sends).toEqual(["settle-eth"]);
+  });
+
+  it("keeps the release enabled with a different account", async () => {
+    legStatus.eth = 1;
+    unassigned.v = true;
+    render(ui("maker", { eth: TAKER_ETH, qrl: MAKER_QRL }, true));
+    await tick(100);
+    const button = screen.getByRole("button", { name: /^Release/ });
+    expect(button.hasAttribute("disabled")).toBe(false);
+    fireEvent.click(button);
+    await tick(0);
+    expect(sends).toEqual(["settle-eth"]);
+  });
+});
+
+describe("assign follows the escrow's on-chain initiator", () => {
+  const prepare = () => {
+    legStatus.eth = 1;
+    unassigned.v = true;
+    // The record says MAKER_ETH, the escrow was locked by TAKER_ETH.
+    chainInitiator.eth = TAKER_ETH;
+  };
+
+  it("enables assign for the initiator and sends it", async () => {
+    prepare();
+    render(ui("maker", { eth: TAKER_ETH, qrl: MAKER_QRL }, true));
+    await tick(100);
+    const button = screen.getByRole("button", { name: /^Assign/ });
+    expect(button.hasAttribute("disabled")).toBe(false);
+    expect(screen.queryByTestId("wrong-account-hint")).toBeNull();
+    fireEvent.click(button);
+    await tick(0);
+    expect(sends).toEqual(["eth"]);
+  });
+
+  it("disables assign for the recorded account and names the initiator", async () => {
+    prepare();
+    render(ui("maker", { eth: MAKER_ETH, qrl: MAKER_QRL }, true));
+    await tick(100);
+    const button = screen.getByRole("button", { name: /^Assign/ });
+    expect(button.hasAttribute("disabled")).toBe(true);
+    expect(screen.getByTestId("wrong-account-hint").textContent).toContain("0xbbbbbb…bbbb");
+    fireEvent.click(button);
+    await tick(20_000);
+    expect(sends).toHaveLength(0);
+  });
+});
+
+describe("the status line follows the account gate", () => {
+  it("does not say it is the user's turn while the account is wrong", async () => {
+    legStatus.eth = 1;
+    render(ui("taker", { eth: TAKER_ETH, qrl: MAKER_QRL }));
+    await tick(100);
+    expect(screen.queryByTestId("swap-now")?.textContent ?? "").not.toContain("Your turn");
+  });
+});
+
+describe("the real sender behind the button", () => {
+  const signerAt = (address: string) => {
+    const sendTransaction = vi
+      .fn()
+      .mockResolvedValue({ hash: `0x${"12".repeat(32)}`, wait: vi.fn() });
+    const provider = new BrowserProvider({ request: vi.fn() });
+    provider.getSigner = vi
+      .fn()
+      .mockResolvedValue({ getAddress: () => Promise.resolve(address), sendTransaction });
+    return { provider, sendTransaction };
+  };
+  const uiWith = (provider: BrowserProvider) => (
+    <MemoryRouter>
+      <SwapFlow
+        swap={swap("maker", false)}
+        ethAccount={MAKER_ETH}
+        qrlAccount={MAKER_QRL}
+        browserProvider={provider}
+        ensureSepolia={vi.fn()}
+        qrlRequest={vi.fn()}
+        qrlTransport={null}
+        onDiscard={vi.fn()}
+      />
+    </MemoryRouter>
+  );
+
+  it("refuses a lock when the signer is not the swap's own account", async () => {
+    realSender.v = true;
+    const { provider, sendTransaction } = signerAt(TAKER_ETH);
+    render(uiWith(provider));
+    await tick(100);
+    fireEvent.click(screen.getByRole("button", { name: /^Lock/ }));
+    await tick(0);
+    expect(sendTransaction).not.toHaveBeenCalled();
+    expect(screen.getByText(/This step needs the swap's Ethereum account/)).toBeTruthy();
+  });
+
+  it("sends the lock when the signer is the swap's own account", async () => {
+    realSender.v = true;
+    const { provider, sendTransaction } = signerAt(MAKER_ETH);
+    render(uiWith(provider));
+    await tick(100);
+    fireEvent.click(screen.getByRole("button", { name: /^Lock/ }));
+    await tick(0);
+    expect(sendTransaction).toHaveBeenCalledTimes(1);
+  });
 });

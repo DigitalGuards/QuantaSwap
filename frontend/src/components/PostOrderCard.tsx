@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { formatUnits, parseUnits } from "ethers";
 import type { BrowserProvider } from "ethers";
 import { ArrowDownUp, BookPlus } from "lucide-react";
@@ -214,10 +214,9 @@ export function PostOrderCard({
    *  landing; the banner is a recovery affordance for an INTERRUPTED post. */
   const [activePost, setActivePost] = useState(false);
 
-  const sendOnLeg = useMemo(
-    () => makeLegSender({ browserProvider, ensureSepolia, qrlAccount, qrlTransport, qrlRequest }),
-    [browserProvider, ensureSepolia, qrlAccount, qrlTransport, qrlRequest],
-  );
+  const qrlAccountRef = useRef(qrlAccount);
+  qrlAccountRef.current = qrlAccount;
+  const liveQrlAccount = useCallback(() => qrlAccountRef.current, []);
   // release() is a settlement: HTLCv3 attempts the payout inside a bounded
   // child frame, so without the published buffer the reclaim always defers
   // into a credit. Measured on the real artifact: a bare estimate and
@@ -468,6 +467,17 @@ export function PostOrderCard({
         const secret = await generateSecret();
         const now = Math.floor(Date.now() / 1000);
         const leg = initiatorLeg(direction);
+        // The escrow is signed by whatever the wallet holds at send time, so
+        // the sender is bound to the accounts this click lists the order with.
+        const sendOnLeg = makeLegSender({
+          browserProvider,
+          ensureSepolia,
+          qrlAccount,
+          qrlTransport,
+          qrlRequest,
+          ownAccounts: { eth: ethAccount, qrl: qrlAccount },
+          liveQrlAccount,
+        });
         const stage: PrelockStage = {
           hashlock: secret.hashlock,
           preimage: secret.preimage,
