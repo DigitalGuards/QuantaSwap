@@ -4,7 +4,7 @@ import { isProviderDetail } from "@/lib/providerGuards";
 // transports: the QRL browser extension (injected provider) and MyQRLWallet
 // via @qrlwallet/connect (post-quantum encrypted relay, QR pairing).
 // Relay pairing UX mirrors the reference dApp example
-// (zondscan.com/dapp-example): getConnectionURI() for first connect +
+// (shorscan.com/dapp-example): getConnectionURI() for first connect +
 // auto-reconnect, newConnection() only as an explicit reset, mobile
 // qrlconnect:// deep link, QR auto-regeneration on wallet-initiated
 // disconnect. Picker pattern ported from QuantaPool.

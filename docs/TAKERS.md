@@ -119,7 +119,7 @@ Fund both printed addresses:
   sponsor claims submit your payout claim themselves. Keep a small balance
   anyway so you can always claim and refund on your own.
 
-Testnet sources: QRL from the [zondscan faucet](https://zondscan.com/faucet),
+Testnet sources: QRL from the [ShorScan faucet](https://shorscan.com/faucet),
 Sepolia ETH from any public Sepolia faucet, Sepolia USDC from
 [faucet.circle.com](https://faucet.circle.com).
 

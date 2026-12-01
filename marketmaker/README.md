@@ -212,7 +212,7 @@ smaller trial profile such as `MM_ORDERS_PER_DIRECTION=1` with
 26 QRL. The maker logs one line per pair and direction when inventory or gas
 keeps a rung unlisted, and another when quoting resumes.
 
-Testnet sources: QRL from the [zondscan faucet](https://zondscan.com/faucet)
+Testnet sources: QRL from the [ShorScan faucet](https://shorscan.com/faucet)
 (100 QRL per address per 24 hours, so the default ladder takes about three
 days of claims; start with the trial profile), Sepolia ETH from any public
 Sepolia faucet, and Sepolia USDC from [faucet.circle.com](https://faucet.circle.com).

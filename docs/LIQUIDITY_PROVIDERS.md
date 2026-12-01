@@ -290,6 +290,6 @@ risk:
   original operator's secret files, state volume or server access.
 - **Testnet only for now**: real-value production waits on QRL 2.0 mainnet.
   Current contract addresses: [DEPLOYMENTS.md](DEPLOYMENTS.md). Testnet QRL:
-  the [zondscan faucet](https://zondscan.com/faucet) (100 QRL per address per
+  the [ShorScan faucet](https://shorscan.com/faucet) (100 QRL per address per
   24 hours). Funding figures for the reference kit:
   [marketmaker/README.md](../marketmaker/README.md#funding).

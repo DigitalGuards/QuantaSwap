@@ -5,7 +5,7 @@ Trust-minimized cross-chain swaps between Ethereum and QRL. Domain:
 [dev.quantaswap.io](https://dev.quantaswap.io) (testnet staging book with a
 small first-party market maker, `noindex`).
 
-Part of the MyQRLWallet ecosystem (MyQRLWallet, QuantaPool, zondscan, QNS). Open source under GPL-3.0.
+Part of the MyQRLWallet ecosystem (MyQRLWallet, QuantaPool, ShorScan, QNS). Open source under GPL-3.0.
 
 ## Why
 
