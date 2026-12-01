@@ -6,13 +6,14 @@ import { requireHex } from "@/utils/guards";
 // behavior notes below are load-bearing.
 
 import type { BrowserProvider } from "ethers";
-import { ETH_LEG, QRL_LEG, type LegKey } from "../config";
+import { ETH_LEG, QRL_LEG, legByKey, type LegKey } from "../config";
 import {
   hexToQ,
   shortAddr,
   allowanceOf,
   assertDeliveryGasPolicy,
   buildApproveData,
+  getNativeBalance,
   qrlRpc,
   settlementGasLimit,
 } from "./htlc";
@@ -271,6 +272,19 @@ const claimSendFailure = (err: unknown, broadcast: boolean, fallback: string): E
     ? Object.assign(new Error("User rejected the request"), { code: 4001 })
     : new Error(fallback);
 
+/** Advisory pre-broadcast zero-balance check for claims. Because
+ *  claimSendFailure strips wallet errors to protect the secret, a zero-gas
+ *  sender would otherwise see only a generic failure. A failed balance read
+ *  fails open so an RPC hiccup never blocks a funded claimer. */
+async function assertClaimSenderHasGas(leg: LegKey, account: string): Promise<void> {
+  const balance = await getNativeBalance(leg, account).catch(() => null);
+  if (balance !== 0n) return;
+  const cfg = legByKey(leg);
+  throw new Error(
+    `Your connected ${cfg.name} wallet has 0 ${cfg.display} to pay the network fee; the code was not sent. Wait for your maker to collect for you, switch to a funded ${cfg.name} account, or add a small amount of ${cfg.display}.`,
+  );
+}
+
 /** Send secret-bearing claim calldata only after an exact call from the
  *  actual sender succeeds against the same HTLC. The simulation and send
  *  share one signer/account within this operation. It prevents publishing
@@ -314,6 +328,7 @@ export const makePreflightedClaimSender =
           "The fee estimate for collecting on Ethereum failed; the code was not sent",
         );
       }
+      await assertClaimSenderHasGas("eth", from);
       await guard?.();
       let broadcast = false;
       try {
@@ -365,6 +380,7 @@ export const makePreflightedClaimSender =
     } catch {
       throw new Error("The fee estimate for collecting on QRL 2.0 failed; the code was not sent");
     }
+    await assertClaimSenderHasGas("qrl", h.qrlAccount);
     const sendTx = qrlSettlementTx(h.qrlAccount, data, valueWei, h.qrlTransport, gasLimit);
     // The network recheck runs before the cutoff guard, so nothing
     // network-bound sits between the guard reading the escrow's deadline and

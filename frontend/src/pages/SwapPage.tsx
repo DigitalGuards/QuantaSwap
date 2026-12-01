@@ -3,7 +3,7 @@ import { Navigate, useNavigate } from "react-router";
 import type { useEthWallet } from "@/hooks/useEthWallet";
 import type { useQrlWallet } from "@/hooks/useQrlWallet";
 import { loadMyOrder, type ActiveSwap, type MyOrderRef } from "@/lib/activeSwap";
-import { releaseTake } from "@/lib/orderbook";
+import { releaseTake, type OrderView } from "@/lib/orderbook";
 import { PostOrderCard, type OrderDraft } from "@/components/PostOrderCard";
 import { MyOrderCard } from "@/components/MyOrderCard";
 import { OrderBookPanel } from "@/components/OrderBookPanel";
@@ -23,6 +23,7 @@ export function SwapPage({ eth, qrl, swap, setSwap }: Props) {
   const [notice, setNotice] = useState<string | null>(null);
   // "Edit as my order" hand-off from the book to the post form.
   const [prefill, setPrefill] = useState<OrderDraft | null>(null);
+  const [bookOrders, setBookOrders] = useState<readonly OrderView[]>([]);
   const navigate = useNavigate();
 
   // An active swap's canonical URL is /swap/<hashlock>: bookmarkable,
@@ -112,6 +113,7 @@ export function SwapPage({ eth, qrl, swap, setSwap }: Props) {
                 qrlTransport={qrl.kind}
                 qrlWalletRdns={qrl.rdns}
                 prefill={prefill}
+                bookOrders={bookOrders}
                 onPosted={setMyOrder}
               />
             )}
@@ -129,6 +131,7 @@ export function SwapPage({ eth, qrl, swap, setSwap }: Props) {
                   setSwap(taken);
                 }}
                 onPrefill={setPrefill}
+                onOrdersChange={setBookOrders}
               />
               <NetworkPanel />
             </div>

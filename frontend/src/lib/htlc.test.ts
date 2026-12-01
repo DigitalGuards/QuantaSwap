@@ -2,8 +2,9 @@
 // HTLCs: address prefix bridging and exact calldata. A drift here would
 // send funds into reverts (best case) on contracts that can never change.
 
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { Interface, id } from "ethers";
+import { QRL_LEG } from "../config";
 import {
   HTLC_ABI,
   buildApproveData,
@@ -12,6 +13,7 @@ import {
   buildLockTokenData,
   buildRefundData,
   confirmedBlock,
+  getNativeBalance,
   hexToQ,
   qToHex,
   qrvm64Topic,
@@ -20,6 +22,7 @@ import {
 } from "./htlc";
 import { canonicalQip55QrlAddress } from "./qip55";
 import { encodeQrvmHtlc } from "./qrvmHtlc";
+import { isArray, isRecord } from "../utils/guards";
 
 const HASHLOCK = `0x${"12".repeat(32)}`;
 const PREIMAGE = `0x${"34".repeat(32)}`;
@@ -166,6 +169,46 @@ describe("shortAddr", () => {
     expect(shortAddr("Qabc")).toBe("Qabc");
     expect(shortAddr(`Q11111111${"2".repeat(52)}33333333${"4".repeat(52)}55555555`)).toBe(
       "Q11111111...33333333...55555555",
+    );
+  });
+});
+
+describe("getNativeBalance", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("reads qrl_getBalance with a canonical QIP-55 address and eth_getBalance on Ethereum", async () => {
+    const calls: { method: string; params: unknown[] }[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((_url: unknown, init: RequestInit) => {
+        const parsed: unknown = JSON.parse(typeof init.body === "string" ? init.body : "{}");
+        const method = isRecord(parsed) && typeof parsed.method === "string" ? parsed.method : "";
+        const params = isRecord(parsed) && isArray(parsed.params) ? parsed.params : [];
+        calls.push({ method, params });
+        const result =
+          method === "qrl_chainId"
+            ? QRL_LEG.chainIdHex
+            : method === "qrl_getBlockByNumber"
+              ? { number: "0x0", hash: QRL_LEG.genesisHash }
+              : method === "qrl_getBalance"
+                ? "0x0"
+                : "0xde0b6b3a7640000";
+        return Promise.resolve({ ok: true, json: () => Promise.resolve({ result }) });
+      }),
+    );
+
+    const qrlHex = `0x${"ab".repeat(64)}`;
+    expect(await getNativeBalance("qrl", qrlHex)).toBe(0n);
+    expect(await getNativeBalance("eth", RECIPIENT)).toBe(10n ** 18n);
+    expect(calls.find((c) => c.method === "qrl_getBalance")?.params).toEqual([
+      canonicalQip55QrlAddress(`Q${"ab".repeat(64)}`),
+      "latest",
+    ]);
+    expect(calls.find((c) => c.method === "eth_getBalance")?.params).toEqual([RECIPIENT, "latest"]);
+    await expect(getNativeBalance("eth", "not-an-address")).rejects.toThrow(
+      /20-byte Ethereum address/,
     );
   });
 });

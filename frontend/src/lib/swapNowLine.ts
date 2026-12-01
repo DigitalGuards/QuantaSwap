@@ -39,6 +39,9 @@ export interface NowLineInput {
   holdKind: "auto" | "button" | "checking";
   /** Seconds of the hold that are left for that step. */
   holdLeftS: number;
+  /** Index of an own claim step whose connected wallet holds 0 native gas
+   *  coin, or -1. Keeps the status line calm and informative after a hold. */
+  claimGasMissingStepIdx?: number;
   copy: Record<StepModel["key"], StepCopy>;
   chainName: Record<LegKey, string>;
   symbol: Record<LegKey, string>;
@@ -297,6 +300,12 @@ export function nowLine(input: NowLineInput): NowLineResult {
   );
   const runnable = runnableIdx >= 0 ? steps[runnableIdx] : undefined;
   if (runnable !== undefined) {
+    if (runnableIdx === input.claimGasMissingStepIdx) {
+      return make(
+        `Waiting for your maker to collect for you, or use a funded ${input.chainName[runnable.leg]} wallet in step ${runnableIdx + 1} below.`,
+        "wait",
+      );
+    }
     return make(`Your turn: ${copy[runnable.key].label} in step ${runnableIdx + 1} below.`, "turn");
   }
 
