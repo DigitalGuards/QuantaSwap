@@ -365,6 +365,24 @@ describe("nowLine", () => {
     expect(checking?.text).toBe("Checking whether your maker is still collecting for you.");
     expect(held(45)?.text).toContain("within about a minute,");
   });
+
+  it("shows a calm wait line when the runnable claim wallet holds zero gas", () => {
+    const result = nowLine(
+      base({
+        steps: takerSteps({
+          "lock-responder": { done: true },
+          "claim-responder": { done: true },
+          "claim-initiator": { canRun: true },
+        }),
+        claimGasMissingStepIdx: 3,
+      }),
+    );
+    expect(result.line).toEqual({
+      text: "Waiting for your maker to collect for you, or use a funded Sepolia wallet in step 4 below.",
+      tone: "wait",
+    });
+    expect(result.stalled).toBe(false);
+  });
 });
 
 describe("claimHoldWindow", () => {

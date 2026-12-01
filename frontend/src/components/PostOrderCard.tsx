@@ -54,6 +54,7 @@ import {
   type DeferredPayoutTarget,
 } from "@/components/DeferredPayoutPanel";
 import { assertPortableOrderV1CanSign, isQip55QrlAddress } from "@/lib/qip55";
+import { useLegBalance } from "@/hooks/useLegBalance";
 import type { QrlTransport } from "@/hooks/useQrlWallet";
 import { errorMessage, isUserRejection } from "@/utils/errorMessage";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/UI/Card";
@@ -291,6 +292,39 @@ export function PostOrderCard({
   const fromSymbol = direction === "eth->qrl" ? asset.symbol : QRL_LEG.display;
   const toSymbol = direction === "eth->qrl" ? QRL_LEG.display : asset.symbol;
 
+  const ethBalance = useLegBalance("eth", ethAccount);
+  const qrlBalance = useLegBalance("qrl", qrlAccount);
+  // A maker must hold native fee coin on both legs: on the give leg to lock
+  // (or assign), and on the receive leg because only the maker holds the
+  // secret and must send the first claim transaction.
+  const giveLeg: LegKey = direction === "eth->qrl" ? "eth" : "qrl";
+  const receiveLeg: LegKey = direction === "eth->qrl" ? "qrl" : "eth";
+  const missingGiveGas = (giveLeg === "eth" ? ethBalance : qrlBalance) === 0n;
+  const missingReceiveGas = (receiveLeg === "eth" ? ethBalance : qrlBalance) === 0n;
+  const zeroGasWarning =
+    missingGiveGas && missingReceiveGas
+      ? `Both connected addresses hold 0 balance for network fees. Posting an order requires ${ETH_LEG.display} on ${ETH_LEG.name} and ${QRL_LEG.display} on ${QRL_LEG.name} to lock and collect.`
+      : missingReceiveGas
+        ? receiveLeg === "qrl"
+          ? `Your connected ${QRL_LEG.name} address holds 0 ${QRL_LEG.display} for network fees. Posting your own order requires ${QRL_LEG.display} to collect the taker's lock and reveal the swap code. Take an open ask on the order book to receive your first ${QRL_LEG.display} (makers can submit collection for you), or add a small amount of ${QRL_LEG.display} first.`
+          : `Your connected ${ETH_LEG.name} address holds 0 ${ETH_LEG.display} for network fees. Posting your own order requires ${ETH_LEG.display} to collect the taker's lock and reveal the swap code. Take an open bid on the order book to receive funds on an empty Ethereum address (makers can submit collection for you), or add a small amount of ${ETH_LEG.display} first.`
+        : missingGiveGas
+          ? giveLeg === "qrl"
+            ? `Your connected ${QRL_LEG.name} address holds 0 ${QRL_LEG.display}, so it cannot lock funds or pay network fees on ${QRL_LEG.name}. Fund this address or switch to a funded wallet to post this order.`
+            : `Your connected ${ETH_LEG.name} address holds 0 ${ETH_LEG.display}, so it cannot lock funds or pay network fees on ${ETH_LEG.name}. Fund this address or switch to a funded wallet to post this order.`
+          : null;
+  const zeroGasBlocked = zeroGasWarning !== null;
+  const zeroGasButtonLabel =
+    missingGiveGas && missingReceiveGas
+      ? "Need fees on both networks to post"
+      : missingReceiveGas
+        ? receiveLeg === "qrl"
+          ? `${QRL_LEG.display} needed for fees to post`
+          : `${ETH_LEG.display} needed for fees to post`
+        : giveLeg === "qrl"
+          ? `${QRL_LEG.display} needed to post`
+          : `${ETH_LEG.display} needed to post`;
+
   const ready = Boolean(ethAccount && qrlAccount && Number(fromAmount) > 0 && Number(toAmount) > 0);
   const signingScheme = orderSigningSchemeForWallet(qrlWalletRdns);
 
@@ -414,7 +448,7 @@ export function PostOrderCard({
   };
 
   const post = async () => {
-    if (!ethAccount || !qrlAccount) return;
+    if (!ethAccount || !qrlAccount || zeroGasBlocked) return;
     setError(null);
     setBusy(true);
     try {
@@ -1034,10 +1068,21 @@ export function PostOrderCard({
           ) : null}
         </div>
 
+        {zeroGasWarning !== null ? (
+          <p
+            data-testid="post-zero-gas-warning"
+            className="rounded-md border border-amber-400/40 bg-amber-400/10 p-3 text-xs leading-relaxed text-amber-400"
+          >
+            {zeroGasWarning}
+          </p>
+        ) : null}
+
         <Button
           className="w-full"
           size="lg"
-          disabled={!ready || busy || signingScheme === null || signedStage !== null}
+          disabled={
+            !ready || busy || signingScheme === null || signedStage !== null || zeroGasBlocked
+          }
           onClick={() => void post()}
         >
           <BookPlus className="h-4 w-4" />
@@ -1045,21 +1090,23 @@ export function PostOrderCard({
             ? "Connect both wallets to post"
             : signingScheme === null
               ? "Use a compatible QRL wallet"
-              : !(Number(fromAmount) > 0)
-                ? `Enter the ${fromSymbol} amount`
-                : !(Number(toAmount) > 0)
-                  ? `Enter the ${toSymbol} amount`
-                  : busy
-                    ? stageLabel !== null
-                      ? `${stageLabel}…`
-                      : "Posting…"
-                    : prefund
-                      ? isPrivate
-                        ? "Lock and post private order"
-                        : "Lock and post order"
-                      : isPrivate
-                        ? "Post private order"
-                        : "Post order"}
+              : zeroGasBlocked
+                ? zeroGasButtonLabel
+                : !(Number(fromAmount) > 0)
+                  ? `Enter the ${fromSymbol} amount`
+                  : !(Number(toAmount) > 0)
+                    ? `Enter the ${toSymbol} amount`
+                    : busy
+                      ? stageLabel !== null
+                        ? `${stageLabel}…`
+                        : "Posting…"
+                      : prefund
+                        ? isPrivate
+                          ? "Lock and post private order"
+                          : "Lock and post order"
+                        : isPrivate
+                          ? "Post private order"
+                          : "Post order"}
         </Button>
         {error ? <p className="text-sm break-words text-destructive">{error}</p> : null}
 

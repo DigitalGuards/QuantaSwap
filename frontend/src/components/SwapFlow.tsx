@@ -6,6 +6,7 @@ import { Check } from "lucide-react";
 import { ETH_ASSETS, legByKey } from "@/config";
 import type { LegKey } from "@/config";
 import { useSwapEvents } from "@/hooks/useSwapEvents";
+import { useLegBalance } from "@/hooks/useLegBalance";
 import {
   SwapStatus,
   buildAssignData,
@@ -373,6 +374,15 @@ export function SwapFlow({
     swap.role === "taker" && (ownClaimReported[`claim-${iLeg}`]?.length ?? 0) > 0
       ? claimTxHash
       : null,
+  );
+  // Taker's native gas balance on the payout leg: detects an empty wallet so
+  // AutoStartSteps never pops a doomed claim request and the UI shows clear
+  // recovery paths (wait for maker sponsoring, switch to a funded account, or
+  // add gas). Advisory only: null when unreadable.
+  const takerClaimConnected = iLeg === "eth" ? ethAccount : qrlAccount;
+  const takerClaimBalance = useLegBalance(
+    iLeg,
+    swap.role === "taker" && machine?.complete !== true ? takerClaimConnected : null,
   );
 
   // Poll the order-book view so a maker sees a taker's walk-away (released)
@@ -911,10 +921,16 @@ export function SwapFlow({
     if (state !== undefined) legTimeout[leg] = state.timeout;
   }
   const openIdx = steps.findIndex((step) => !step.done);
+  const claimStepIdx = steps.findIndex((step) => step.key === "claim-initiator");
+  const takerClaimZeroGas = swap.role === "taker" && !complete && takerClaimBalance === 0n;
   // An automatic start waits while the own transaction is awaited, the wallet
-  // of the leg is missing or the connected account differs from the swap's.
+  // of the leg is missing, the connected account differs from the swap's, or a
+  // taker's claim wallet holds zero native gas coin.
   const autoBlocked = (step: Pick<StepModel, "key" | "leg" | "done">): boolean =>
-    awaitingOwnTx(step) || connectedOn(step.leg) === null || Boolean(accountMismatch);
+    awaitingOwnTx(step) ||
+    connectedOn(step.leg) === null ||
+    Boolean(accountMismatch) ||
+    (step.key === "claim-initiator" && takerClaimZeroGas);
   const heldStepIdx = steps.findIndex(
     (step) => step.own && holdingWindows.some((w) => w.key === step.key),
   );
@@ -943,6 +959,7 @@ export function SwapFlow({
           ? "auto"
           : "button",
     holdLeftS: heldWindow === undefined ? 0 : Math.max(0, heldWindow.endS - nowS),
+    claimGasMissingStepIdx: takerClaimZeroGas ? claimStepIdx : -1,
     copy: presentation,
     chainName: { eth: legByKey("eth").name, qrl: legByKey("qrl").name },
     symbol:
@@ -1034,7 +1051,6 @@ export function SwapFlow({
 
   // A taker whose payout claim is still open after the secret went public:
   // discarding would delete the preimage-free record this page claims from.
-  const claimStepIdx = steps.findIndex((step) => step.key === "claim-initiator");
   const takerPayoutOpen =
     swap.role === "taker" &&
     revealedPreimage !== null &&
@@ -1179,9 +1195,19 @@ export function SwapFlow({
                     ? "assigned"
                     : "claimed"),
             )?.txHash ?? null;
-          const pendingHash = step.own
-            ? (sentTx[actionKey(step.key, step.leg)]?.hash ?? null)
-            : null;
+          const makerSponsorStep = swap.role === "maker" && step.key === "claim-initiator";
+          const makerCanSponsor =
+            makerSponsorStep &&
+            termsBound &&
+            !step.done &&
+            revealedPreimage !== null &&
+            iState?.status === SwapStatus.Open &&
+            !claimCutoffBlocked(iState.timeout, nowS, CLAIM_MARGIN_S) &&
+            !legRefunded;
+          const pendingHash =
+            step.own || makerSponsorStep
+              ? (sentTx[actionKey(step.key, step.leg)]?.hash ?? null)
+              : null;
           const linkHash = stepTxHash ?? (step.done ? null : pendingHash);
           const holdWin = step.own ? holdingWindows.find((w) => w.key === step.key) : undefined;
           const crossed =
@@ -1199,7 +1225,8 @@ export function SwapFlow({
             errorState !== null &&
             error !== null &&
             errorState.key === actionKey(step.key, step.leg);
-          const sentEntry = step.own ? sentTx[actionKey(step.key, step.leg)] : undefined;
+          const sentEntry =
+            step.own || makerSponsorStep ? sentTx[actionKey(step.key, step.leg)] : undefined;
           return (
             <div
               key={step.key}
@@ -1278,6 +1305,21 @@ export function SwapFlow({
                             : "The taker left before you locked. Do not lock. You can discard this swap below."}
                         </p>
                       ) : null}
+                      {step.key === "claim-initiator" &&
+                      takerClaimZeroGas &&
+                      step.canRun &&
+                      step.issue === null &&
+                      !legRefunded &&
+                      !awaitingOwnTx(step) ? (
+                        <p
+                          data-testid="claim-zero-gas-note"
+                          className="rounded-md border border-amber-400/40 bg-amber-400/10 p-2.5 text-xs leading-relaxed text-amber-400"
+                        >
+                          {holdWin !== undefined
+                            ? `Your connected ${iCfg.name} wallet holds 0 ${iCfg.display} for network fees. Your maker normally collects for you and pays the fee; the ${iPlan.symbol} still goes strictly to your agreed address.`
+                            : `Your connected ${iCfg.name} wallet holds 0 ${iCfg.display} for network fees, so it cannot send this transaction itself. Your ${iPlan.symbol} is locked for your agreed address. Keep waiting for your maker to collect for you, switch to any funded ${iCfg.name} account to click Collect (payout still goes strictly to your agreed address), or send a small amount of ${iCfg.display} to this address for fees.`}
+                        </p>
+                      ) : null}
                       {holdWin !== undefined &&
                       busy !== actionKey(step.key, step.leg) &&
                       !awaitingOwnTx(step) ? (
@@ -1344,11 +1386,47 @@ export function SwapFlow({
                         </>
                       )}
                     </div>
-                  ) : (step.canRun || i === highlightIdx) &&
-                    !(step.awaitingDepth && view.pendingText !== null) &&
-                    i !== carriedIdx ? (
-                    <p className="text-xs text-identity-accent">{view.waitingText}</p>
-                  ) : null)}
+                  ) : (
+                    <>
+                      {(step.canRun || i === highlightIdx) &&
+                      !(step.awaitingDepth && view.pendingText !== null) &&
+                      i !== carriedIdx ? (
+                        <p className="text-xs text-identity-accent">{view.waitingText}</p>
+                      ) : null}
+                      {makerCanSponsor ? (
+                        <div className="space-y-1.5 pt-1">
+                          {sentEntry !== undefined && awaitingOwnTx(step) && !stepError ? (
+                            <WaitMeter
+                              testId="own-tx-wait"
+                              label="Waiting for the transaction to confirm."
+                              elapsedS={nowS - sentEntry.atS}
+                              note={step.leg === "qrl" ? QRL_BLOCK_NOTE : undefined}
+                            />
+                          ) : null}
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            data-testid="sponsor-taker-claim"
+                            disabled={
+                              busy !== null || awaitingOwnTx(step) || connectedOn(iLeg) === null
+                            }
+                            onClick={() => revealedPreimage && claimLeg(iLeg, revealedPreimage)}
+                          >
+                            {busy === actionKey(step.key, step.leg)
+                              ? reportedNow
+                                ? "Waiting for confirmation…"
+                                : "Waiting for wallet…"
+                              : "Collect for the taker"}
+                          </Button>
+                          <p className="text-xs leading-relaxed text-muted-foreground">
+                            {connectedOn(iLeg) === null
+                              ? `Connect a wallet on ${iCfg.name} to submit the taker's payout for them.`
+                              : `Send their ${iPlan.symbol} payout now (you pay the network fee on ${iCfg.name}; the funds still go strictly to the taker's address). Helpful when the taker holds no ${iCfg.display} for fees.`}
+                          </p>
+                        </div>
+                      ) : null}
+                    </>
+                  ))}
               </div>
             </div>
           );

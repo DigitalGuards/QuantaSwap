@@ -22,10 +22,13 @@ import { formatUnits } from "ethers";
 import {
   ETH_ASSETS,
   ETH_ASSET_SYMBOLS,
+  ETH_LEG,
   QRL_LEG,
   type EthAsset,
   type EthAssetSymbol,
+  type LegKey,
 } from "@/config";
+import { useLegBalance } from "@/hooks/useLegBalance";
 import { saveActiveSwap, type ActiveSwap } from "@/lib/activeSwap";
 import { prelockEscrowIssue } from "@/lib/prelock";
 import type { OrderDraft } from "@/components/PostOrderCard";
@@ -185,6 +188,18 @@ export function OrderBookPanel({
   const asset = ETH_ASSETS[pair];
   const signingScheme = orderSigningSchemeForWallet(qrlWalletRdns);
   const orders = book?.orders ?? null;
+  const ethBalance = useLegBalance("eth", ethAccount);
+  const qrlBalance = useLegBalance("qrl", qrlAccount);
+  const pendingPayLeg: LegKey | null =
+    pending === null ? null : pending.direction === "qrl->eth" ? "eth" : "qrl";
+  const pendingReceiveLeg: LegKey | null =
+    pending === null ? null : pending.direction === "qrl->eth" ? "qrl" : "eth";
+  const pendingMissingPayGas =
+    (pendingPayLeg === "eth" && ethBalance === 0n) ||
+    (pendingPayLeg === "qrl" && qrlBalance === 0n);
+  const pendingZeroReceiveGas =
+    (pendingReceiveLeg === "eth" && ethBalance === 0n) ||
+    (pendingReceiveLeg === "qrl" && qrlBalance === 0n);
 
   useEffect(() => {
     if (!pending) {
@@ -409,7 +424,7 @@ export function OrderBookPanel({
   };
 
   const confirmTake = () => {
-    if (!pending) return;
+    if (!pending || pendingMissingPayGas) return;
     const order = pending;
     setPending(null);
     take(order);
@@ -670,11 +685,28 @@ export function OrderBookPanel({
                 signature.
               </p>
             ) : null}
+            {pendingMissingPayGas ? (
+              <p data-testid="take-zero-pay-warning" className="text-xs text-amber-400">
+                {pendingPayLeg === "qrl"
+                  ? `Your connected ${QRL_LEG.name} address holds 0 ${QRL_LEG.display}. Taking a bid requires locking ${QRL_LEG.display} and paying network fees. To buy ${QRL_LEG.display}, take an ask above.`
+                  : `Your connected ${ETH_LEG.name} address holds 0 ${ETH_LEG.display} for network fees. Taking an ask requires ${ETH_LEG.display} on ${ETH_LEG.name} to lock your side of the swap.`}
+              </p>
+            ) : pendingZeroReceiveGas ? (
+              <p
+                data-testid="take-empty-receive-note"
+                className="text-xs leading-relaxed text-identity-accent"
+              >
+                {pendingReceiveLeg === "qrl"
+                  ? `Your connected ${QRL_LEG.name} address holds 0 ${QRL_LEG.display}. Signing this request costs no fees, and automated makers submit the final ${QRL_LEG.display} payout for you so an empty address can receive its first ${QRL_LEG.display}. If a human maker does not submit it for you, any funded QRL address can trigger delivery to your agreed address.`
+                  : `Your connected ${ETH_LEG.name} address holds 0 ${ETH_LEG.display}. Automated makers submit the final payout for you so an empty address can receive funds without gas. If a human maker does not submit it for you, any funded Ethereum address can trigger delivery to your agreed address.`}
+              </p>
+            ) : null}
             <div className="flex flex-wrap gap-2">
               <Button
                 size="sm"
                 disabled={
                   !canTake ||
+                  pendingMissingPayGas ||
                   (pending.prelocked === true &&
                     escrow?.id === pending.id &&
                     escrow.issue !== null) ||
@@ -789,6 +821,11 @@ export function OrderBookPanel({
           </p>
           {!ethAccount || !qrlAccount ? (
             <p className="text-xs text-muted-foreground">Connect both wallets to take an order.</p>
+          ) : qrlBalance === 0n && (ethBalance === null || ethBalance > 0n) ? (
+            <p data-testid="book-empty-qrl-tip" className="text-xs text-identity-accent">
+              Your QRL address holds 0 {QRL_LEG.display}. Take an ask above to receive your first{" "}
+              {QRL_LEG.display}: automated makers cover the QRL payout fee for you.
+            </p>
           ) : null}
           {takeDisabled ? (
             <p className="text-xs text-muted-foreground">

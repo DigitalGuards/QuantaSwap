@@ -3,7 +3,8 @@ import { Navigate, useLocation, useNavigate, useParams } from "react-router";
 import { formatUnits } from "ethers";
 import type { useEthWallet } from "@/hooks/useEthWallet";
 import type { useQrlWallet } from "@/hooks/useQrlWallet";
-import { ETH_ASSETS, QRL_LEG, ethAssetSymbolOrNull } from "@/config";
+import { ETH_ASSETS, ETH_LEG, QRL_LEG, ethAssetSymbolOrNull, type LegKey } from "@/config";
+import { useLegBalance } from "@/hooks/useLegBalance";
 import type { ActiveSwap } from "@/lib/activeSwap";
 import {
   acceptOrder,
@@ -59,6 +60,8 @@ export function PrivateOrderPage({ eth, qrl, swap, setSwap }: Props) {
     status: "checking" | "verified" | "unverified";
     issue: string | null;
   } | null>(null);
+  const ethBalance = useLegBalance("eth", eth.account);
+  const qrlBalance = useLegBalance("qrl", qrl.account);
 
   useEffect(() => {
     if (!id || !shareToken) return;
@@ -163,9 +166,26 @@ export function PrivateOrderPage({ eth, qrl, swap, setSwap }: Props) {
   const invalid = !id || !shareToken;
   const assetSymbol = order ? ethAssetSymbolOrNull(order.asset ?? "ETH") : null;
   const signingScheme = orderSigningSchemeForWallet(qrl.rdns);
+  const takerPayLeg: LegKey | null =
+    order === null ? null : order.direction === "qrl->eth" ? "eth" : "qrl";
+  const takerReceiveLeg: LegKey | null =
+    order === null ? null : order.direction === "qrl->eth" ? "qrl" : "eth";
+  const missingPayGas =
+    (takerPayLeg === "eth" && ethBalance === 0n) || (takerPayLeg === "qrl" && qrlBalance === 0n);
+  const zeroReceiveGas =
+    (takerReceiveLeg === "eth" && ethBalance === 0n) ||
+    (takerReceiveLeg === "qrl" && qrlBalance === 0n);
 
   const take = () => {
-    if (!order || !eth.account || !qrl.account || !shareToken || assetSymbol === null) return;
+    if (
+      !order ||
+      !eth.account ||
+      !qrl.account ||
+      !shareToken ||
+      assetSymbol === null ||
+      missingPayGas
+    )
+      return;
     const ethAccount = eth.account;
     const qrlAccount = qrl.account;
     setError(null);
@@ -425,6 +445,22 @@ export function PrivateOrderPage({ eth, qrl, swap, setSwap }: Props) {
             swap only proceeds once they are back.
           </p>
         ) : null}
+        {missingPayGas ? (
+          <p data-testid="private-zero-pay-warning" className="text-xs text-amber-400">
+            {takerPayLeg === "qrl"
+              ? `Your connected ${QRL_LEG.name} address holds 0 ${QRL_LEG.display}. Taking this swap requires locking ${QRL_LEG.display} and paying network fees.`
+              : `Your connected ${ETH_LEG.name} address holds 0 ${ETH_LEG.display} for network fees. Taking this swap requires ${ETH_LEG.display} on ${ETH_LEG.name} to lock your side.`}
+          </p>
+        ) : zeroReceiveGas ? (
+          <p
+            data-testid="private-empty-receive-note"
+            className="text-xs leading-relaxed text-identity-accent"
+          >
+            {takerReceiveLeg === "qrl"
+              ? `Your connected ${QRL_LEG.name} address holds 0 ${QRL_LEG.display}. Signing this request costs no fees, and the maker can submit the final ${QRL_LEG.display} payout for you from the swap screen. Any funded QRL address can also trigger delivery to your agreed address.`
+              : `Your connected ${ETH_LEG.name} address holds 0 ${ETH_LEG.display}. The maker can submit the final payout for you from the swap screen, or any funded Ethereum address can trigger delivery to your agreed address.`}
+          </p>
+        ) : null}
         <Button
           className="w-full"
           size="lg"
@@ -432,6 +468,7 @@ export function PrivateOrderPage({ eth, qrl, swap, setSwap }: Props) {
             !eth.account ||
             !qrl.account ||
             busy ||
+            missingPayGas ||
             proof === "checking" ||
             proof === "invalid" ||
             (order.makerAuth !== undefined && signingScheme === null) ||
