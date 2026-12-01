@@ -74,6 +74,8 @@ interface Props {
   /** "Edit as my order": loads the clicked row's terms (viewer's
    *  perspective) into the post form instead of taking it. */
   onPrefill?: (draft: OrderDraft) => void;
+  /** Emits the latest verified order list so sibling components can price from the same feed. */
+  onOrdersChange?: (orders: readonly OrderView[]) => void;
 }
 
 interface BookRow {
@@ -160,6 +162,7 @@ export function OrderBookPanel({
   takeDisabled,
   onTaken,
   onPrefill,
+  onOrdersChange,
 }: Props) {
   const [book, setBook] = useState<MirrorBookResult | null>(null);
   const [pair, setPair] = useState<EthAssetSymbol>("ETH");
@@ -188,6 +191,9 @@ export function OrderBookPanel({
   const asset = ETH_ASSETS[pair];
   const signingScheme = orderSigningSchemeForWallet(qrlWalletRdns);
   const orders = book?.orders ?? null;
+  useEffect(() => {
+    onOrdersChange?.(book?.orders ?? []);
+  }, [book, onOrdersChange]);
   const ethBalance = useLegBalance("eth", ethAccount);
   const qrlBalance = useLegBalance("qrl", qrlAccount);
   const pendingPayLeg: LegKey | null =

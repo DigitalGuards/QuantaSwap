@@ -28,7 +28,15 @@ import {
   type PrelockStage,
   type SignedOrderStage,
 } from "@/lib/activeSwap";
-import { createSignedOrder, type CreateOrderBody } from "@/lib/orderbook";
+import { createSignedOrder, type CreateOrderBody, type OrderView } from "@/lib/orderbook";
+import {
+  assessOrderRate,
+  computeCounterAmount,
+  deriveBookPairQuote,
+  targetRateForMode,
+  tryParsePositiveUnits,
+  type OrderPricingMode,
+} from "@/lib/bookPricing";
 import {
   orderDigest,
   orderSigningLabel,
@@ -61,6 +69,14 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/UI/Card";
 import { AddressFingerprint } from "@/components/AddressFingerprint";
 import { Button } from "@/components/UI/Button";
 import { Input } from "@/components/UI/Input";
+import { cn } from "@/utils/cn";
+
+const PRICING_MODE_OPTIONS: readonly { id: OrderPricingMode; label: string }[] = [
+  { id: "fast", label: "Favor taker" },
+  { id: "mid", label: "Mid" },
+  { id: "join", label: "Join book" },
+  { id: "custom", label: "Custom" },
+];
 
 /** A draft for the post form, human-unit input strings. Built by the
  *  order book's "Edit as my order" action: the clicked row's terms from
@@ -84,6 +100,8 @@ interface Props {
   qrlWalletRdns: string | null;
   /** Latest draft to load into the form (a fresh object per request). */
   prefill?: OrderDraft | null;
+  /** Open orders from the live book, used to auto-calculate complementary amounts. */
+  bookOrders?: readonly OrderView[];
   onPosted: (ref: MyOrderRef) => void;
 }
 
@@ -175,12 +193,15 @@ export function PostOrderCard({
   qrlTransport,
   qrlWalletRdns,
   prefill,
+  bookOrders,
   onPosted,
 }: Props) {
   const [direction, setDirection] = useState<Direction>("eth->qrl");
   const [assetSymbol, setAssetSymbol] = useState<EthAssetSymbol>("ETH");
   const [fromAmount, setFromAmount] = useState("");
   const [toAmount, setToAmount] = useState("");
+  const [pricingMode, setPricingMode] = useState<OrderPricingMode>("fast");
+  const [anchorSide, setAnchorSide] = useState<"from" | "to" | null>(null);
   const [isPrivate, setIsPrivate] = useState(false);
   // Pre-funding is the default: a funded listing is provable to takers. The
   // switch below turns it off. While an earlier pre-funded post is still
@@ -277,13 +298,16 @@ export function PostOrderCard({
   }, [stagedKey, activePost, probeStaged]);
 
   // Load an explicit draft over whatever is in the form (each request is
-  // a fresh object, so the same row can be loaded twice).
+  // a fresh object, so the same row can be loaded twice). Switch to custom
+  // pricing so the exact clicked terms are preserved verbatim.
   useEffect(() => {
     if (!prefill) return;
     setDirection(prefill.direction);
     setAssetSymbol(prefill.asset);
     setFromAmount(prefill.fromAmount);
     setToAmount(prefill.toAmount);
+    setPricingMode("custom");
+    setAnchorSide(null);
     setError(null);
   }, [prefill]);
 
@@ -291,6 +315,202 @@ export function PostOrderCard({
   // The ETH-leg side gives `asset`; the QRL side is always native QRL.
   const fromSymbol = direction === "eth->qrl" ? asset.symbol : QRL_LEG.display;
   const toSymbol = direction === "eth->qrl" ? QRL_LEG.display : asset.symbol;
+
+  const bookQuote = useMemo(
+    () => deriveBookPairQuote(bookOrders ?? [], assetSymbol),
+    [bookOrders, assetSymbol],
+  );
+
+  // If the user typed one side before the live order book finished loading,
+  // fill the empty complementary side once the first quote arrives.
+  useEffect(() => {
+    if (pricingMode === "custom" || bookQuote === null || anchorSide === null) return;
+    const rate = targetRateForMode(bookQuote, direction, pricingMode);
+    if (anchorSide === "to" && toAmount.trim() !== "" && fromAmount.trim() === "") {
+      setFromAmount(
+        computeCounterAmount({
+          editedSide: "to",
+          editedValue: toAmount,
+          direction,
+          assetSymbol,
+          rate,
+          mode: pricingMode,
+        }),
+      );
+    } else if (anchorSide === "from" && fromAmount.trim() !== "" && toAmount.trim() === "") {
+      setToAmount(
+        computeCounterAmount({
+          editedSide: "from",
+          editedValue: fromAmount,
+          direction,
+          assetSymbol,
+          rate,
+          mode: pricingMode,
+        }),
+      );
+    }
+  }, [bookQuote, pricingMode, anchorSide, direction, assetSymbol, fromAmount, toAmount]);
+
+  const handleFromChange = (next: string) => {
+    setFromAmount(next);
+    setAnchorSide("from");
+    if (pricingMode !== "custom" && bookQuote !== null) {
+      const rate = targetRateForMode(bookQuote, direction, pricingMode);
+      setToAmount(
+        computeCounterAmount({
+          editedSide: "from",
+          editedValue: next,
+          direction,
+          assetSymbol,
+          rate,
+          mode: pricingMode,
+        }),
+      );
+    }
+  };
+
+  const handleToChange = (next: string) => {
+    setToAmount(next);
+    setAnchorSide("to");
+    if (pricingMode !== "custom" && bookQuote !== null) {
+      const rate = targetRateForMode(bookQuote, direction, pricingMode);
+      setFromAmount(
+        computeCounterAmount({
+          editedSide: "to",
+          editedValue: next,
+          direction,
+          assetSymbol,
+          rate,
+          mode: pricingMode,
+        }),
+      );
+    }
+  };
+
+  const selectPricingMode = (nextMode: OrderPricingMode) => {
+    setPricingMode(nextMode);
+    if (nextMode === "custom" || bookQuote === null) return;
+    const rate = targetRateForMode(bookQuote, direction, nextMode);
+    const activeAnchor =
+      anchorSide ?? (toAmount.trim() !== "" ? "to" : fromAmount.trim() !== "" ? "from" : null);
+    if (activeAnchor === "to" && toAmount.trim() !== "") {
+      setFromAmount(
+        computeCounterAmount({
+          editedSide: "to",
+          editedValue: toAmount,
+          direction,
+          assetSymbol,
+          rate,
+          mode: nextMode,
+        }),
+      );
+    } else if (activeAnchor === "from" && fromAmount.trim() !== "") {
+      setToAmount(
+        computeCounterAmount({
+          editedSide: "from",
+          editedValue: fromAmount,
+          direction,
+          assetSymbol,
+          rate,
+          mode: nextMode,
+        }),
+      );
+    }
+  };
+
+  const handleAssetChange = (next: EthAssetSymbol) => {
+    setAssetSymbol(next);
+    if (pricingMode === "custom") return;
+    const nextQuote = deriveBookPairQuote(bookOrders ?? [], next);
+    if (nextQuote === null) return;
+    const rate = targetRateForMode(nextQuote, direction, pricingMode);
+    const qrlSide: "from" | "to" = direction === "eth->qrl" ? "to" : "from";
+    const qrlValue = qrlSide === "to" ? toAmount : fromAmount;
+    if (qrlValue.trim() !== "") {
+      const nextEth = computeCounterAmount({
+        editedSide: qrlSide,
+        editedValue: qrlValue,
+        direction,
+        assetSymbol: next,
+        rate,
+        mode: pricingMode,
+      });
+      setAnchorSide(qrlSide);
+      if (qrlSide === "to") setFromAmount(nextEth);
+      else setToAmount(nextEth);
+    }
+  };
+
+  const handleFlipDirection = () => {
+    const nextDirection: Direction = direction === "eth->qrl" ? "qrl->eth" : "eth->qrl";
+    setDirection(nextDirection);
+    if (pricingMode !== "custom" && bookQuote !== null) {
+      const nextAnchor: "from" | "to" | null =
+        anchorSide === "from"
+          ? "to"
+          : anchorSide === "to"
+            ? "from"
+            : toAmount.trim() !== ""
+              ? "from"
+              : fromAmount.trim() !== ""
+                ? "to"
+                : null;
+      const anchoredValue =
+        anchorSide === "from"
+          ? fromAmount
+          : anchorSide === "to"
+            ? toAmount
+            : toAmount.trim() !== ""
+              ? toAmount
+              : fromAmount;
+      setAnchorSide(nextAnchor);
+      if (nextAnchor !== null && anchoredValue.trim() !== "") {
+        const rate = targetRateForMode(bookQuote, nextDirection, pricingMode);
+        const computed = computeCounterAmount({
+          editedSide: nextAnchor,
+          editedValue: anchoredValue,
+          direction: nextDirection,
+          assetSymbol,
+          rate,
+          mode: pricingMode,
+        });
+        if (nextAnchor === "from") {
+          setFromAmount(anchoredValue);
+          setToAmount(computed);
+        } else {
+          setToAmount(anchoredValue);
+          setFromAmount(computed);
+        }
+        return;
+      }
+    }
+    setFromAmount(toAmount);
+    setToAmount(fromAmount);
+  };
+
+  const rateAssessment = useMemo(
+    () =>
+      assessOrderRate({
+        direction,
+        assetSymbol,
+        fromAmount,
+        toAmount,
+        quote: bookQuote,
+      }),
+    [direction, assetSymbol, fromAmount, toAmount, bookQuote],
+  );
+
+  const ethInputUnits = tryParsePositiveUnits(
+    direction === "eth->qrl" ? fromAmount : toAmount,
+    asset.decimals,
+  );
+  const qrlInputWei = tryParsePositiveUnits(direction === "eth->qrl" ? toAmount : fromAmount, 18);
+  const minAmountHint =
+    ethInputUnits !== null && ethInputUnits < asset.minBaseUnits
+      ? `Minimum ${asset.symbol} amount is ${trimAmount(asset.minBaseUnits, asset.decimals)} ${asset.symbol}.`
+      : qrlInputWei !== null && qrlInputWei < MIN_QRL_AMOUNT_WEI
+        ? `Minimum ${QRL_LEG.display} amount is ${trimAmount(MIN_QRL_AMOUNT_WEI, 18)} ${QRL_LEG.display}.`
+        : null;
 
   const ethBalance = useLegBalance("eth", ethAccount);
   const qrlBalance = useLegBalance("qrl", qrlAccount);
@@ -815,7 +1035,7 @@ export function PostOrderCard({
       value={assetSymbol}
       onChange={(e) => {
         const next = ethAssetSymbolOrNull(e.target.value);
-        if (next !== null) setAssetSymbol(next);
+        if (next !== null) handleAssetChange(next);
       }}
       className="absolute top-1/2 right-2 -translate-y-1/2 rounded-md border border-border/60 bg-muted/40 px-1.5 py-1 text-sm font-medium text-muted-foreground"
     >
@@ -962,26 +1182,84 @@ export function PostOrderCard({
           </div>
         ) : null}
 
-        {legBox("You give", direction === "eth->qrl" ? "eth" : "qrl", fromAmount, setFromAmount)}
+        {legBox("You give", direction === "eth->qrl" ? "eth" : "qrl", fromAmount, handleFromChange)}
         <div className="flex justify-center">
           <Button
             variant="outline"
             size="icon"
             aria-label="switch direction"
-            onClick={() => {
-              setDirection((d) => (d === "eth->qrl" ? "qrl->eth" : "eth->qrl"));
-              setFromAmount(toAmount);
-              setToAmount(fromAmount);
-            }}
+            onClick={handleFlipDirection}
           >
             <ArrowDownUp className="h-4 w-4" />
           </Button>
         </div>
-        {legBox("You want", direction === "eth->qrl" ? "qrl" : "eth", toAmount, setToAmount)}
+        {legBox("You want", direction === "eth->qrl" ? "qrl" : "eth", toAmount, handleToChange)}
+
+        {bookQuote !== null ? (
+          <div
+            data-testid="post-pricing-bar"
+            className="flex flex-wrap items-center justify-between gap-2 text-xs"
+          >
+            <span className="text-muted-foreground">Auto-price</span>
+            <div role="group" aria-label="Order pricing mode" className="flex gap-1">
+              {PRICING_MODE_OPTIONS.map((opt) => {
+                const title =
+                  opt.id === "fast"
+                    ? direction === "eth->qrl"
+                      ? "Match the best ask so makers and takers can fill quickly"
+                      : "Match the best bid so makers and takers can fill quickly"
+                    : opt.id === "mid"
+                      ? "Use the order book midpoint"
+                      : opt.id === "join"
+                        ? direction === "eth->qrl"
+                          ? "Match the best existing bid on the book"
+                          : "Match the best existing ask on the book"
+                        : "Enter both amounts independently";
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    aria-pressed={pricingMode === opt.id}
+                    title={title}
+                    onClick={() => selectPricingMode(opt.id)}
+                    className={cn(
+                      "rounded-md px-2 py-1 text-xs font-medium transition-colors",
+                      pricingMode === opt.id
+                        ? "bg-muted/60 text-foreground"
+                        : "text-muted-foreground hover:bg-muted/40",
+                    )}
+                  >
+                    {opt.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        ) : null}
 
         <div className="space-y-1.5 rounded-md border border-border/60 bg-muted/20 p-3 text-sm">
+          {rateAssessment !== null ? (
+            <div className="flex items-start justify-between gap-4" data-testid="post-rate-row">
+              <span className="shrink-0 text-muted-foreground">Rate</span>
+              <span className="min-w-0 text-right text-xs">
+                <span className="font-numeric font-medium text-foreground">
+                  {rateAssessment.formattedRate} {asset.symbol} / QRL
+                </span>
+                {rateAssessment.relation !== null ? (
+                  <span
+                    className={cn(
+                      "block text-[11px]",
+                      rateAssessment.warning ? "text-amber-400" : "text-muted-foreground",
+                    )}
+                  >
+                    {rateAssessment.relation}
+                  </span>
+                ) : null}
+              </span>
+            </div>
+          ) : null}
           <div className="flex items-start justify-between gap-4">
-            <span className="text-muted-foreground">Receive {toSymbol} to</span>
+            <span className="shrink-0 text-muted-foreground">Receive {toSymbol} to</span>
             <span className="min-w-0 text-right text-xs text-blue-accent">
               {direction === "eth->qrl" ? (
                 qrlAccount ? (
@@ -997,14 +1275,14 @@ export function PostOrderCard({
             </span>
           </div>
           <div className="flex items-start justify-between gap-4">
-            <span className="text-muted-foreground">Order signature</span>
+            <span className="shrink-0 text-muted-foreground">Order signature</span>
             <span className="text-right text-xs font-medium text-secondary">
               {orderSigningLabel(qrlWalletRdns)}
             </span>
           </div>
-          <div className="flex justify-between">
-            <span className="text-muted-foreground">Take-back times</span>
-            <span className="font-numeric">
+          <div className="flex items-start justify-between gap-4">
+            <span className="shrink-0 text-muted-foreground">Take-back times</span>
+            <span className="font-numeric text-right text-xs">
               {prefund
                 ? "You can take yours back after 48h, the taker after 1h"
                 : "You can take yours back after 2h, the taker after 1h"}
@@ -1067,6 +1345,12 @@ export function PostOrderCard({
             </div>
           ) : null}
         </div>
+
+        {minAmountHint !== null && zeroGasWarning === null ? (
+          <p data-testid="post-min-hint" className="text-xs text-amber-400">
+            {minAmountHint}
+          </p>
+        ) : null}
 
         {zeroGasWarning !== null ? (
           <p
