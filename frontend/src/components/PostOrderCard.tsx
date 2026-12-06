@@ -1026,13 +1026,17 @@ export function PostOrderCard({
             </span>
           </label>
           {prefund ? (
-            <p className="rounded-md border border-border/60 bg-muted/20 p-3 text-xs leading-relaxed text-muted-foreground">
-              Your {fromSymbol} goes into the swap contract right away, so takers can see the order
-              is backed. When someone accepts, your only step is one cheap transaction that names
-              them as the receiver. Until then you can take your funds back at any time. Even if you
-              lose this browser&apos;s data, the funds stay yours and you can take them back after
-              the 48h time runs out (use the lock transaction in your wallet history).
-            </p>
+            <details data-testid="post-lock-details" className="text-xs text-muted-foreground">
+              <summary className="cursor-pointer">How locking works</summary>
+              <p className="mt-1 rounded-md border border-border/60 bg-muted/20 p-3 leading-relaxed">
+                Your {fromSymbol} goes into the swap contract right away, so takers can see the
+                order is backed. When someone accepts, your only step is one cheap transaction that
+                names them as the receiver. Until then you can take your funds back at any time.
+                Even if you lose this browser&apos;s data, the funds stay yours and you can take
+                them back after the 48h time runs out (use the lock transaction in your wallet
+                history).
+              </p>
+            </details>
           ) : null}
           <label className="flex cursor-pointer items-center gap-2 text-sm">
             <input
@@ -1128,17 +1132,20 @@ export function PostOrderCard({
             }}
           />
         ) : null}
-        <p className="text-xs leading-relaxed text-muted-foreground">
-          {prefund
-            ? "Your funds are locked in the swap contract when you post. The swap still completes on both sides, or each side gets its own funds back after the time runs out."
-            : "Posting is free and locks nothing. When a taker accepts, you lock first. The swap then completes on both sides, or each side gets its own funds back after the time runs out."}
-        </p>
-        <p className="text-xs leading-relaxed text-muted-foreground">
-          MyQRLWallet signs the complete terms of your order before publishing. Connect MyQRLWallet
-          Extension or the MyQRLWallet web wallet. The signature covers both networks and this
-          version of the contracts. Your browser checks it. No transaction or funds move during
-          signing.
-        </p>
+        <details data-testid="post-happens-details" className="text-xs text-muted-foreground">
+          <summary className="cursor-pointer">What happens when you post</summary>
+          <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
+            {prefund
+              ? "Your funds are locked in the swap contract when you post. The swap still completes on both sides, or each side gets its own funds back after the time runs out."
+              : "Posting is free and locks nothing. When a taker accepts, you lock first. The swap then completes on both sides, or each side gets its own funds back after the time runs out."}
+          </p>
+          <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
+            MyQRLWallet signs the complete terms of your order before publishing. Connect
+            MyQRLWallet Extension or the MyQRLWallet web wallet. The signature covers both networks
+            and this version of the contracts. Your browser checks it. No transaction or funds move
+            during signing.
+          </p>
+        </details>
       </CardContent>
     </Card>
   );
