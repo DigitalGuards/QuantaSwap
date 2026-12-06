@@ -5,6 +5,7 @@
 import { act, cleanup, renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { LegKey } from "@/config";
+import { InvalidAddressError } from "@/utils/guards";
 
 const calls: string[] = [];
 const answers: Record<string, bigint | Error> = {};
@@ -93,6 +94,23 @@ describe("useLegBalance", () => {
     });
     expect(calls).toHaveLength(3);
     expect(result.current).toBeNull();
+  });
+
+  it("does not try again after an error no retry can cure, and still retries a network error", async () => {
+    answers[`eth:${ETH_A}`] = new InvalidAddressError("Expected a 20-byte Ethereum address");
+    answers[`qrl:${QRL_A}`] = new Error("rpc down");
+    const bad = renderHook(() => useLegBalance("eth", ETH_A));
+    const net = renderHook(() => useLegBalance("qrl", QRL_A));
+    await act(async () => {
+      await Promise.resolve();
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(BALANCE_RETRY_MAX_MS * 3);
+    });
+    expect(calls.filter((c) => c === `eth:${ETH_A}`)).toHaveLength(1);
+    expect(calls.filter((c) => c === `qrl:${QRL_A}`).length).toBeGreaterThan(2);
+    expect(bad.result.current).toBeNull();
+    expect(net.result.current).toBeNull();
   });
 
   it("caps the wait between tries of a failing read", () => {

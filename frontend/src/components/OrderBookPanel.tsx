@@ -824,8 +824,8 @@ export function OrderBookPanel({
           ) : qrlBalance === 0n && (ethBalance === null || ethBalance > 0n) ? (
             <p data-testid="book-empty-qrl-tip" className="text-xs text-identity-accent">
               {asset.address === null
-                ? `Your QRL address holds 0 ${QRL_LEG.display}. Take an ask above to receive your first ${QRL_LEG.display}. A maker that runs the reference maker software usually pays the fee for the ${QRL_LEG.display} payout. This page cannot check that this maker does.`
-                : `Your QRL address holds 0 ${QRL_LEG.display}. To receive your first ${QRL_LEG.display}, take an ask above. You pay with ${pair} on ${ETH_LEG.name}, so you also need some ${pair} and a little ${ETH_LEG.display} for the network fee. A maker that runs the reference maker software usually pays the fee for the ${QRL_LEG.display} payout. This page cannot check that this maker does.`}
+                ? `Your QRL address holds 0 ${QRL_LEG.display}. Take an ask above to receive your first ${QRL_LEG.display}. A maker that runs the reference maker software usually pays the fee for the ${QRL_LEG.display} payout. This page cannot check that a given maker does.`
+                : `Your QRL address holds 0 ${QRL_LEG.display}. To receive your first ${QRL_LEG.display}, take an ask above. You pay with ${pair} on ${ETH_LEG.name}, so you also need some ${pair} and a little ${ETH_LEG.display} for the network fee. A maker that runs the reference maker software usually pays the fee for the ${QRL_LEG.display} payout. This page cannot check that a given maker does.`}
             </p>
           ) : null}
           {takeDisabled ? (

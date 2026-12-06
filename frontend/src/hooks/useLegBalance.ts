@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import type { LegKey } from "@/config";
 import { getNativeBalance } from "@/lib/htlc";
+import { InvalidAddressError } from "@/utils/guards";
 
 /** Re-check interval when a connected address reads zero balance, so funding
  *  the wallet clears zero-balance guidance automatically. */
@@ -39,8 +40,9 @@ export function useLegBalance(
     let running = false;
     let failures = 0;
     let lastWasZero = false;
-    // The last reading that succeeded was 0: a later outage must not hold the
-    // stale zero longer than the zero poll would.
+    // The last reading that succeeded was 0: while reads fail, the retry wait
+    // stays within the zero poll, so a recovery shows up as fast as it would
+    // on a poll. The old 0 stays in place through the outage.
     let lastGoodWasZero = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
 
@@ -67,10 +69,12 @@ export function useLegBalance(
                 : { key: readKey, value },
             );
           },
-          () => {
+          (err: unknown) => {
             if (!alive) return;
-            failures += 1;
             lastWasZero = false;
+            // A malformed address stays malformed: no retry can cure it.
+            if (err instanceof InvalidAddressError) return;
+            failures += 1;
           },
         )
         .finally(() => {

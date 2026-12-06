@@ -27,6 +27,14 @@ export class InvalidInputError extends Error {
   }
 }
 
+/** The address given to a balance read is malformed. No retry can cure it. */
+export class InvalidAddressError extends InvalidInputError {
+  constructor(message: string) {
+    super(message);
+    this.name = "InvalidAddressError";
+  }
+}
+
 export function requireHex(value: unknown): `0x${string}` {
   if (!isHex(value)) throw new InvalidInputError("Invalid hexadecimal response");
   return value;

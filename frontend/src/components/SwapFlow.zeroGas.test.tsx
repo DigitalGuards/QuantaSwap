@@ -154,7 +154,7 @@ describe("SwapFlow empty-address taker claim UX", () => {
     balances[`qrl:${TAKER_QRL}`] = 0n;
     legStatus.eth = 1;
     legStatus.qrl = 1;
-    legTimeoutIn.qrl = 9000;
+    legTimeoutIn.qrl = 10_000;
     markFreshSwap(HASHLOCK);
     renderFlow(makeSwap("taker"));
     await flush();
@@ -162,9 +162,11 @@ describe("SwapFlow empty-address taker claim UX", () => {
     await flush(5_000);
     const note = screen.getByTestId("claim-zero-gas-note").textContent;
     expect(note).toContain(
-      `collected by ${new Date((NOW + 9000 - CLAIM_MARGIN_S) * 1000).toLocaleString()}`,
+      `collected by ${new Date((NOW + 10_000 - CLAIM_MARGIN_S) * 1000).toLocaleString()}`,
     );
+    expect(note).toContain(`collected it by ${new Date((NOW + 10_000) * 1000).toLocaleString()}`);
     expect(note).not.toContain(new Date((NOW + 7200 - CLAIM_MARGIN_S) * 1000).toLocaleString());
+    expect(note).not.toContain(new Date((NOW + 7200) * 1000).toLocaleString());
   });
 
   it("suppresses auto-start for a 0-Quanta taker, explains options, and lets a funded account collect", async () => {
@@ -189,11 +191,11 @@ describe("SwapFlow empty-address taker claim UX", () => {
     // The note says what the page can know, names the collect-by time in local
     // time and keeps one plain risk sentence.
     const cutoffText = new Date((NOW + 7200 - CLAIM_MARGIN_S) * 1000).toLocaleString();
+    const takeBackText = new Date((NOW + 7200) * 1000).toLocaleString();
+    const riskText = `If nobody has collected it by ${takeBackText}, your maker can take it back, and your maker has already received your payment.`;
     expect(duringHoldNote.textContent).toContain("This page cannot check that yours does.");
     expect(duringHoldNote.textContent).toContain(`collected by ${cutoffText}`);
-    expect(duringHoldNote.textContent).toContain(
-      "After that it can go back to your maker, who has already received your payment.",
-    );
+    expect(duringHoldNote.textContent).toContain(riskText);
     expect(duringHoldNote.textContent).not.toContain("normally collects");
     const holdStatus = screen.getByTestId("swap-now").textContent;
     expect(holdStatus).toContain("the Collect button appears.");
@@ -206,9 +208,8 @@ describe("SwapFlow empty-address taker claim UX", () => {
     const postHoldStatus = screen.getByTestId("swap-now").textContent;
     expect(postHoldStatus).toContain("This page cannot check that yours does.");
     expect(postHoldStatus).toContain(`collected by ${cutoffText}`);
-    expect(postHoldStatus).toContain(
-      "it can go back to your maker, who has already received your payment",
-    );
+    expect(postHoldStatus).toContain(riskText);
+
     const postHoldNote = screen.getByTestId("claim-zero-gas-note");
     expect(postHoldNote.textContent).toContain("switch to any funded");
     expect(postHoldNote.textContent).toContain(`collected by ${cutoffText}`);

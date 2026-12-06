@@ -281,10 +281,11 @@ export const CLAIM_BALANCE_RECHECK_MS = 3_000;
  *  sender would otherwise see only a generic failure. A failed balance read
  *  fails open so an RPC hiccup never blocks a funded claimer. A zero stops
  *  the send only when a second reading, after a short wait, is also zero.
- *  It runs before the simulation and the fee estimate, so nothing that
- *  carries the code leaves the page when the sender has no fee coin. The same
- *  sender serves the maker's own collect and the collect for the taker, so
- *  the message names the two ways out that hold for both. */
+ *  It runs before the simulation and the fee estimate: when a balance read
+ *  confirms a zero, nothing that carries the code leaves the page. When a
+ *  read fails the collect goes on by design, and the simulation then carries
+ *  the code. The same sender serves the maker's own collect and the collect
+ *  for the taker, so the message names the two ways out that hold for both. */
 async function assertClaimSenderHasGas(leg: LegKey, account: string): Promise<void> {
   const first = await getNativeBalance(leg, account).catch(() => null);
   if (first !== 0n) return;

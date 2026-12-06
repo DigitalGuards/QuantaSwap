@@ -138,13 +138,13 @@ describe("OrderBookPanel zero-balance guidance", () => {
     renderBook();
     const nativeTip = await screen.findByTestId("book-empty-qrl-tip");
     expect(nativeTip.textContent).toContain("Take an ask above to receive your first Quanta.");
-    expect(nativeTip.textContent).toContain("This page cannot check that this maker does.");
+    expect(nativeTip.textContent).toContain("This page cannot check that a given maker does.");
     expect(nativeTip.textContent).not.toContain("USDC");
 
     fireEvent.click(screen.getByRole("tab", { name: "QRL/USDC" }));
     const tokenTip = await screen.findByTestId("book-empty-qrl-tip");
     expect(tokenTip.textContent).toContain("you also need some USDC and a little ETH");
-    expect(tokenTip.textContent).toContain("This page cannot check that this maker does.");
+    expect(tokenTip.textContent).toContain("This page cannot check that a given maker does.");
   });
 
   it("blocks taking a bid when the connected QRL wallet holds 0 Quanta", async () => {

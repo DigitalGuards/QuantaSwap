@@ -22,7 +22,7 @@ import {
 } from "./htlc";
 import { canonicalQip55QrlAddress } from "./qip55";
 import { encodeQrvmHtlc } from "./qrvmHtlc";
-import { isArray, isRecord } from "../utils/guards";
+import { InvalidAddressError, isArray, isRecord } from "../utils/guards";
 
 const HASHLOCK = `0x${"12".repeat(32)}`;
 const PREIMAGE = `0x${"34".repeat(32)}`;
@@ -210,5 +210,17 @@ describe("getNativeBalance", () => {
     await expect(getNativeBalance("eth", "not-an-address")).rejects.toThrow(
       /20-byte Ethereum address/,
     );
+  });
+
+  it("rejects a malformed address with InvalidAddressError before any request", async () => {
+    const fetchStub = vi.fn();
+    vi.stubGlobal("fetch", fetchStub);
+    await expect(getNativeBalance("eth", "not-an-address")).rejects.toBeInstanceOf(
+      InvalidAddressError,
+    );
+    await expect(getNativeBalance("qrl", "not-an-address")).rejects.toBeInstanceOf(
+      InvalidAddressError,
+    );
+    expect(fetchStub).not.toHaveBeenCalled();
   });
 });
