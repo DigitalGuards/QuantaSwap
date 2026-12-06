@@ -3,6 +3,23 @@ import { LOCAL_RETAINED_ORDER_BUDGET } from "./admission.js";
 
 export type MakerStatus = "starting" | "ok" | "degraded";
 
+/** What the request mode adds to the snapshot. Counts and reason codes only:
+ *  no account, order id, token or amount. */
+export interface RequestModeHealth {
+  /** Seconds since the last quote the book accepted; null before the first. */
+  lastQuoteAgeS: number | null;
+  /** Quotes currently usable to match a request. */
+  publishedQuotes: number;
+  inFlight: number;
+  unanswered: number;
+  /** Fills in the last 24 hours. */
+  fillsLastDay: number;
+  /** False while the book answers 404 on the made-to-size routes. */
+  bookSupportsRequests: boolean;
+  /** The most recent refusal reason codes, newest last. */
+  lastRefusals: string[];
+}
+
 export interface HealthSnapshot {
   status: MakerStatus;
   ready: boolean;
@@ -33,6 +50,8 @@ export interface HealthSnapshot {
    *  receive, nothing an operator does clears one, so these are reported and
    *  never gate a drain; they are dismissed explicitly. */
   parkedCounterpartyCredits: number;
+  /** Present on a request maker only. */
+  requestMode?: RequestModeHealth;
 }
 
 const iso = (value: number | null): string | null =>
@@ -54,6 +73,7 @@ export class MakerHealth {
   private admissionRetryAt = 0;
   private strandedCredits = 0;
   private parkedCounterpartyCredits = 0;
+  private requestMode: RequestModeHealth | null = null;
 
   constructor(
     private readonly opts: {
@@ -81,6 +101,11 @@ export class MakerHealth {
    *  may be permanently unclearable and must never gate a drain. */
   markParkedCounterpartyCredits(count: number): void {
     this.parkedCounterpartyCredits = count;
+  }
+
+  /** Set by a request maker each tick; a ladder maker never calls it. */
+  markRequestMode(info: RequestModeHealth): void {
+    this.requestMode = { ...info, lastRefusals: [...info.lastRefusals] };
   }
 
   markQuoteAdmission(retainedOrders: number, retryAt: number): void {
@@ -152,6 +177,14 @@ export class MakerHealth {
       },
       strandedCredits: this.strandedCredits,
       parkedCounterpartyCredits: this.parkedCounterpartyCredits,
+      ...(this.requestMode === null
+        ? {}
+        : {
+            requestMode: {
+              ...this.requestMode,
+              lastRefusals: [...this.requestMode.lastRefusals],
+            },
+          }),
     };
   }
 

@@ -170,6 +170,12 @@ export class EthLeg implements LegSender {
     return this.provider.getBalance(this.address);
   }
 
+  /** The native balance of any account, for the request mode's check that a
+   *  requester can pay. */
+  async balanceOf(account: string): Promise<bigint> {
+    return this.provider.getBalance(account);
+  }
+
   /** Sends to the HTLC by default; ERC-20 approvals pass the token
    *  contract as `to`. Success is judged by the receipt status alone
    *  (wait() throws on a reverted tx), never by decoded return data, so
@@ -242,6 +248,18 @@ export class QrlLeg implements LegSender {
     await assertQrlRuntime(this.rpc);
     const balance: unknown = await withTimeout(
       this.web3.qrl.getBalance(this.address),
+      this.netTimeoutMs,
+      "qrl getBalance",
+    );
+    return qrlUint(balance);
+  }
+
+  /** The balance of any account, for the request mode's check that a
+   *  requester can pay. */
+  async balanceOf(account: string): Promise<bigint> {
+    await assertQrlRuntime(this.rpc);
+    const balance: unknown = await withTimeout(
+      this.web3.qrl.getBalance(account),
       this.netTimeoutMs,
       "qrl getBalance",
     );

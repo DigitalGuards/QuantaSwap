@@ -21,7 +21,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { basename, dirname, join } from "node:path";
-import { isAssetSymbol } from "./assets.js";
+import { isAssetSymbol, type AssetSymbol } from "./assets.js";
 import {
   orderRetentionUntil,
   parseAdmissionRecords,
@@ -36,6 +36,7 @@ import type {
   FillIntentAuthV1,
   ManagedOrder,
   ManagedProtocolV1,
+  ManagedRequestV1,
   SelectedFillIntentV1,
 } from "./policy.js";
 import {
@@ -50,6 +51,8 @@ import {
   deriveOrderV1Id,
   EMPTY_CAPABILITY_COMMITMENT,
   MAKER_CAPABILITY_DOMAIN,
+  SHARE_CAPABILITY_DOMAIN,
+  isRestricted,
   verifyFillIntentV1,
   verifyOfficialV1Proof,
   type CanonicalOrderV1Body,
@@ -69,7 +72,39 @@ interface StateEnvelope {
    *  them, because the order is retired precisely so it stops holding a
    *  listing slot, and the money is still in the contract. */
   strandedCredits?: StrandedCredit[];
+  /** "request" on a request maker's file. Absent on a ladder maker's file,
+   *  so neither kind of process opens the other's state. */
+  mode?: StateMode;
+  /** Fills of the last 24 hours, kept for the hour and day budgets. They
+   *  outlive the orders that created them. Written in the same commit as the
+   *  fill proof. */
+  fills?: FillRecord[];
+  /** Taker QRL accounts that must wait before a new request is answered. */
+  cooldown?: CooldownRecord[];
 }
+
+export type StateMode = "ladder" | "request";
+
+export interface FillRecord {
+  orderId: string;
+  asset: AssetSymbol;
+  /** Seconds. When the fill proof was persisted. */
+  at: number;
+  /** The order's size in the asset's base units, decimal string. */
+  assetUnits: string;
+}
+
+export interface CooldownRecord {
+  /** Lower-case QRL account. */
+  account: string;
+  /** Seconds. The account is refused until then. */
+  until: number;
+}
+
+/** A fill stays in the log for a day: the longest budget window. */
+export const FILL_LOG_WINDOW_S = 24 * 3600;
+const MAX_FILL_RECORDS = 1024;
+const MAX_COOLDOWN_RECORDS = 1024;
 
 /**
  * One payout the contract refused to move often enough, over long enough, that
@@ -190,6 +225,7 @@ type PersistedOrder = Omit<
   | "asset"
   | "deployment"
   | "protocol"
+  | "request"
 > & {
   level?: number;
   quotedMidMilli?: string | null;
@@ -202,6 +238,7 @@ type PersistedOrder = Omit<
   asset?: string;
   deployment?: unknown;
   protocol?: unknown;
+  request?: unknown;
 };
 
 function isPersistedOrder(value: unknown): value is PersistedOrder {
@@ -1461,11 +1498,66 @@ function parseCancelProof(
   return { cancel, auth };
 }
 
+function parseRequestInfo(
+  raw: unknown,
+  field: string,
+): ManagedRequestV1 | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  const info = proofObject(raw, field);
+  exactProofKeys(
+    info,
+    [
+      "version",
+      "requestDigest",
+      "shareToken",
+      "quoteDigest",
+      "sponsored",
+      "assetUnits",
+    ],
+    field,
+  );
+  if (info["version"] !== 1) throw new Error(`${field}.version is malformed`);
+  if (typeof info["sponsored"] !== "boolean") {
+    throw new Error(`${field}.sponsored is malformed`);
+  }
+  return {
+    version: 1,
+    requestDigest: proofString(
+      info["requestDigest"],
+      BYTES32_RE,
+      `${field}.requestDigest`,
+    ),
+    shareToken: proofString(
+      info["shareToken"],
+      /^[0-9a-f]{64}$/,
+      `${field}.shareToken`,
+    ),
+    quoteDigest: proofString(
+      info["quoteDigest"],
+      BYTES32_RE,
+      `${field}.quoteDigest`,
+    ),
+    sponsored: info["sponsored"],
+    assetUnits: proofString(
+      info["assetUnits"],
+      AMOUNT_RE,
+      `${field}.assetUnits`,
+    ),
+  };
+}
+
 function parseProtocol(
   raw: unknown,
   order: PersistedOrder,
+  mode: StateMode,
+  request: ManagedRequestV1 | undefined,
 ): ManagedProtocolV1 | undefined {
-  if (raw === undefined || raw === null) return undefined;
+  if (raw === undefined || raw === null) {
+    if (request !== undefined) {
+      throw new Error(`order ${order.id} request state has no protocol state`);
+    }
+    return undefined;
+  }
   const field = `order ${order.id} protocol state`;
   const protocol = proofObject(raw, field);
   const allowed = new Set([
@@ -1499,7 +1591,16 @@ function parseProtocol(
   const fillAcknowledged = protocol["fillAcknowledged"] === true;
   const releaseObserved = protocol["releaseObserved"] === true;
   const orderBody = parseCanonicalOrder(protocol["order"], `${field}.order`);
-  if (orderBody.visibility !== "public") {
+  const restricted = mode === "request";
+  if (restricted) {
+    // A request maker's file holds only the private, taker-restricted orders
+    // it signed for a swap request.
+    if (!isRestricted(orderBody) || request === undefined) {
+      throw new Error(
+        `${field} is not a request order and does not belong in a request maker's state`,
+      );
+    }
+  } else if (orderBody.visibility !== "public" || request !== undefined) {
     throw new Error(
       `${field} is private and unsupported by the headless market maker`,
     );
@@ -1507,8 +1608,10 @@ function parseProtocol(
   const orderAuth = parseMakerAuth(protocol["orderAuth"], `${field}.orderAuth`);
   if (
     orderAuth.makerTokenCommitment === EMPTY_CAPABILITY_COMMITMENT ||
-    (orderBody.visibility === "public" &&
-      orderAuth.shareTokenCommitment !== EMPTY_CAPABILITY_COMMITMENT)
+    (request === undefined
+      ? orderAuth.shareTokenCommitment !== EMPTY_CAPABILITY_COMMITMENT
+      : orderAuth.shareTokenCommitment !==
+        capabilityCommitment(SHARE_CAPABILITY_DOMAIN, request.shareToken))
   ) {
     throw new Error(`${field} capability commitments are malformed`);
   }
@@ -1571,6 +1674,14 @@ function parseProtocol(
           orderDigest,
           orderAuth,
         );
+  if (
+    selectedIntent !== undefined &&
+    request !== undefined &&
+    (selectedIntent.intent.takerEthAccount !== orderBody.allowedTakerEth ||
+      selectedIntent.intent.takerQrlAccount !== orderBody.allowedTakerQrl)
+  ) {
+    throw new Error(`${field}.selectedIntent is not from an allowed taker`);
+  }
   const fillProof =
     protocol["fillProof"] === undefined || protocol["fillProof"] === null
       ? undefined
@@ -1651,6 +1762,60 @@ function parseProtocol(
   };
 }
 
+function parseFillLog(raw: unknown): FillRecord[] {
+  if (raw === undefined) return [];
+  if (!isArray(raw) || raw.length > MAX_FILL_RECORDS) {
+    throw new Error("fill log is malformed");
+  }
+  return raw.map((item: unknown) => {
+    if (
+      !isRecord(item) ||
+      Object.keys(item).length !== 4 ||
+      typeof item["orderId"] !== "string" ||
+      !/^[0-9a-f]{64}$/.test(item["orderId"]) ||
+      typeof item["asset"] !== "string" ||
+      !isAssetSymbol(item["asset"]) ||
+      typeof item["at"] !== "number" ||
+      !Number.isSafeInteger(item["at"]) ||
+      item["at"] <= 0 ||
+      typeof item["assetUnits"] !== "string" ||
+      !AMOUNT_RE.test(item["assetUnits"])
+    ) {
+      throw new Error("fill record is malformed");
+    }
+    return {
+      orderId: item["orderId"],
+      asset: item["asset"],
+      at: item["at"],
+      assetUnits: item["assetUnits"],
+    };
+  });
+}
+
+function parseCooldowns(raw: unknown): CooldownRecord[] {
+  if (raw === undefined) return [];
+  if (!isArray(raw) || raw.length > MAX_COOLDOWN_RECORDS) {
+    throw new Error("cooldown list is malformed");
+  }
+  const seen = new Set<string>();
+  return raw.map((item: unknown) => {
+    if (
+      !isRecord(item) ||
+      Object.keys(item).length !== 2 ||
+      typeof item["account"] !== "string" ||
+      !QRL_ADDRESS_RE.test(item["account"]) ||
+      seen.has(item["account"]) ||
+      typeof item["until"] !== "number" ||
+      !Number.isSafeInteger(item["until"]) ||
+      item["until"] <= 0
+    ) {
+      throw new Error("cooldown record is malformed");
+    }
+    seen.add(item["account"]);
+    return { account: item["account"], until: item["until"] };
+  });
+}
+
 const recoveryError = (file: string, reason: string): Error =>
   new Error(
     `state file ${file}: ${reason}; refusing to run or re-lock. The file was left untouched. ` +
@@ -1661,6 +1826,8 @@ export class StateFile {
   private orders = new Map<string, ManagedOrder>();
   private admissions = new Map<string, number>();
   private stranded = new Map<string, StrandedCredit>();
+  private fillLog: FillRecord[] = [];
+  private cooldowns = new Map<string, number>();
   /** Anything hydration could not read, for the operator. Reported, never
    *  fatal: refusing to start over a reporting record would be worse. */
   readonly warnings: string[] = [];
@@ -1678,6 +1845,11 @@ export class StateFile {
      * writing the state file the new holder now owns.
      */
     private readonly assertOwned: () => void = () => {},
+    /** "request" for a request maker. The file then holds only request
+     *  orders, and a ladder maker refuses to open it. */
+    private readonly mode: StateMode = "ladder",
+    /** Seconds; injected so tests can drive the clock. */
+    private readonly clock: () => number = () => Math.floor(Date.now() / 1000),
   ) {
     let raw: string | null = null;
     try {
@@ -1717,6 +1889,20 @@ export class StateFile {
         "state envelope version or order list is malformed",
       );
     }
+    if (envelope.mode !== undefined && envelope.mode !== "request") {
+      throw recoveryError(this.file, "state mode is malformed");
+    }
+    const fileMode: StateMode =
+      envelope.mode === "request" ? "request" : "ladder";
+    if (
+      fileMode !== this.mode &&
+      !(envelope.orders.length === 0 && fileMode === "ladder")
+    ) {
+      throw recoveryError(
+        this.file,
+        `state belongs to a ${fileMode} maker and cannot be opened by a ${this.mode} maker`,
+      );
+    }
     let fileDeployment: DeploymentIdentity;
     try {
       fileDeployment = parseDeploymentIdentity(
@@ -1739,6 +1925,10 @@ export class StateFile {
       for (const entry of parseAdmissionRecords(envelope.admissions)) {
         this.admissions.set(entry.id, entry.retainUntil);
       }
+    }
+    this.fillLog = parseFillLog(envelope.fills);
+    for (const entry of parseCooldowns(envelope.cooldown)) {
+      this.cooldowns.set(entry.account, entry.until);
     }
     const parsedStranded = parseStrandedCredits(envelope.strandedCredits);
     for (const entry of parsedStranded.entries) {
@@ -1800,8 +1990,18 @@ export class StateFile {
         );
       }
       let protocol: ManagedProtocolV1 | undefined;
+      let request: ManagedRequestV1 | undefined;
       try {
-        protocol = parseProtocol(order.protocol, { ...order, asset });
+        request = parseRequestInfo(
+          order.request,
+          `order ${order.id} request state`,
+        );
+        protocol = parseProtocol(
+          order.protocol,
+          { ...order, asset },
+          this.mode,
+          request,
+        );
       } catch (err) {
         throw recoveryError(
           this.file,
@@ -1819,7 +2019,11 @@ export class StateFile {
       // These fields arrived before deployment binding. They remain
       // defaultable inside a correctly bound envelope so in-flight swaps
       // from that same deployment continue settling after an upgrade.
-      const { protocol: _rawProtocol, ...persisted } = order;
+      const {
+        protocol: _rawProtocol,
+        request: _rawRequest,
+        ...persisted
+      } = order;
       const managed: ManagedOrder = {
         ...persisted,
         level: order.level ?? 0,
@@ -1836,6 +2040,7 @@ export class StateFile {
         asset,
         deployment: orderDeployment,
         ...(protocol === undefined ? {} : { protocol }),
+        ...(request === undefined ? {} : { request }),
       };
       this.orders.set(order.id, managed);
       this.rememberAdmission(managed);
@@ -1939,6 +2144,96 @@ export class StateFile {
     }
   }
 
+  /** True while the id names a stored order or one the admission history
+   *  still retains. A request whose derived id is known is never answered
+   *  again, so one id never carries two signed bodies. */
+  knows(id: string, now: number): boolean {
+    this.assertHealthy();
+    return this.orders.has(id) || (this.admissions.get(id) ?? 0) > now;
+  }
+
+  /** The fills still inside the budget window, oldest first. */
+  fills(): FillRecord[] {
+    this.assertHealthy();
+    return this.liveFills();
+  }
+
+  /** Taker accounts under cooldown right now. */
+  cooldownAccounts(now: number): Set<string> {
+    this.assertHealthy();
+    return new Set(
+      [...this.cooldowns.entries()]
+        .filter(([, until]) => until > now)
+        .map(([account]) => account),
+    );
+  }
+
+  /** Refuse a taker account until `until`. Bounded: the entry that expires
+   *  first leaves when the list is full. */
+  addCooldown(account: string, until: number): void {
+    this.assertHealthy();
+    const key = account.toLowerCase();
+    const previous = this.cooldowns.get(key);
+    this.cooldowns.set(key, Math.max(previous ?? 0, until));
+    this.trimCooldowns();
+    try {
+      this.persist();
+    } catch (err) {
+      if (this.poisoned === null) {
+        if (previous === undefined) this.cooldowns.delete(key);
+        else this.cooldowns.set(key, previous);
+      }
+      throw err;
+    }
+  }
+
+  /** Store the order together with its fill in ONE commit, so the budgets
+   *  never lag the proof that spends them. */
+  upsertFilled(order: ManagedOrder, fill: FillRecord): void {
+    this.assertHealthy();
+    const previousLog = this.fillLog;
+    this.fillLog = [
+      ...this.fillLog.filter((entry) => entry.orderId !== fill.orderId),
+      fill,
+    ];
+    try {
+      this.upsert(order);
+    } catch (err) {
+      if (this.poisoned === null) this.fillLog = previousLog;
+      throw err;
+    }
+  }
+
+  private liveFills(): FillRecord[] {
+    const floor = this.clock() - FILL_LOG_WINDOW_S;
+    return this.fillLog
+      .filter((entry) => entry.at > floor)
+      .slice(-MAX_FILL_RECORDS);
+  }
+
+  private liveCooldowns(): CooldownRecord[] {
+    const now = this.clock();
+    return [...this.cooldowns.entries()]
+      .filter(([, until]) => until > now)
+      .map(([account, until]) => ({ account, until }));
+  }
+
+  private trimCooldowns(): void {
+    const now = this.clock();
+    for (const [account, until] of this.cooldowns) {
+      if (until <= now) this.cooldowns.delete(account);
+    }
+    while (this.cooldowns.size > MAX_COOLDOWN_RECORDS) {
+      let oldest: string | undefined;
+      for (const [account, until] of this.cooldowns) {
+        if (oldest === undefined || until < (this.cooldowns.get(oldest) ?? 0))
+          oldest = account;
+      }
+      if (oldest === undefined) break;
+      this.cooldowns.delete(oldest);
+    }
+  }
+
   upsert(order: ManagedOrder): void {
     this.assertHealthy();
     if (!sameDeployment(order.deployment, this.deployment)) {
@@ -1999,6 +2294,13 @@ export class StateFile {
         .filter(([, until]) => until > Math.floor(Date.now() / 1000))
         .map(([id, retainUntil]) => ({ id, retainUntil })),
       strandedCredits: [...this.stranded.values()],
+      ...(this.mode === "request"
+        ? {
+            mode: "request" as const,
+            fills: this.liveFills(),
+            cooldown: this.liveCooldowns(),
+          }
+        : {}),
     };
     let fileDescriptor: number | undefined;
     let renamed = false;

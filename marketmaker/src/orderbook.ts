@@ -21,12 +21,16 @@ import type {
   SignedCancelV1,
   SignedFillV1,
   SignedOrderV1,
+  SignedQuoteV2,
+  SwapRequestV1,
 } from "./protocol-signing.js";
 import {
   computeCancelDigest,
   computeFillDigest,
   computeOrderDigest,
+  computeSwapRequestDigest,
   deriveOrderV1Id,
+  parseSwapRequestV1,
 } from "./protocol-signing.js";
 
 export type OrderStatus = "open" | "accepted" | "locking" | "cancelled";
@@ -81,6 +85,8 @@ export class OrderBookConflictError extends Error {}
 export class OrderBookUnavailableError extends Error {}
 export class OrderBookCapacityError extends OrderBookUnavailableError {}
 export class OrderBookResponseError extends Error {}
+/** The book answers 404 on a made-to-size route: it predates the feature. */
+export class OrderBookRouteMissingError extends Error {}
 
 const BYTES32_RE = /^0x[0-9a-f]{64}$/;
 const ETH_ADDRESS_RE = /^0x[0-9a-f]{40}$/;
@@ -629,6 +635,10 @@ function makerTokenHeader(token: string | undefined): Record<string, string> {
   return token === undefined ? {} : { "X-Maker-Token": token };
 }
 
+function shareTokenHeader(token: string | undefined): Record<string, string> {
+  return token === undefined ? {} : { "X-Share-Token": token };
+}
+
 /** Legacy and liveness responses preserve their fields after shape validation. */
 function readOrderView(raw: unknown): OrderView {
   if (!isOrderView(raw))
@@ -738,6 +748,7 @@ export class OrderBookClient {
     path: string,
     body?: unknown,
     headers: Record<string, string> = {},
+    options: { routeMissingOn404?: boolean } = {},
   ): Promise<Record<string, unknown>> {
     let res: Response;
     try {
@@ -766,6 +777,12 @@ export class OrderBookClient {
       await res.body?.cancel().catch(() => undefined);
       throw new OrderBookUnavailableError(
         `order book is unavailable (HTTP ${res.status})`,
+      );
+    }
+    if (res.status === 404 && options.routeMissingOn404 === true) {
+      await res.body?.cancel().catch(() => undefined);
+      throw new OrderBookRouteMissingError(
+        "order book does not serve this route",
       );
     }
     let payload: unknown;
@@ -830,6 +847,41 @@ export class OrderBookClient {
         "headless market maker supports public signed orders only",
       );
     }
+    return this.postSigned(proof, makerToken, undefined);
+  }
+
+  /**
+   * Create the private, taker-restricted order of a made-to-size request. The
+   * raw share token comes from the request's derivation. Only an order that
+   * names both allowed takers passes, so the ladder's public-only rule stays
+   * in force for every other order.
+   */
+  async createSignedRestricted(
+    proof: SignedOrderV1,
+    makerToken: string,
+    shareToken: string,
+  ): Promise<{ order: OrderView; makerToken: string }> {
+    if (
+      proof.order.visibility !== "private" ||
+      proof.order.allowedTakerEth === undefined ||
+      proof.order.allowedTakerQrl === undefined
+    ) {
+      throw new Error(
+        "a restricted create needs a private order with both allowed takers",
+      );
+    }
+    return this.postSigned(
+      proof,
+      makerToken,
+      stringMatching(shareToken, MAKER_TOKEN_RE, "signed create shareToken"),
+    );
+  }
+
+  private async postSigned(
+    proof: SignedOrderV1,
+    makerToken: string,
+    shareToken: string | undefined,
+  ): Promise<{ order: OrderView; makerToken: string }> {
     const canonicalToken = stringMatching(
       makerToken,
       MAKER_TOKEN_RE,
@@ -838,6 +890,7 @@ export class OrderBookClient {
     const payload = await this.api("POST", "/orders/signed", {
       ...proof,
       makerToken: canonicalToken,
+      ...(shareToken === undefined ? {} : { shareToken }),
     });
     const response = record(payload, "signed create response");
     exactKeys(response, ["order", "makerToken"], "signed create response");
@@ -863,8 +916,14 @@ export class OrderBookClient {
     terminal?:
       | { fill: SignedFillV1; intent: SelectedFillIntentV1 }
       | { cancel: SignedCancelV1 },
+    shareToken?: string,
   ): Promise<OrderView> {
-    const payload = await this.api("GET", `/orders/${id}`);
+    const payload = await this.api(
+      "GET",
+      `/orders/${id}`,
+      undefined,
+      shareTokenHeader(shareToken),
+    );
     const response = record(payload, "signed get response");
     exactKeys(response, ["order"], "signed get response");
     const rawOrder = record(response["order"], "signed get response order");
@@ -885,8 +944,16 @@ export class OrderBookClient {
     return authenticateOpenView(rawOrder, order);
   }
 
-  async intents(id: string): Promise<SelectedFillIntentV1[]> {
-    const payload = await this.api("GET", `/orders/${id}/intents`);
+  async intents(
+    id: string,
+    makerToken?: string,
+  ): Promise<SelectedFillIntentV1[]> {
+    const payload = await this.api(
+      "GET",
+      `/orders/${id}/intents`,
+      undefined,
+      makerTokenHeader(makerToken),
+    );
     if (!isArray(payload.intents))
       throw new Error("fill intent response is malformed");
     return payload.intents.map(parseIntentRow);
@@ -979,5 +1046,59 @@ export class OrderBookClient {
         })
       ).order,
     );
+  }
+
+  /** Publish a signed quote. A book that predates the feature answers 404
+   *  and the call throws OrderBookRouteMissingError. A 409 (an older or
+   *  conflicting quote) throws OrderBookConflictError. */
+  async postQuote(signed: SignedQuoteV2): Promise<"stored" | "unchanged"> {
+    const payload = await this.api(
+      "POST",
+      "/quotes",
+      { quote: signed.quote, auth: signed.auth },
+      {},
+      { routeMissingOn404: true },
+    );
+    const result = payload["result"];
+    if (result !== "stored" && result !== "unchanged") {
+      throw new OrderBookResponseError("quote response is malformed");
+    }
+    return result;
+  }
+
+  /** Requests addressed to this maker. A row that does not parse strictly,
+   *  or whose digest differs from the book's, is dropped and counted. */
+  async pendingRequests(
+    maker: string,
+  ): Promise<{ requests: SwapRequestV1[]; dropped: number }> {
+    const payload = await this.api(
+      "GET",
+      `/requests?maker=${encodeURIComponent(maker)}`,
+      undefined,
+      {},
+      { routeMissingOn404: true },
+    );
+    const rows = payload["requests"];
+    if (!isArray(rows)) {
+      throw new OrderBookResponseError("request list is malformed");
+    }
+    const requests: SwapRequestV1[] = [];
+    let dropped = 0;
+    for (const row of rows) {
+      try {
+        const entry = record(row, "request row");
+        const request = parseSwapRequestV1(entry["request"]);
+        if (
+          entry["requestDigest"] !== computeSwapRequestDigest(request) ||
+          request.makerQrlAccount !== maker
+        ) {
+          throw new Error("request row does not match its digest");
+        }
+        requests.push(request);
+      } catch {
+        dropped += 1;
+      }
+    }
+    return { requests, dropped };
   }
 }

@@ -27,11 +27,17 @@ import {
 import { OrderBookClient } from "./orderbook.js";
 import { PriceFeed, coingeckoSource, coinpaprikaSource } from "./price.js";
 import { ProtocolSigner } from "./protocol-signing.js";
-import { StateFile, StateProcessLease } from "./state.js";
+import {
+  StateFile,
+  StateFilePoisonedError,
+  StateLeaseLostError,
+  StateProcessLease,
+} from "./state.js";
 import { listenHealthServer, MakerHealth } from "./health.js";
 import { AdmissionBackoff } from "./admission.js";
 
 import { createMakerEngine, type EngineControl } from "./maker-engine.js";
+import { RequestMaker, type BalanceReader } from "./request-mode.js";
 
 const cfg: Config = loadConfig();
 const deployment = makeDeploymentIdentity(cfg);
@@ -54,9 +60,15 @@ const control: EngineControl = {
 stateLease.startHeartbeat((reason) => void exitOnLostLease(reason));
 let state: StateFile;
 try {
-  state = new StateFile(cfg.stateFile, deployment, undefined, () => {
-    stateLease.assertOwned();
-  });
+  state = new StateFile(
+    cfg.stateFile,
+    deployment,
+    undefined,
+    () => {
+      stateLease.assertOwned();
+    },
+    cfg.requestMode === null ? "ladder" : "request",
+  );
 } catch (error) {
   stateLease.close();
   protocolSigner.close();
@@ -100,6 +112,9 @@ const feed = new PriceFeed({
   log,
 });
 
+// Set below when this process is a request maker.
+let requestMaker: RequestMaker | undefined;
+
 const engine = createMakerEngine({
   cfg,
   deployment,
@@ -117,7 +132,64 @@ const engine = createMakerEngine({
   log,
   requestStop: (reason, exitCode) => void stop(reason, exitCode),
   exitOnLostLease: (reason) => void exitOnLostLease(reason),
+  requestStep: async () => {
+    await requestMaker?.step();
+  },
 });
+if (cfg.requestMode !== null) {
+  const balances: BalanceReader = {
+    native: (leg, account) =>
+      leg === "eth" ? eth.balanceOf(account) : qrl.balanceOf(account),
+    token: (token, account) => erc20BalanceOf(legRpc.eth, token, account),
+  };
+  requestMaker = new RequestMaker({
+    cfg,
+    request: cfg.requestMode,
+    deployment,
+    book,
+    signer: protocolSigner,
+    state,
+    feed,
+    eth,
+    qrl,
+    engine,
+    balances,
+    health,
+    nowS,
+    log,
+  });
+}
+
+/** How often a request maker asks the book for requests addressed to it. */
+const REQUEST_POLL_MS = 3_000;
+let pollTimer: ReturnType<typeof setInterval> | undefined;
+
+/** One poll for requests, run between ticks: it shares the tick's busy flag,
+ *  so the two never overlap and a stop waits for either. */
+async function pollRequests(): Promise<void> {
+  if (
+    requestMaker === undefined ||
+    control.running ||
+    control.stopping ||
+    control.leaseLost
+  ) {
+    return;
+  }
+  control.running = true;
+  try {
+    await requestMaker.poll();
+  } catch (err) {
+    log("request poll error:", err instanceof Error ? err.message : err);
+    if (err instanceof StateFilePoisonedError) {
+      void stop("state durability failure", 1);
+    }
+    if (err instanceof StateLeaseLostError) {
+      void exitOnLostLease(err.message);
+    }
+  } finally {
+    control.running = false;
+  }
+}
 
 let tickTimer: ReturnType<typeof setInterval> | undefined;
 let healthServer: Server | undefined;
@@ -209,7 +281,7 @@ async function main(): Promise<void> {
   for (const asset of cfg.assets) {
     const info = assetInfo(asset);
     const policy = cfg.assetPolicies.get(asset);
-    if (policy === undefined) continue;
+    if (policy === undefined || cfg.requestMode !== null) continue;
     const inventory =
       info.tokenAddress === null
         ? "native"
@@ -221,8 +293,13 @@ async function main(): Promise<void> {
   }
   log(`managing ${state.all().length} persisted order(s)`);
   await engine.tick();
-  if (!control.stopping)
+  if (!control.stopping) {
     tickTimer = setInterval(() => void engine.tick(), cfg.tickMs);
+    if (requestMaker !== undefined) {
+      log("request mode: publishing quotes and answering requests");
+      pollTimer = setInterval(() => void pollRequests(), REQUEST_POLL_MS);
+    }
+  }
 }
 
 /**
@@ -250,6 +327,7 @@ async function stop(reason: string, exitCode: number): Promise<void> {
   control.stopping = true;
   process.exitCode = exitCode;
   if (tickTimer !== undefined) clearInterval(tickTimer);
+  if (pollTimer !== undefined) clearInterval(pollTimer);
   log(`stopping (${reason})`);
   while (control.running) {
     await new Promise<void>((resolve) => setTimeout(resolve, 25));

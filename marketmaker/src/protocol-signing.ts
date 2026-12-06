@@ -291,6 +291,9 @@ interface SignFillV1Options {
   respondBy: number;
   issuedAt?: number;
   fillNonce?: string;
+  /** Set by the request mode for the private, taker-restricted orders it
+   *  signs itself. Without it a private order is refused, as before. */
+  restricted?: boolean;
 }
 
 interface SignFillIntentV1Options {
@@ -301,6 +304,10 @@ interface SignFillIntentV1Options {
   takerEthAccount: string;
   /** 32-byte walk-away secret; only its commitment is published. */
   releaseSecret: string;
+  /** Allows the private, taker-restricted order of a made-to-size request,
+   *  and only when this signer and `takerEthAccount` are the two accounts it
+   *  names. Without it a private order is refused. */
+  restricted?: boolean;
   issuedAt?: number;
   expiresAt?: number;
   requestNonce?: string;
@@ -395,6 +402,29 @@ function payload(
     domain: { ...ORDER_V2_DOMAIN },
     message,
   };
+}
+
+/** A private order that names both takers and has no prelock: the one kind
+ *  the request mode signs, fills and persists. */
+export function isRestricted(order: CanonicalOrderV1Body): boolean {
+  return (
+    order.visibility === "private" &&
+    order.allowedTakerEth !== undefined &&
+    order.allowedTakerQrl !== undefined &&
+    order.prelock === undefined
+  );
+}
+
+export function allowedTakerOf(order: CanonicalOrderV1Body): {
+  eth: string;
+  qrl: string;
+} {
+  if (
+    order.allowedTakerEth === undefined ||
+    order.allowedTakerQrl === undefined
+  )
+    throw new Error("order does not name its takers");
+  return { eth: order.allowedTakerEth, qrl: order.allowedTakerQrl };
 }
 
 function normalizeOrderBody(body: OrderV1Body): CanonicalOrderV1Body {
@@ -692,6 +722,9 @@ export interface VerifyFillIntentV1Options {
   now?: number;
   orderIssuedAt?: number;
   orderExpiresAt?: number;
+  /** The accounts a restricted order names. When present, the proposal's
+   *  Ethereum and QRL accounts must both equal them. */
+  allowedTaker?: { eth: string; qrl: string };
 }
 
 function hasExactKeys(
@@ -852,6 +885,14 @@ export function verifyFillIntentV1(
       return false;
     }
     if (body.orderDigest !== expectedOrderDigest) return false;
+    const allowed = options.allowedTaker;
+    if (
+      allowed !== undefined &&
+      (body.takerEthAccount !== allowed.eth.toLowerCase() ||
+        body.takerQrlAccount !== `Q${allowed.qrl.slice(1).toLowerCase()}`)
+    ) {
+      return false;
+    }
 
     const orderIssuedAt = options.orderIssuedAt;
     if (
@@ -1004,7 +1045,15 @@ export class ProtocolSigner {
     const order = normalizeOrderBody(options.order.order);
     const orderAuth = options.order.auth;
     if (order.visibility !== "public") {
-      throw new Error("headless taker supports public signed orders only");
+      const named = isRestricted(order) ? allowedTakerOf(order) : null;
+      if (
+        options.restricted !== true ||
+        named === null ||
+        named.qrl !== this.address ||
+        named.eth !== options.takerEthAccount.toLowerCase()
+      ) {
+        throw new Error("headless taker supports public signed orders only");
+      }
     }
     const orderDigest = computeOrderDigest(order, orderAuth);
     if (bytes32(options.orderDigest, "intent.orderDigest") !== orderDigest) {
@@ -1098,7 +1147,8 @@ export class ProtocolSigner {
         "fill response window must be between 60 and 900 seconds",
       );
     }
-    if (order.visibility !== "public") {
+    const restricted = options.restricted === true && isRestricted(order);
+    if (order.visibility !== "public" && !restricted) {
       throw new Error(
         "headless market maker supports public signed orders only",
       );
@@ -1130,6 +1180,7 @@ export class ProtocolSigner {
         now: unsignedAuth.issuedAt,
         orderIssuedAt: orderAuth.issuedAt,
         orderExpiresAt: orderAuth.expiresAt,
+        ...(restricted ? { allowedTaker: allowedTakerOf(order) } : {}),
       })
     ) {
       throw new Error("fill does not authenticate the selected live intent");
@@ -1263,6 +1314,66 @@ export class ProtocolSigner {
         version: "2",
         scheme: "qrl-sign-message-v2",
         ...envelope,
+        signature: hex(signature),
+        publicKey: this.publicKey,
+        descriptor: OFFICIAL_DESCRIPTOR,
+      },
+    };
+  }
+
+  /**
+   * Signs the private, taker-restricted order a made-to-size request stands
+   * for. The caller passes what `swapRequestOrder` returned. Only an order
+   * that names both takers, has a nonzero share commitment and no prelock
+   * passes, and the maker must be this signer.
+   */
+  signMadeToSizeOrder(
+    order: CanonicalOrderV1Body,
+    auth: MadeToSizeOrderAuth,
+  ): SignedOrderV1 {
+    this.assertOpen();
+    assertPortableOrderV1CanSign(this.address);
+    const body = normalizeOrderBody(order);
+    if (!isRestricted(body)) {
+      throw new Error("made-to-size orders are private and taker-restricted");
+    }
+    if (body.makerQrlAccount !== this.address) {
+      throw new Error(
+        "order maker QRL account does not match the signing seed",
+      );
+    }
+    const unsignedAuth = {
+      issuedAt: safeUint(auth.issuedAt, "auth.issuedAt"),
+      expiresAt: safeUint(auth.expiresAt, "auth.expiresAt"),
+      nonce: bytes32(auth.nonce, "auth.nonce"),
+      makerTokenCommitment: bytes32(
+        auth.makerTokenCommitment,
+        "auth.makerTokenCommitment",
+      ),
+      shareTokenCommitment: bytes32(
+        auth.shareTokenCommitment,
+        "auth.shareTokenCommitment",
+      ),
+    };
+    if (
+      unsignedAuth.makerTokenCommitment === EMPTY_CAPABILITY_COMMITMENT ||
+      unsignedAuth.shareTokenCommitment === EMPTY_CAPABILITY_COMMITMENT
+    ) {
+      throw new Error("made-to-size orders carry both capability commitments");
+    }
+    const lifetime = unsignedAuth.expiresAt - unsignedAuth.issuedAt;
+    if (lifetime < MIN_ORDER_LIFETIME_S || lifetime > ORDER_LIFETIME_S) {
+      throw new Error("order lifetime is outside the protocol bounds");
+    }
+    const signature = this.signMessageDigest(
+      officialQrlDigest(buildOrderV1Payload(body, unsignedAuth)),
+    );
+    return {
+      order: body,
+      auth: {
+        version: "2",
+        scheme: "qrl-sign-message-v2",
+        ...unsignedAuth,
         signature: hex(signature),
         publicKey: this.publicKey,
         descriptor: OFFICIAL_DESCRIPTOR,

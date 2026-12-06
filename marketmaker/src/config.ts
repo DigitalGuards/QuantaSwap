@@ -14,6 +14,40 @@ import {
 } from "./assets.js";
 import { MIN_FALLBACK_INTERVAL_S } from "./price.js";
 
+/** Per-asset limits of the request mode, in the asset's base units. */
+export interface RequestAssetLimits {
+  perOrderMin: bigint;
+  perOrderMax: bigint;
+  /** Asset units this maker may fill per rolling hour. */
+  hourBudget: bigint;
+  /** Inventory kept unlisted beyond the fee reserve. */
+  floor: bigint;
+}
+
+/** Settings of the request mode (contract section 5). Absent in ladder
+ *  mode. Each knob has a testnet default. */
+export interface RequestModeConfig {
+  assetLimits: Map<AssetSymbol, RequestAssetLimits>;
+  maxInflight: number;
+  maxUnanswered: number;
+  dayMaxSwaps: number;
+  /** Spread on each side of the mid, in basis points, 1 to 9999. */
+  spreadBps: bigint;
+  /** A quote is published only while the feed's mid is younger than this. */
+  maxMidAgeS: number;
+  /** Life of a made-to-size order. */
+  orderLifetimeS: number;
+  /** How long a taker whose signed proposal was filled and who never locked
+   *  stays refused. */
+  cooldownS: number;
+  qrlFloorWei: bigint;
+  /** Fee for lock, collect and push of one sponsored order, per network. */
+  sponsorFeeQrlWei: bigint;
+  sponsorFeeEthWei: bigint;
+  /** Rows the maker retains (state plus admissions) before it stops signing. */
+  maxRetainedRows: number;
+}
+
 /** Ladder policy for one ETH-leg asset. */
 export interface AssetPolicy {
   /** Rung-0 listing size in the asset's base units. */
@@ -106,7 +140,20 @@ export interface Config {
   /** Claim our own initiator lock for the taker once the preimage is
    *  public, so takers need no gas on the chain they receive on. */
   sponsorClaims: boolean;
+  /** Present when this process is a request maker. A ladder process has
+   *  null and behaves as before. */
+  requestMode: RequestModeConfig | null;
 }
+
+/** Defaults of the request mode per asset, in human units. */
+const REQUEST_ASSET_DEFAULTS: Record<
+  string,
+  { min: string; max: string; hour: string; floor: string }
+> = {
+  ETH: { min: "0.001", max: "0.1", hour: "0.3", floor: "0.05" },
+  USDC: { min: "1", max: "200", hour: "600", floor: "5" },
+  tUSDT: { min: "1", max: "200", hour: "600", floor: "5" },
+};
 
 export function env(name: string, fallback: string): string {
   const v = process.env[name];
@@ -201,6 +248,88 @@ function envUnits(name: string, fallback: string, decimals: number): bigint {
   return BigInt((m[1] ?? "0") + (m[2] ?? "").padEnd(decimals, "0"));
 }
 
+function envPositiveUnits(
+  name: string,
+  fallback: string,
+  decimals: number,
+): bigint {
+  const value = envUnits(name, fallback, decimals);
+  if (value <= 0n) throw new Error(`${name} must be a positive amount`);
+  return value;
+}
+
+function envPositiveWei(name: string, fallback: bigint): bigint {
+  const value = envWei(name, fallback);
+  if (value <= 0n) throw new Error(`${name} must be a positive amount`);
+  return value;
+}
+
+/** Settings of the request mode. A knob that is no positive number refuses
+ *  to start. The state file must be named: a request maker never shares one
+ *  with a ladder instance. */
+export function loadRequestModeConfig(
+  assets: AssetSymbol[],
+): RequestModeConfig | null {
+  if (!envBool("MM_REQUEST_MODE", false)) return null;
+  const spread = envInt("MM_REQUEST_SPREAD_BPS", 100);
+  if (spread < 1 || spread > 9999) {
+    throw new Error("MM_REQUEST_SPREAD_BPS must be between 1 and 9999");
+  }
+  const orderLifetimeS = envInt("MM_REQUEST_ORDER_LIFETIME_S", 480);
+  if (orderLifetimeS < 360 || orderLifetimeS > 1800) {
+    throw new Error("MM_REQUEST_ORDER_LIFETIME_S must be between 360 and 1800");
+  }
+  const assetLimits = new Map<AssetSymbol, RequestAssetLimits>();
+  for (const symbol of assets) {
+    const info = assetInfo(symbol);
+    const defaults = REQUEST_ASSET_DEFAULTS[symbol];
+    if (defaults === undefined) continue;
+    const prefix = `MM_REQUEST_${symbol.toUpperCase()}`;
+    const limits: RequestAssetLimits = {
+      perOrderMin: envPositiveUnits(
+        `${prefix}_MIN`,
+        defaults.min,
+        info.decimals,
+      ),
+      perOrderMax: envPositiveUnits(
+        `${prefix}_MAX`,
+        defaults.max,
+        info.decimals,
+      ),
+      hourBudget: envPositiveUnits(
+        `${prefix}_HOUR_BUDGET`,
+        defaults.hour,
+        info.decimals,
+      ),
+      floor: envUnits(`${prefix}_FLOOR`, defaults.floor, info.decimals),
+    };
+    if (limits.perOrderMin > limits.perOrderMax) {
+      throw new Error(`${prefix}_MIN must not exceed ${prefix}_MAX`);
+    }
+    assetLimits.set(symbol, limits);
+  }
+  return {
+    assetLimits,
+    maxInflight: envInt("MM_REQUEST_MAX_INFLIGHT", 2),
+    maxUnanswered: envInt("MM_REQUEST_MAX_UNANSWERED", 4),
+    dayMaxSwaps: envInt("MM_REQUEST_DAY_MAX_SWAPS", 40),
+    spreadBps: BigInt(spread),
+    maxMidAgeS: envInt("MM_REQUEST_MAX_MID_AGE_S", 600),
+    orderLifetimeS,
+    cooldownS: envInt("MM_REQUEST_COOLDOWN_S", 24 * 3600),
+    qrlFloorWei: envWei("MM_REQUEST_QRL_FLOOR_WEI", 5n * 10n ** 18n),
+    sponsorFeeQrlWei: envPositiveWei(
+      "MM_REQUEST_SPONSOR_FEE_QRL_WEI",
+      5n * 10n ** 17n,
+    ),
+    sponsorFeeEthWei: envPositiveWei(
+      "MM_REQUEST_SPONSOR_FEE_ETH_WEI",
+      10n ** 16n,
+    ),
+    maxRetainedRows: envInt("MM_REQUEST_MAX_RETAINED_ROWS", 40),
+  };
+}
+
 function parseAssets(raw: string): AssetSymbol[] {
   const out: AssetSymbol[] = [];
   for (const part of raw.split(",")) {
@@ -283,6 +412,22 @@ export function loadConfig(): Config {
       `MM_PRICE_FALLBACK_INTERVAL_S must be at least ${MIN_FALLBACK_INTERVAL_S}`,
     );
   }
+  const requestMode = loadRequestModeConfig(assets);
+  // A request maker has its own state file: a ladder instance's default path
+  // is never picked up by accident.
+  const stateFile = env("MM_STATE_FILE", "");
+  const ladderStateFile = new URL(
+    "../data/v3-private-state.json",
+    import.meta.url,
+  ).pathname;
+  if (requestMode !== null && stateFile === "") {
+    throw new Error("MM_STATE_FILE is required when MM_REQUEST_MODE is true");
+  }
+  if (requestMode !== null && stateFile === ladderStateFile) {
+    throw new Error(
+      "MM_STATE_FILE must not be the ladder maker's default state file",
+    );
+  }
   return {
     assets,
     assetPolicies: loadAssetPolicies(assets, {
@@ -322,23 +467,27 @@ export function loadConfig(): Config {
     ethReserveWei,
     qrlReserveWei: envWei("MM_QRL_RESERVE_WEI", 5n * 10n ** 18n),
     confirmations: envInt("MM_CONFIRMATIONS", 3),
-    tickMs: envInt("MM_TICK_MS", 15_000),
+    tickMs: envInt("MM_TICK_MS", requestMode === null ? 15_000 : 5_000),
     netTimeoutMs: envInt("MM_NET_TIMEOUT_MS", 20_000),
     logChunkBlocks: envInt("MM_LOG_CHUNK_BLOCKS", DEFAULT_LOG_CHUNK_BLOCKS),
     txTimeoutMs: envInt("MM_TX_TIMEOUT_MS", 180_000),
     resendAfterS: envInt("MM_RESEND_AFTER_S", 240),
     claimSafetyS: envInt("MM_CLAIM_SAFETY_S", 600),
     lockGraceS: envInt("MM_LOCK_GRACE_S", 30),
-    initiatorWindowS: envInt("MM_INITIATOR_WINDOW_S", 7200),
-    responderWindowS: envInt("MM_RESPONDER_WINDOW_S", 3600),
-    stateFile: env(
-      "MM_STATE_FILE",
-      new URL("../data/v3-private-state.json", import.meta.url).pathname,
+    initiatorWindowS: envInt(
+      "MM_INITIATOR_WINDOW_S",
+      requestMode === null ? 7200 : 4500,
     ),
+    responderWindowS: envInt(
+      "MM_RESPONDER_WINDOW_S",
+      requestMode === null ? 3600 : 1800,
+    ),
+    stateFile: stateFile === "" ? ladderStateFile : stateFile,
     healthHost: env("MM_HEALTH_HOST", "127.0.0.1"),
     healthPort,
     healthStaleS: envInt("MM_HEALTH_STALE_S", 600),
     drain: envBool("MM_DRAIN", false),
     sponsorClaims: envBool("MM_SPONSOR_CLAIMS", true),
+    requestMode,
   };
 }

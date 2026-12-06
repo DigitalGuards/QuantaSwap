@@ -88,6 +88,24 @@ export function earliestValidFillIntent(
   return valid[0] ?? null;
 }
 
+/** What a made-to-size order carries besides the signed order: the pieces
+ *  the request derives, which a restart must find again, and the sponsor
+ *  marker the settlement steps honour whatever the switch says later. */
+export interface ManagedRequestV1 {
+  version: 1;
+  /** `0x` plus 64 hex: the request this order answers. */
+  requestDigest: string;
+  /** The raw share token, 64 hex, derived from the request digest. Needed to
+   *  read and to republish the private order. */
+  shareToken: string;
+  /** The quote the request named, `0x` plus 64 hex. */
+  quoteDigest: string;
+  /** The maker declared it sends this taker's payout and pays that fee. */
+  sponsored: boolean;
+  /** The order's size in the asset's base units, for the budgets. */
+  assetUnits: string;
+}
+
 export interface ManagedOrder {
   id: string;
   /** Exact chain and HTLC deployment where this order was created. */
@@ -96,6 +114,8 @@ export interface ManagedOrder {
   token: string | null;
   /** Present on portable signed listings. Absent on legacy unsigned rows. */
   protocol?: ManagedProtocolV1;
+  /** Present on the orders the request mode signs for a swap request. */
+  request?: ManagedRequestV1;
   direction: Direction;
   /** ETH-leg asset symbol; the QRL leg is always native. Old persisted
    *  records default to "ETH" on hydration. */
