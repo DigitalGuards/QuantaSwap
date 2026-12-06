@@ -16,8 +16,8 @@ const { PostOrderCard } = await import("./PostOrderCard");
 
 const card = (qrlWalletRdns: string, connected = true) => (
   <PostOrderCard
-    ethAccount="0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-    qrlAccount={hexToQ(`0x${"ab".repeat(64)}`)}
+    ethAccount={connected ? "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" : null}
+    qrlAccount={connected ? hexToQ(`0x${"ab".repeat(64)}`) : null}
     browserProvider={new BrowserProvider({ request: vi.fn() })}
     ensureSepolia={vi.fn()}
     qrlRequest={vi.fn()}
