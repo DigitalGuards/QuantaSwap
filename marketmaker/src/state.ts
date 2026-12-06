@@ -1803,7 +1803,7 @@ function parseCooldowns(raw: unknown): CooldownRecord[] {
       !isRecord(item) ||
       Object.keys(item).length !== 2 ||
       typeof item["account"] !== "string" ||
-      !QRL_ADDRESS_RE.test(item["account"]) ||
+      !/^q[0-9a-f]{128}$/.test(item["account"]) ||
       seen.has(item["account"]) ||
       typeof item["until"] !== "number" ||
       !Number.isSafeInteger(item["until"]) ||

@@ -186,6 +186,7 @@ export function createMakerEngine(deps: EngineDeps): MakerEngine {
         {
           orderNonce: protocol.orderAuth.nonce,
           expiresAt: protocol.orderAuth.expiresAt,
+          issuedAt: nowS(),
         },
       );
       // A cancellation signature is a terminal maker decision. Persist the

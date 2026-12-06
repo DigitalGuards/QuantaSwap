@@ -102,6 +102,9 @@ export class FakeMakerBook extends OrderBookClient {
   missingRoutes = false;
   /** Fail every call as an unreachable book. */
   unavailable = false;
+  /** Fail the creation of an order as an unreachable book does, leaving every
+   *  other route working. */
+  failCreate = false;
   /** Reject every quote with 409. */
   conflictOnQuote = false;
   /** Drop requests whose life is over, as the real book does. */
@@ -256,6 +259,9 @@ export class FakeMakerBook extends OrderBookClient {
     }
     const orderRoute = /^\/orders\/([0-9a-f]{64})(?:\/(.+))?$/.exec(route);
     if (method === "POST" && route === "/orders/signed") {
+      if (this.failCreate) {
+        throw new OrderBookUnavailableError("order book is down");
+      }
       return this.createRow(body as Record<string, unknown>);
     }
     if (orderRoute === null) throw new Error(`unsupported route ${route}`);

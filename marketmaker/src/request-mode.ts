@@ -414,6 +414,12 @@ export class RequestMaker {
       this.markSeen(digest, request.expiresAt);
       return;
     }
+    // An asset this maker does not quote has nothing to price or fund.
+    if (!this.d.request.assetLimits.has(request.asset)) {
+      this.markSeen(digest, request.expiresAt);
+      this.recordRefusal("asset-unknown");
+      return;
+    }
     let funds: MakerFunds;
     try {
       funds = await this.fundsFor(request.asset, now);
