@@ -82,3 +82,20 @@ export function deriveCardView(input: CardInput, quote: TrustedQuote | null): Ca
 export function planOf(view: CardView): SwapPlan | null {
   return view.plan.ok ? view.plan.plan : null;
 }
+
+/**
+ * The text a typing step may leave in a field, or null to refuse the step. Only
+ * what parseTyped accepts plus the forms passed through while typing ("", "0.",
+ * "."): digits with one point, no more places than the field has, no leading
+ * zeros ("05" becomes "5", "00.5" becomes "0.5").
+ */
+export function normalizeTyped(value: string, decimals: number): string | null {
+  const m = /^([0-9]*)(\.?)([0-9]*)$/.exec(value);
+  if (m === null) return null;
+  const whole = m[1] ?? "";
+  const point = m[2] ?? "";
+  const fraction = m[3] ?? "";
+  if (fraction.length > decimals) return null;
+  const trimmed = whole.replace(/^0+(?=[0-9])/, "");
+  return `${trimmed}${point}${fraction}`;
+}

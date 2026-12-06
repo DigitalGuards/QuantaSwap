@@ -56,8 +56,8 @@ vi.mock("@/lib/orderbook", async (importOriginal) => {
     ...actual,
     listQuotes: () => listQuotes(),
     postSwapRequest: (request: SwapRequestV1) => postSwapRequest(request),
-    getOrder: (id: string, token: string, bookId?: string, now?: number) =>
-      getOrder(id, token, bookId, now),
+    fetchOrderRaw: (id: string, token: string) => getOrder(id, token),
+    authenticateOrder: (order: OrderView) => order,
     refreshOrderBook: () => refreshOrderBook(),
     listOrders: () => refreshOrderBook(),
   };
@@ -102,7 +102,9 @@ interface Wallets {
 
 const onTaken = vi.fn();
 
-function mount(signers: readonly QuoteSigner[], over: Partial<Wallets> = {}) {
+const onBusyChange = vi.fn<(busy: boolean) => void>();
+
+function element(signers: readonly QuoteSigner[], over: Partial<Wallets> = {}) {
   const wallets: Wallets = {
     ethAccount: ETH_ACCOUNT,
     qrlAccount: QRL_ACCOUNT,
@@ -110,11 +112,21 @@ function mount(signers: readonly QuoteSigner[], over: Partial<Wallets> = {}) {
     qrlWalletRdns: "com.qrlwallet.extension",
     ...over,
   };
-  return render(
-    <MadeToSizeSlot signers={signers} qrlRequest={vi.fn()} onTaken={onTaken} {...wallets}>
+  return (
+    <MadeToSizeSlot
+      signers={signers}
+      qrlRequest={vi.fn()}
+      onTaken={onTaken}
+      onBusyChange={onBusyChange}
+      {...wallets}
+    >
       <div data-testid="child">the page</div>
-    </MadeToSizeSlot>,
+    </MadeToSizeSlot>
   );
+}
+
+function mount(signers: readonly QuoteSigner[], over: Partial<Wallets> = {}) {
+  return render(element(signers, over));
 }
 
 const flush = async (ms = 0) => {
@@ -156,6 +168,7 @@ beforeEach(() => {
   refreshOrderBook.mockReset();
   takeSignedOrder.mockReset();
   onTaken.mockReset();
+  onBusyChange.mockReset();
 });
 
 afterEach(() => {
@@ -234,7 +247,7 @@ describe("the card is absent unless a valid quote of a listed signer exists", ()
     expect(card()).toBeNull();
   });
 
-  it("a later quote with a lower issuedAt removes the card", async () => {
+  it("a book that keeps serving an older quote does not remove a newer held one before it expires", async () => {
     listQuotes
       .mockResolvedValueOnce([ethQuote(NOW + 10, 0x50)])
       .mockResolvedValue([ethQuote(NOW, 0x51)]);
@@ -242,7 +255,23 @@ describe("the card is absent unless a valid quote of a listed signer exists", ()
     await flush(0);
     expect(card()).not.toBeNull();
     await flush(5_000);
+    expect(card()).not.toBeNull();
+    await flush(90_000);
     expect(card()).toBeNull();
+  });
+
+  it("a slow older answer cannot undo a newer one", async () => {
+    let release: (value: unknown[]) => void = () => undefined;
+    const slow = new Promise<unknown[]>((resolve) => {
+      release = resolve;
+    });
+    listQuotes.mockReturnValueOnce(slow).mockResolvedValue([ethQuote(NOW)]);
+    mount([signer]);
+    await flush(5_000);
+    expect(card()).not.toBeNull();
+    release([]);
+    await flush(0);
+    expect(card()).not.toBeNull();
   });
 
   it("the page children keep their state while the card comes and goes", async () => {
@@ -291,6 +320,13 @@ describe("the card is absent unless a valid quote of a listed signer exists", ()
     expect(valueOf("swap-receive")).toBe("");
     expect(swapButton().textContent).toBe("Not available right now");
     expect(swapButton().disabled).toBe(true);
+    expect(screen.queryByText(/per swap right now/)).toBeNull();
+    // The chosen asset is drawn as chosen, and the live one can be picked.
+    expect(screen.getByRole("button", { name: "USDC" }).getAttribute("aria-pressed")).toBe("true");
+    fireEvent.click(screen.getByRole("button", { name: "ETH" }));
+    type("swap-pay", "21");
+    expect(valueOf("swap-receive")).not.toBe("");
+    expect(swapButton().textContent).toBe("Swap");
   });
 
   it("order book rows never reach the card", async () => {
@@ -401,11 +437,45 @@ describe("amounts and button labels", () => {
     expect((await pressAndCapture()).payout).toBe("self");
   });
 
-  it("takeDisabled keeps the button off", async () => {
+  it("takeDisabled keeps the button off and says why", async () => {
     mount([signer], { takeDisabled: true });
     await flush(0);
     type("swap-pay", "0.01");
     expect(swapButton().disabled).toBe(true);
+    expect(swapButton().textContent).toBe("Finish your open order first");
+  });
+
+  it("filters the typed text: no leading zeros, no extra places, no stray signs", async () => {
+    mount([signer]);
+    await flush(0);
+    type("swap-pay", "05");
+    expect(valueOf("swap-pay")).toBe("5");
+    type("swap-pay", "00.5");
+    expect(valueOf("swap-pay")).toBe("0.5");
+    type("swap-pay", "0.0000000000000000001");
+    expect(valueOf("swap-pay")).toBe("0.5");
+    type("swap-pay", "1e5");
+    expect(valueOf("swap-pay")).toBe("0.5");
+    fireEvent.click(screen.getByRole("button", { name: "USDC" }));
+    fireEvent.click(screen.getByLabelText("Switch direction"));
+    type("swap-receive", "1.1234567");
+    expect(valueOf("swap-receive")).toBe("");
+    type("swap-receive", "1.123456");
+    expect(valueOf("swap-receive")).toBe("1.123456");
+  });
+
+  it("a QRL side under the protocol minimum has its own label", async () => {
+    listQuotes.mockResolvedValue([
+      ethQuote(NOW, 0x46, {
+        buyWeiPerUnit: "1000000000000000",
+        sellWeiPerUnit: "2000000000000000",
+      }),
+    ]);
+    mount([signer]);
+    await flush(0);
+    // 0.01 ETH is above the asset minimum, its QRL value is 1e13 wei.
+    type("swap-pay", "0.01");
+    expect(swapButton().textContent).toBe("Minimum is 0.001 Quanta");
   });
 
   it("a wallet that cannot sign messages disables the button with the Post card label", async () => {
@@ -550,8 +620,7 @@ describe("the Swap press", () => {
       "The order book could not take the request. Nothing was signed and nothing moved.",
     );
     await run(
-      () =>
-        Promise.reject(new OrderBookHttpError("this source already has a pending request", 429)),
+      () => Promise.reject(new OrderBookBusyError("this source already has a pending request")),
       "A request from this network is still waiting. Try again in half a minute.",
     );
     await run(
@@ -624,6 +693,66 @@ describe("the Swap press", () => {
       await vi.advanceTimersByTimeAsync(0);
     });
     expect(screen.getByText("House is offline.")).toBeTruthy();
+  });
+});
+
+describe("a run outlives neither the card nor the take lock", () => {
+  async function startWaiting() {
+    listQuotes.mockResolvedValue([ethQuote(), usdcQuote()]);
+    getOrder.mockImplementation(() => Promise.reject(new OrderGoneError("none")));
+    postSwapRequest.mockImplementation((request) => {
+      const ids = deriveSwapRequestIds(request);
+      return Promise.resolve({ requestDigest: ids.requestDigest, orderId: ids.orderId });
+    });
+    const view = mount([signer]);
+    await flush(0);
+    type("swap-pay", "0.01");
+    await act(async () => {
+      fireEvent.click(swapButton());
+      await vi.advanceTimersByTimeAsync(1_500);
+    });
+    return view;
+  }
+  const arrive = () => {
+    const request = postSwapRequest.mock.calls[0]?.[0];
+    if (request === undefined) throw new Error("no request");
+    const order = signedMadeToSizeOrder({ key, request, entry: ethQuote() });
+    getOrder.mockImplementation(() => Promise.resolve(order));
+  };
+
+  it("an unmounted card never prompts, saves or calls back", async () => {
+    const view = await startWaiting();
+    expect(onBusyChange).toHaveBeenLastCalledWith(true);
+    view.unmount();
+    arrive();
+    await flush(5_000);
+    expect(takeSignedOrder).not.toHaveBeenCalled();
+    expect(onTaken).not.toHaveBeenCalled();
+    expect(onBusyChange).toHaveBeenLastCalledWith(false);
+  });
+
+  it("a take lock that turns on during the wait stops the run silently", async () => {
+    const view = await startWaiting();
+    view.rerender(element([signer], { takeDisabled: true }));
+    arrive();
+    await flush(5_000);
+    expect(takeSignedOrder).not.toHaveBeenCalled();
+    expect(onTaken).not.toHaveBeenCalled();
+    expect(onBusyChange).toHaveBeenLastCalledWith(false);
+    expect(screen.queryByText(/Asking/)).toBeNull();
+  });
+
+  it("reports busy upward while asking and no control changes anything meanwhile", async () => {
+    const view = await startWaiting();
+    expect(onBusyChange).toHaveBeenCalledWith(true);
+    const before = view.container.innerHTML;
+    for (const button of screen.getAllByRole("button")) {
+      expect(button.hasAttribute("disabled"), button.textContent ?? "").toBe(true);
+    }
+    fireEvent.click(screen.getByRole("button", { name: "USDC" }));
+    fireEvent.click(screen.getByLabelText("Switch direction"));
+    type("swap-pay", "5");
+    expect(view.container.innerHTML).toBe(before);
   });
 });
 

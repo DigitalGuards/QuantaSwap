@@ -483,6 +483,16 @@ export const getOrder = async (
 ): Promise<OrderView> =>
   authenticateDirectOrder(await federatedOrderBook.client(bookId).get(id, shareToken), bookId, now);
 
+/** The primary book's answer for one private order, as received: the network
+ *  call only. The caller authenticates it with `authenticateOrder`. */
+export const fetchOrderRaw = async (id: string, shareToken: string): Promise<OrderView> =>
+  federatedOrderBook.client(PRIMARY_ORDERBOOK_ID).get(id, shareToken);
+
+/** Checks the maker's proof of a received order at `now` (seconds) and routes
+ *  it to the primary book. Throws when the proof does not hold. */
+export const authenticateOrder = (order: OrderView, now: number): OrderView =>
+  authenticateDirectOrder(order, PRIMARY_ORDERBOOK_ID, now);
+
 /** Raw quotes of the primary book, for the Swap card. */
 export const listQuotes = async (): Promise<unknown[]> =>
   federatedOrderBook.client(PRIMARY_ORDERBOOK_ID).quotes();

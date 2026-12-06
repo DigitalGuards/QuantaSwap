@@ -87,6 +87,7 @@ export type PlanRefusal =
   | { reason: "empty" }
   | { reason: "closed"; maxAssetUnits: bigint; minAssetUnits: bigint }
   | { reason: "below-min"; maxAssetUnits: bigint; minAssetUnits: bigint }
+  | { reason: "below-min-qrl"; maxAssetUnits: bigint; minAssetUnits: bigint }
   | { reason: "above-max"; maxAssetUnits: bigint; minAssetUnits: bigint };
 
 export type PlanResult = { ok: true; plan: SwapPlan } | ({ ok: false } & PlanRefusal);
@@ -159,7 +160,7 @@ export function planSwap(args: {
   if (assetUnits < limits.minAssetUnits) return { ok: false, reason: "below-min", ...bounds };
   if (assetUnits > maxAssetUnits) return { ok: false, reason: "above-max", ...bounds };
   const qrlWei = give === "asset" ? fromAmount : toAmount;
-  if (qrlWei < MIN_QRL_AMOUNT_WEI) return { ok: false, reason: "below-min", ...bounds };
+  if (qrlWei < MIN_QRL_AMOUNT_WEI) return { ok: false, reason: "below-min-qrl", ...bounds };
   if (fromAmount === 0n || toAmount === 0n) return { ok: false, reason: "empty" };
   if (fromAmount > PROTOCOL_MAX_AMOUNT || toAmount > PROTOCOL_MAX_AMOUNT) {
     return { ok: false, reason: "above-max", ...bounds };

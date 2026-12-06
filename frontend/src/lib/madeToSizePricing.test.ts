@@ -235,6 +235,18 @@ describe("limits and closed sides", () => {
     expect(highQrl).toMatchObject({ ok: false, reason: "above-max" });
   });
 
+  it("a QRL side under the protocol minimum is its own refusal", () => {
+    const cheap = {
+      ...ETH_QUOTE,
+      buyWeiPerUnit: "1000000000000000",
+      sellWeiPerUnit: "2000000000000000",
+    };
+    expect(plan(cheap, "asset", "pay", 10n ** 16n)).toMatchObject({
+      ok: false,
+      reason: "below-min-qrl",
+    });
+  });
+
   it("a closed side fits nothing", () => {
     const closed = { ...ETH_QUOTE, buyWeiPerUnit: "0" };
     expect(plan(closed, "asset", "pay", 10n ** 16n)).toMatchObject({

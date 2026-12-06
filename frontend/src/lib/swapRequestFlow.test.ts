@@ -164,6 +164,8 @@ function deps(over: Partial<RequestDeps> = {}): RequestDeps & { clock: { ms: num
     clock,
     post: vi.fn(() => Promise.resolve({ requestDigest: ids.requestDigest, orderId: ids.orderId })),
     fetchOrder: vi.fn(() => Promise.resolve(goodOrder())),
+    authenticate: (order: OrderView) => order,
+    stop: () => false,
     makerNow: () => NOW + 10,
     mono: () => clock.ms,
     sleep: (ms: number) => {
@@ -184,7 +186,7 @@ describe("runSwapRequest", () => {
     const outcome = await runSwapRequest(d, args);
     expect(outcome.kind).toBe("order");
     expect(d.post).toHaveBeenCalledWith(request);
-    expect(d.fetchOrder).toHaveBeenCalledWith(ids.orderId, ids.shareToken, NOW + 10);
+    expect(d.fetchOrder).toHaveBeenCalledWith(ids.orderId, ids.shareToken);
   });
 
   it("waits through not-found answers and transient failures", async () => {
@@ -238,15 +240,40 @@ describe("runSwapRequest", () => {
   it("a rate limit tells a waiting request of yours from the general limit", async () => {
     const waiting = deps({
       post: () =>
-        Promise.reject(new OrderBookHttpError("this source already has a pending request", 429)),
+        Promise.reject(new OrderBookBusyError("this source already has a pending request")),
     });
     expect(await runSwapRequest(waiting, args)).toEqual({ kind: "busy", pending: true });
     const general = deps({
-      post: () => Promise.reject(new OrderBookHttpError("too many swap requests", 429)),
+      post: () => Promise.reject(new OrderBookBusyError("too many swap requests")),
     });
     expect(await runSwapRequest(general, args)).toEqual({ kind: "busy", pending: false });
     const shed = deps({ post: () => Promise.reject(new OrderBookBusyError("slow", 125)) });
     expect(await runSwapRequest(shed, args)).toEqual({ kind: "busy", pending: false });
+  });
+
+  it("a check that throws after an answer arrived is a mismatch at once", async () => {
+    for (const error of [new TypeError("bad shape"), new Error("bad proof")]) {
+      const d = deps({
+        authenticate: () => {
+          throw error;
+        },
+      });
+      expect((await runSwapRequest(d, args)).kind).toBe("mismatch");
+      expect(d.fetchOrder).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  it("a run that must stop ends silently at each await", async () => {
+    let calls = 0;
+    const afterPost = deps({ stop: () => (calls += 1) > 0 });
+    expect((await runSwapRequest(afterPost, args)).kind).toBe("stopped");
+    expect(afterPost.fetchOrder).not.toHaveBeenCalled();
+    let seen = 0;
+    const duringWait = deps({
+      stop: () => (seen += 1) > 2,
+      fetchOrder: () => Promise.reject(new OrderGoneError("none")),
+    });
+    expect((await runSwapRequest(duringWait, args)).kind).toBe("stopped");
   });
 
   it("an accepted answer with other identifiers is a mismatch and no order is read", async () => {

@@ -22,6 +22,8 @@ interface Props {
 export function SwapPage({ eth, qrl, swap, setSwap }: Props) {
   const [myOrder, setMyOrder] = useState<MyOrderRef | null>(() => loadMyOrder());
   const [notice, setNotice] = useState<string | null>(null);
+  // The Swap card is asking a maker or taking: no other take may start meanwhile.
+  const [cardBusy, setCardBusy] = useState(false);
   // "Edit as my order" hand-off from the book to the post form.
   const [prefill, setPrefill] = useState<OrderDraft | null>(null);
   const navigate = useNavigate();
@@ -91,6 +93,7 @@ export function SwapPage({ eth, qrl, swap, setSwap }: Props) {
               qrlRequest={qrl.request}
               qrlWalletRdns={qrl.rdns}
               takeDisabled={Boolean(myOrder)}
+              onBusyChange={setCardBusy}
               onTaken={(taken) => {
                 setNotice(null);
                 markFreshSwap(taken.hashlock);
@@ -136,7 +139,7 @@ export function SwapPage({ eth, qrl, swap, setSwap }: Props) {
                 qrlRequest={qrl.request}
                 qrlWalletRdns={qrl.rdns}
                 ownOrderId={myOrder?.id ?? null}
-                takeDisabled={Boolean(myOrder)}
+                takeDisabled={Boolean(myOrder) || cardBusy}
                 onTaken={(taken) => {
                   setNotice(null);
                   markFreshSwap(taken.hashlock);

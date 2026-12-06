@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import type { QuoteSigner } from "@/config";
 import { listQuotes } from "@/lib/orderbook";
 import { OrderGoneError } from "@/lib/orderbookClient";
@@ -21,19 +21,28 @@ export interface QuoteBookState {
 export function useQuoteBook(signers: readonly QuoteSigner[]): QuoteBookState {
   const book = useMemo(() => new QuoteBook(signers), [signers]);
   const [tick, setTick] = useState(0);
-  const alive = useRef(true);
 
   useEffect(() => {
-    alive.current = true;
     if (signers.length === 0) return undefined;
+    let alive = true;
+    let started = 0;
+    let ingested = 0;
     const poll = async () => {
+      // Polls are numbered by start: an answer older than the newest one
+      // already read is dropped, so a slow answer cannot undo a newer one.
+      started += 1;
+      const number = started;
       try {
         const raw = await listQuotes();
-        if (!alive.current) return;
+        if (!alive || number < ingested) return;
+        ingested = number;
         book.ingest(raw, performance.now());
       } catch (error) {
-        if (!alive.current) return;
-        if (error instanceof OrderGoneError) book.clear();
+        if (!alive || number < ingested) return;
+        if (error instanceof OrderGoneError) {
+          ingested = number;
+          book.clear();
+        }
       }
       setTick((n) => n + 1);
     };
@@ -41,7 +50,7 @@ export function useQuoteBook(signers: readonly QuoteSigner[]): QuoteBookState {
     const pollTimer = setInterval(() => void poll(), QUOTE_POLL_MS);
     const expiryTimer = setInterval(() => setTick((n) => n + 1), EXPIRY_TICK_MS);
     return () => {
-      alive.current = false;
+      alive = false;
       clearInterval(pollTimer);
       clearInterval(expiryTimer);
     };

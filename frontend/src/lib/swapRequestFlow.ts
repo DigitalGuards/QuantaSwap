@@ -32,11 +32,17 @@ export type RequestOutcome =
   | { kind: "refused" }
   | { kind: "no-answer" }
   | { kind: "busy"; pending: boolean }
-  | { kind: "mismatch" };
+  | { kind: "mismatch" }
+  | { kind: "stopped" };
 
 export interface RequestDeps {
   post: (request: SwapRequestV1) => Promise<{ requestDigest: string; orderId: string }>;
-  fetchOrder: (orderId: string, shareToken: string, makerNowS: number) => Promise<OrderView>;
+  /** The network call only: what the book answered, unchecked. */
+  fetchOrder: (orderId: string, shareToken: string) => Promise<OrderView>;
+  /** The proof check of an answer at the maker's clock; throws when it fails. */
+  authenticate: (order: OrderView, makerNowS: number) => OrderView;
+  /** True once the run must end silently (the card left, or another take began). */
+  stop: () => boolean;
   /** The signer's clock in seconds (see QuoteBook.makerNow). */
   makerNow: () => number;
   /** Monotonic milliseconds. */
@@ -151,16 +157,16 @@ export async function runSwapRequest(
   const ids = deriveSwapRequestIds(request);
   try {
     const accepted = await deps.post(request);
+    if (deps.stop()) return { kind: "stopped" };
     if (accepted.requestDigest !== ids.requestDigest || accepted.orderId !== ids.orderId) {
       return { kind: "mismatch" };
     }
   } catch (error) {
+    if (deps.stop()) return { kind: "stopped" };
     if (error instanceof OrderBookBusyError) {
       return { kind: "busy", pending: error.message.includes(PENDING_TEXT) };
     }
     if (error instanceof OrderBookHttpError) {
-      if (error.status === 429)
-        return { kind: "busy", pending: error.message.includes(PENDING_TEXT) };
       if (error.status === 409) return { kind: "price-changed" };
       if (error.status === 400) return { kind: "refused" };
     }
@@ -168,12 +174,23 @@ export async function runSwapRequest(
   }
   const started = deps.mono();
   while (deps.mono() - started < ORDER_WAIT_MS) {
+    if (deps.stop()) return { kind: "stopped" };
     await deps.sleep(POLL_MS);
+    if (deps.stop()) return { kind: "stopped" };
+    let received: OrderView;
+    try {
+      received = await deps.fetchOrder(ids.orderId, ids.shareToken);
+    } catch (error) {
+      // Only a failure of the network call itself may pass and be tried again.
+      if (isTransient(error)) continue;
+      return { kind: "mismatch" };
+    }
+    if (deps.stop()) return { kind: "stopped" };
+    // From here an answer is in hand: any failure of the check is a mismatch.
     let order: OrderView;
     try {
-      order = await deps.fetchOrder(ids.orderId, ids.shareToken, deps.makerNow());
-    } catch (error) {
-      if (isTransient(error)) continue;
+      order = deps.authenticate(received, deps.makerNow());
+    } catch {
       return { kind: "mismatch" };
     }
     return orderMatchesRequest(order, request, args.quote)

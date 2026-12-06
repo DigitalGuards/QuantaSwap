@@ -56,8 +56,11 @@ export class QuoteBook {
   ingest(raw: unknown, monoNowMs: number): void {
     const entries = isArray(raw) ? raw.slice(0, MAX_ENTRIES) : [];
     const next = new Map<string, TrustedQuote>();
+    // Pairs for which this answer held a replayed (older) quote: a book that
+    // keeps serving an old quote must not remove a newer one held already.
+    const replayed = new Set<string>();
     for (const entry of entries) {
-      const trusted = this.admit(entry);
+      const trusted = this.admit(entry, replayed);
       if (trusted === null) continue;
       const signerQrl = trusted.signer.qrl;
       const issuedAt = trusted.verified.auth.issuedAt;
@@ -70,6 +73,10 @@ export class QuoteBook {
       if (seen === undefined || issuedAt > seen) this.highestByPair.set(key, issuedAt);
       const held = next.get(key);
       if (held === undefined || issuedAt > held.verified.auth.issuedAt) next.set(key, trusted);
+    }
+    for (const key of replayed) {
+      const held = this.current.get(key);
+      if (held !== undefined && !next.has(key)) next.set(key, held);
     }
     this.current = next;
   }
@@ -91,7 +98,7 @@ export class QuoteBook {
     return live;
   }
 
-  private admit(entry: unknown): TrustedQuote | null {
+  private admit(entry: unknown, replayed: Set<string>): TrustedQuote | null {
     if (!isRecord(entry)) return null;
     const keys = Object.keys(entry);
     if (
@@ -130,8 +137,12 @@ export class QuoteBook {
       this.cache.set(cacheKey, verified);
     }
     if (verified.quoteDigest !== claimed) return null;
-    const highest = this.highestByPair.get(`${signerQrl}|${verified.quote.asset}`);
-    if (highest !== undefined && verified.auth.issuedAt < highest) return null;
+    const pair = `${signerQrl}|${verified.quote.asset}`;
+    const highest = this.highestByPair.get(pair);
+    if (highest !== undefined && verified.auth.issuedAt < highest) {
+      replayed.add(pair);
+      return null;
+    }
     return { signer, verified };
   }
 }

@@ -5,11 +5,12 @@
 //
 // Usage, in the page: <MadeToSizeSlot {...walletProps}>{leftColumn}</MadeToSizeSlot>
 
-import { useMemo, useRef, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { ArrowDownUp } from "lucide-react";
 import {
   ETH_ASSETS,
   ETH_LEG,
+  MIN_QRL_AMOUNT_WEI,
   QRL_LEG,
   QUOTE_SIGNERS,
   type EthAssetSymbol,
@@ -18,11 +19,12 @@ import {
 import { useLegBalance } from "@/hooks/useLegBalance";
 import { useQuoteBook } from "@/hooks/useQuoteBook";
 import { saveActiveSwap, type ActiveSwap } from "@/lib/activeSwap";
-import { getOrder, postSwapRequest } from "@/lib/orderbook";
+import { authenticateOrder, fetchOrderRaw, postSwapRequest } from "@/lib/orderbook";
 import { deriveSwapRequestIds, orderSigningSchemeForWallet } from "@/lib/orderSigning";
 import {
   deriveCardView,
   fieldDecimals,
+  normalizeTyped,
   planOf,
   trimAmount,
   type CardInput,
@@ -50,6 +52,8 @@ export interface MadeToSizeWallets {
   /** Taking is disabled while the user has an order or swap of their own. */
   takeDisabled: boolean;
   onTaken: (swap: ActiveSwap) => void;
+  /** Reports whether the card is asking or taking, so the page can hold other takes. */
+  onBusyChange?: (busy: boolean) => void;
 }
 
 interface SlotProps extends MadeToSizeWallets {
@@ -120,6 +124,7 @@ function MadeToSizeCard({
   qrlWalletRdns,
   takeDisabled,
   onTaken,
+  onBusyChange,
   signer,
   quotes,
   makerNow,
@@ -135,6 +140,17 @@ function MadeToSizeCard({
   // The newest quotes, for code that runs after an await.
   const quotesRef = useRef(quotes);
   quotesRef.current = quotes;
+  // The latest take lock, and the run in flight: a run that outlived its place
+  // on the page ends silently, with no prompt, no save and no callback.
+  const takeDisabledRef = useRef(takeDisabled);
+  takeDisabledRef.current = takeDisabled;
+  const runRef = useRef<{ left: boolean } | null>(null);
+  useEffect(
+    () => () => {
+      if (runRef.current !== null) runRef.current.left = true;
+    },
+    [],
+  );
 
   // The chosen asset stays chosen when its quote goes: the button says so.
   const activeAsset = asset;
@@ -160,26 +176,38 @@ function MadeToSizeCard({
     setStatus({ kind: "idle" });
   };
   const changeAsset = (next: EthAssetSymbol) => {
+    if (busyRef.current) return;
     setAsset(next);
     resetFields();
   };
   const flip = () => {
+    if (busyRef.current) return;
     setGive(give === "asset" ? "qrl" : "asset");
     resetFields();
   };
   const typeInto = (field: Typed, value: string) => {
-    if (!/^[0-9]*\.?[0-9]*$/.test(value)) return;
+    if (busyRef.current) return;
+    const decimals = fieldDecimals(give, activeAsset);
+    const next = normalizeTyped(value, field === "pay" ? decimals.pay : decimals.receive);
+    if (next === null) return;
     setTyped(field);
-    setText(value);
+    setText(next);
     setStatus({ kind: "idle" });
   };
 
+  // The chosen asset stays in the picker when its quote is gone, so the user can leave it.
+  const pickerAssets = assets.includes(activeAsset) ? assets : [...assets, activeAsset];
   const fmtAsset = (units: bigint) => `${trimAmount(units, assetDecimals)} ${activeAsset}`;
   const busy = status.kind === "asking" || status.kind === "taking";
+  useEffect(() => {
+    onBusyChange?.(busy);
+    return () => onBusyChange?.(false);
+  }, [busy, onBusyChange]);
 
   // The first reason the button cannot be pressed, in the order the brief lists.
   const blocked = ((): string | null => {
     if (!ethAccount || !qrlAccount) return "Connect both wallets";
+    if (takeDisabled) return "Finish your open order first";
     if (signingScheme === null) return "Use a compatible QRL wallet";
     if (trusted === null) return "Not available right now";
     if (!view.plan.ok) {
@@ -188,6 +216,8 @@ function MadeToSizeCard({
           return "Enter an amount";
         case "below-min":
           return `Minimum is ${fmtAsset(view.plan.minAssetUnits)}`;
+        case "below-min-qrl":
+          return `Minimum is ${trimAmount(MIN_QRL_AMOUNT_WEI, 18)} ${coinOf("qrl")}`;
         case "closed":
           return "Not available right now";
         case "above-max":
@@ -244,6 +274,8 @@ function MadeToSizeCard({
           kind: "text",
           text: "The order book could not take the request. Nothing was signed and nothing moved.",
         };
+      case "stopped":
+        return { kind: "idle" };
       case "mismatch":
       case "order":
         return { kind: "text", text: "The answer did not match the request. Nothing was signed." };
@@ -254,6 +286,10 @@ function MadeToSizeCard({
     if (busyRef.current || !ethAccount || !qrlAccount) return;
     if (signingScheme === null) return;
     busyRef.current = true;
+    const run = { left: false };
+    runRef.current = run;
+    // A run ends silently once the card has left or another take has begun.
+    const stop = () => run.left || takeDisabledRef.current;
     setStatus({ kind: "asking" });
     const taker = { takerEthAccount: ethAccount, takerQrlAccount: qrlAccount };
     const clockNow = (): number => {
@@ -265,7 +301,9 @@ function MadeToSizeCard({
       const outcome = await runSwapRequest(
         {
           post: postSwapRequest,
-          fetchOrder: (id, token, now) => getOrder(id, token, undefined, now),
+          fetchOrder: fetchOrderRaw,
+          authenticate: authenticateOrder,
+          stop,
           makerNow: clockNow,
           mono: () => performance.now(),
           sleep,
@@ -279,6 +317,10 @@ function MadeToSizeCard({
           payout: receiveEmpty && quote.verified.quote.sponsoredPayout ? "sponsored" : "self",
         },
       );
+      if (outcome.kind === "stopped" || stop()) {
+        if (!run.left) setStatus({ kind: "idle" });
+        return;
+      }
       if (outcome.kind !== "order") {
         setStatus(outcomeStatus(outcome, snapshot, quote));
         return;
@@ -306,7 +348,7 @@ function MadeToSizeCard({
           onTaken(held.swap);
           return;
         }
-        setStatus({ kind: "text", text: errorMessage(error) });
+        if (!run.left) setStatus({ kind: "text", text: errorMessage(error) });
       }
     } finally {
       busyRef.current = false;
@@ -334,15 +376,16 @@ function MadeToSizeCard({
         <p className="text-sm text-muted-foreground">{`At ${signer.label}'s price`}</p>
       </CardHeader>
       <CardContent className="space-y-3">
-        {assets.length > 1 ? (
+        {pickerAssets.length > 1 ? (
           <div className="flex gap-2" role="group" aria-label="Asset">
-            {assets.map((symbol) => (
+            {pickerAssets.map((symbol) => (
               <Button
                 key={symbol}
                 type="button"
                 size="sm"
                 variant={symbol === activeAsset ? "default" : "outline"}
                 aria-pressed={symbol === activeAsset}
+                disabled={busy}
                 onClick={() => changeAsset(symbol)}
               >
                 {symbol}
@@ -392,9 +435,11 @@ function MadeToSizeCard({
             <span className="w-14 text-sm text-muted-foreground">{receiveUnit}</span>
           </div>
         </label>
-        <p className="text-xs text-muted-foreground">
-          {`Up to ${fmtAsset(maxLine)} per swap right now.`}
-        </p>
+        {trusted === null ? null : (
+          <p className="text-xs text-muted-foreground">
+            {`Up to ${fmtAsset(maxLine)} per swap right now.`}
+          </p>
+        )}
         {declaredLine ? (
           <p className="text-xs text-identity-accent">
             {`You hold 0 ${coinOf(receiveLeg)} for fees. ${signer.label} has declared that it sends your payout.`}

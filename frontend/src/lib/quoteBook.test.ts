@@ -71,10 +71,26 @@ describe("QuoteBook", () => {
     const b = book();
     b.ingest([signedQuote({ key, issuedAt: NOW + 10 })], 0);
     b.ingest([signedQuote({ key, issuedAt: NOW, nonceByte: 0x47 })], 1_000);
-    expect(b.live(1_000)).toHaveLength(0);
+    // The replayed quote never replaces the newer one held for the pair.
+    expect(b.live(1_000).map((q) => q.verified.auth.issuedAt)).toEqual([NOW + 10]);
     // An equal issuedAt is not lower.
     b.ingest([signedQuote({ key, issuedAt: NOW + 10, nonceByte: 0x48 })], 2_000);
     expect(b.live(2_000)).toHaveLength(1);
+  });
+
+  it("keeps a held quote against a replay only until its own expiry", () => {
+    const b = book();
+    b.ingest([signedQuote({ key, issuedAt: NOW + 10, lifetimeS: 90 })], 0);
+    b.ingest([signedQuote({ key, issuedAt: NOW, nonceByte: 0x47 })], 5_000);
+    expect(b.live(60_000)).toHaveLength(1);
+    expect(b.live(91_000)).toHaveLength(0);
+  });
+
+  it("an answer without the pair at all still replaces the set", () => {
+    const b = book();
+    b.ingest([signedQuote({ key, issuedAt: NOW })], 0);
+    b.ingest([], 1_000);
+    expect(b.live(1_000)).toHaveLength(0);
   });
 
   it("keeps the newest quote per asset and ignores the others on the same pair", () => {
