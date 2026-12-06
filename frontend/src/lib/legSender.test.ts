@@ -661,7 +661,7 @@ describe("zero-balance claim preflight", () => {
       vi.stubGlobal("fetch", settlementFetch({ qrlBalance: "0x0" }));
       const qrlRequest = qrlClaimRequest();
       const result = expect(qrlSender(qrlRequest)("qrl", DATA, 0n)).rejects.toThrow(
-        /0 Quanta to pay the network fee; the code was not sent\. Switch to a funded .+ account, or add a small amount of Quanta\./,
+        /wallet has 0 Quanta for the fee, so nothing was sent\. Switch to a funded account or add a little Quanta\./,
       );
       await settleRecheck();
       await result;
@@ -672,7 +672,7 @@ describe("zero-balance claim preflight", () => {
       vi.stubGlobal("fetch", settlementFetch({ ethBalance: "0x0" }));
       const { provider, sendTransaction } = ethClaimProvider();
       const result = expect(ethSender(provider)("eth", DATA, 0n)).rejects.toThrow(
-        /0 ETH to pay the network fee; the code was not sent/,
+        /0 ETH for the fee, so nothing was sent/,
       );
       await settleRecheck();
       await result;
@@ -684,7 +684,7 @@ describe("zero-balance claim preflight", () => {
       const { provider, sendTransaction, send, estimateGas } = ethClaimProvider();
       const guard = vi.fn();
       const result = expect(ethSender(provider)("eth", DATA, 0n, guard)).rejects.toThrow(
-        /0 ETH to pay the network fee/,
+        /0 ETH for the fee/,
       );
       await settleRecheck();
       await result;
@@ -700,7 +700,7 @@ describe("zero-balance claim preflight", () => {
       const qrlRequest = qrlClaimRequest();
       const guard = vi.fn();
       const result = expect(qrlSender(qrlRequest)("qrl", DATA, 0n, guard)).rejects.toThrow(
-        /0 Quanta to pay the network fee/,
+        /0 Quanta for the fee/,
       );
       await settleRecheck();
       await result;

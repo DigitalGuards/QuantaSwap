@@ -459,3 +459,55 @@ describe("coinpaprikaSource", () => {
     );
   });
 });
+
+void describe("currentWithAge", () => {
+  void it("returns the mid and the upstream timestamp its age runs from", async () => {
+    const source = scripted("primary", 0, [
+      {
+        qrl: { usd: 0.5, atS: 990 },
+        assets: { ETH: { usd: 2000, atS: 980 }, USDC: { usd: 1 } },
+      },
+    ]);
+    const feed = feedWith([source]);
+    await feed.maybeRefresh(1000);
+    // The older upstream timestamp of the two legs counts.
+    assert.deepEqual(feed.currentWithAge(1000, "ETH"), {
+      milli: 4_000_000n,
+      atS: 980,
+    });
+    // No upstream timestamps: the fetch time counts.
+    assert.deepEqual(feed.currentWithAge(1000, "USDC"), {
+      milli: 2_000n,
+      atS: 990,
+    });
+  });
+
+  void it("agrees with current for every caller and returns null exactly when it does", async () => {
+    const feed = feedWith([scripted("primary", 0, [QUOTES])]);
+    assert.equal(feed.currentWithAge(500, "ETH"), null);
+    await feed.maybeRefresh(1000);
+    for (const t of [1000, 2000, 2800, 2801, 5000]) {
+      const plain = feed.current(t, "ETH");
+      const aged = feed.currentWithAge(t, "ETH");
+      assert.equal(aged === null ? null : aged.milli, plain);
+    }
+    assert.equal(feed.currentWithAge(2801, "ETH"), null);
+    assert.equal(feed.currentWithAge(1000, "tUSDT"), null);
+  });
+
+  void it("static mode reports no timestamp, which callers read as always fresh", () => {
+    const feed = new PriceFeed({
+      sources: [],
+      refreshS: 300,
+      maxAgeS: 1800,
+      staticMilli: 1_700_000n,
+      timeoutMs: 20_000,
+      log: () => undefined,
+    });
+    assert.deepEqual(feed.currentWithAge(10_000_000, "ETH"), {
+      milli: 1_700_000n,
+      atS: null,
+    });
+    assert.equal(feed.currentWithAge(0, "USDC"), null);
+  });
+});
