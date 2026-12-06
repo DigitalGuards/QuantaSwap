@@ -3,6 +3,7 @@
 // by that quote, and asking for no wallet signature before the maker's order has
 // been checked field by field.
 
+import { useEffect } from "react";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { QuoteSigner } from "@/config";
@@ -40,6 +41,7 @@ interface TakeArgs {
   order: OrderView;
   asset: string;
   now: number;
+  shareToken?: string | null;
 }
 const takeSignedOrder = vi.fn<(args: TakeArgs) => Promise<unknown>>();
 
@@ -122,6 +124,7 @@ const flush = async (ms = 0) => {
 };
 
 const PAGE_ONLY = '<div data-testid="child">the page</div>';
+const WRAPPED = `<div class="contents">${PAGE_ONLY}</div>`;
 const card = () => screen.queryByTestId("made-to-size-card");
 const swapButton = (): HTMLButtonElement => {
   const found = screen
@@ -193,12 +196,12 @@ describe("the card is absent unless a valid quote of a listed signer exists", ()
     ["hostile entries", () => Promise.resolve([null, 1, "x", [], {}, { quote: {}, auth: {} }])],
   ];
   for (const [name, answer] of absentCases) {
-    it(`${name}: the rendered page equals the page alone`, async () => {
+    it(`${name}: the page renders as its children alone`, async () => {
       listQuotes.mockImplementation(answer);
       const view = mount([signer]);
       await flush(0);
       expect(card()).toBeNull();
-      expect(view.container.innerHTML).toBe(PAGE_ONLY);
+      expect(view.container.innerHTML).toBe(WRAPPED);
     });
   }
 
@@ -240,6 +243,54 @@ describe("the card is absent unless a valid quote of a listed signer exists", ()
     expect(card()).not.toBeNull();
     await flush(5_000);
     expect(card()).toBeNull();
+  });
+
+  it("the page children keep their state while the card comes and goes", async () => {
+    const mounts = vi.fn();
+    function Probe() {
+      useEffect(() => {
+        mounts();
+      }, []);
+      return <input data-testid="probe" />;
+    }
+    listQuotes.mockResolvedValueOnce([]).mockResolvedValueOnce([ethQuote()]).mockResolvedValue([]);
+    render(
+      <MadeToSizeSlot
+        signers={[signer]}
+        qrlRequest={vi.fn()}
+        onTaken={onTaken}
+        ethAccount={ETH_ACCOUNT}
+        qrlAccount={QRL_ACCOUNT}
+        takeDisabled={false}
+        qrlWalletRdns="com.qrlwallet.extension"
+      >
+        <Probe />
+      </MadeToSizeSlot>,
+    );
+    await flush(0);
+    fireEvent.change(screen.getByTestId("probe"), { target: { value: "typed" } });
+    await flush(5_000);
+    expect(card()).not.toBeNull();
+    await flush(5_000);
+    expect(card()).toBeNull();
+    expect(mounts).toHaveBeenCalledTimes(1);
+    expect(screen.getByTestId("probe")).toHaveProperty("value", "typed");
+  });
+
+  it("a chosen asset stays chosen when its quote goes", async () => {
+    listQuotes
+      .mockResolvedValueOnce([ethQuote(NOW, 0x46), usdcQuote(NOW, 0x47)])
+      .mockResolvedValue([ethQuote(NOW + 5, 0x48)]);
+    mount([signer]);
+    await flush(0);
+    fireEvent.click(screen.getByRole("button", { name: "USDC" }));
+    fireEvent.click(screen.getByLabelText("Switch direction"));
+    type("swap-pay", "100");
+    expect(valueOf("swap-receive")).not.toBe("");
+    await flush(5_000);
+    expect(valueOf("swap-receive")).toBe("");
+    expect(swapButton().textContent).toBe("Not available right now");
+    expect(swapButton().disabled).toBe(true);
   });
 
   it("order book rows never reach the card", async () => {
@@ -432,6 +483,7 @@ describe("the Swap press", () => {
     if (args === undefined || request === undefined) throw new Error("the take did not start");
     expect(args.order.id).toBe(deriveSwapRequestIds(request).orderId);
     expect(args.asset).toBe("ETH");
+    expect(args.shareToken).toBe(deriveSwapRequestIds(request).shareToken);
     expect(args.now).toBeGreaterThanOrEqual(NOW);
     expect(onTaken).toHaveBeenCalledWith({ role: "taker" });
   });

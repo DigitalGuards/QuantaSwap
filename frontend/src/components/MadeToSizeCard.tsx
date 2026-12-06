@@ -19,7 +19,7 @@ import { useLegBalance } from "@/hooks/useLegBalance";
 import { useQuoteBook } from "@/hooks/useQuoteBook";
 import { saveActiveSwap, type ActiveSwap } from "@/lib/activeSwap";
 import { getOrder, postSwapRequest } from "@/lib/orderbook";
-import { orderSigningSchemeForWallet } from "@/lib/orderSigning";
+import { deriveSwapRequestIds, orderSigningSchemeForWallet } from "@/lib/orderSigning";
 import {
   deriveCardView,
   fieldDecimals,
@@ -75,16 +75,21 @@ export function MadeToSizeSlot({ children, signers = QUOTE_SIGNERS, ...wallets }
     }
     return null;
   }, [signers, quotes]);
-  if (speaking === null) return <>{children}</>;
+  if (signers.length === 0) return <>{children}</>;
+  // With a listed signer the children keep one position in the tree whether or
+  // not a quote exists, so their state survives the card coming and going. The
+  // wrapper lays out as the children alone while there is no card.
   return (
-    <div className="space-y-4">
-      <MadeToSizeCard
-        {...wallets}
-        signer={speaking.signer}
-        quotes={speaking.quotes}
-        makerNow={(mono) => book.makerNow(speaking.signer.qrl, mono)}
-        quoteAgeMs={(mono) => book.quoteAgeMs(speaking.signer.qrl, mono)}
-      />
+    <div className={speaking === null ? "contents" : "space-y-4"}>
+      {speaking === null ? null : (
+        <MadeToSizeCard
+          {...wallets}
+          signer={speaking.signer}
+          quotes={speaking.quotes}
+          makerNow={(mono) => book.makerNow(speaking.signer.qrl, mono)}
+          quoteAgeMs={(mono) => book.quoteAgeMs(speaking.signer.qrl, mono)}
+        />
+      )}
       {children}
     </div>
   );
@@ -131,8 +136,8 @@ function MadeToSizeCard({
   const quotesRef = useRef(quotes);
   quotesRef.current = quotes;
 
-  // The chosen asset follows the quotes: one that lost its quote steps aside.
-  const activeAsset = assets.includes(asset) ? asset : (assets[0] ?? asset);
+  // The chosen asset stays chosen when its quote goes: the button says so.
+  const activeAsset = asset;
   const trusted = quoteFor(quotes, signer.id, activeAsset);
   const input: CardInput = { give, asset: activeAsset, typed, text };
   const view = deriveCardView(input, trusted);
@@ -176,6 +181,7 @@ function MadeToSizeCard({
   const blocked = ((): string | null => {
     if (!ethAccount || !qrlAccount) return "Connect both wallets";
     if (signingScheme === null) return "Use a compatible QRL wallet";
+    if (trusted === null) return "Not available right now";
     if (!view.plan.ok) {
       switch (view.plan.reason) {
         case "empty":
@@ -288,6 +294,7 @@ function MadeToSizeCard({
           walletRdns: qrlWalletRdns,
           request: qrlRequest,
           now: clockNow(),
+          shareToken: deriveSwapRequestIds(outcome.request).shareToken,
           onRecovery: (record) => {
             held.swap = record;
             saveActiveSwap(record);
