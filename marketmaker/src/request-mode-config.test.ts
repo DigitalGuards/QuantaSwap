@@ -74,6 +74,7 @@ void describe("request mode settings", () => {
       ["MM_REQUEST_MAX_INFLIGHT", "-1"],
       ["MM_REQUEST_MAX_UNANSWERED", "abc"],
       ["MM_REQUEST_DAY_MAX_SWAPS", "NaN"],
+      ["MM_REQUEST_DAY_MAX_SWAPS", "1001"],
       ["MM_REQUEST_ETH_MAX", "0"],
       ["MM_REQUEST_ETH_MIN", "0"],
       ["MM_REQUEST_ETH_HOUR_BUDGET", "0"],

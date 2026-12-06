@@ -2127,7 +2127,7 @@ export class StateFile {
   }
 
   private rememberAdmission(order: ManagedOrder): void {
-    const now = Math.floor(Date.now() / 1000);
+    const now = this.clock();
     for (const [id, until] of this.admissions) {
       if (until <= now) this.admissions.delete(id);
     }
@@ -2287,7 +2287,7 @@ export class StateFile {
       deployment: this.deployment,
       orders: this.all(),
       admissions: [...this.admissions.entries()]
-        .filter(([, until]) => until > Math.floor(Date.now() / 1000))
+        .filter(([, until]) => until > this.clock())
         .map(([id, retainUntil]) => ({ id, retainUntil })),
       strandedCredits: [...this.stranded.values()],
       ...(this.mode === "request"

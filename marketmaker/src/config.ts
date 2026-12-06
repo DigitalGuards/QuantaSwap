@@ -264,6 +264,14 @@ function envPositiveWei(name: string, fallback: bigint): bigint {
   return value;
 }
 
+/** A positive integer setting with an upper bound the state file's logs
+ *  depend on. */
+function envIntAtMost(name: string, fallback: number, max: number): number {
+  const value = envInt(name, fallback);
+  if (value > max) throw new Error(`${name} must be at most ${max}`);
+  return value;
+}
+
 /** Settings of the request mode. A knob that is no positive number refuses
  *  to start. The state file must be named: a request maker never shares one
  *  with a ladder instance. */
@@ -312,7 +320,7 @@ export function loadRequestModeConfig(
     assetLimits,
     maxInflight: envInt("MM_REQUEST_MAX_INFLIGHT", 2),
     maxUnanswered: envInt("MM_REQUEST_MAX_UNANSWERED", 4),
-    dayMaxSwaps: envInt("MM_REQUEST_DAY_MAX_SWAPS", 40),
+    dayMaxSwaps: envIntAtMost("MM_REQUEST_DAY_MAX_SWAPS", 40, 1000),
     spreadBps: BigInt(spread),
     maxMidAgeS: envInt("MM_REQUEST_MAX_MID_AGE_S", 600),
     orderLifetimeS,

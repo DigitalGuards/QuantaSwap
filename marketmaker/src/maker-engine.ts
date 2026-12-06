@@ -385,21 +385,24 @@ export function createMakerEngine(deps: EngineDeps): MakerEngine {
   }
 
   /** A taker whose signed proposal was filled and who never locked their
-   *  leg waits out a cooldown before a new request is answered. Only the
-   *  taker's missing lock counts: an order this maker never locked says
-   *  nothing about the taker. */
+   *  leg waits out a cooldown before a new request is answered. Two ends
+   *  count: this maker locked and the taker's window to lock has closed, or
+   *  this maker never locked because the taker walked away (a release) or let
+   *  the fill's response window run out. An order this maker never locked for
+   *  any other reason says nothing about the taker. */
   function noteTakerNeverLocked(
     managed: ManagedOrder,
     rState: LegState | null,
+    walkedAway: boolean,
   ): void {
     const requestMode = cfg.requestMode;
     if (requestMode === null || managed.request === undefined) return;
     if (managed.protocol?.fillProof === undefined) return;
-    if (managed.lockSentAt === null) return;
     if (rState?.status !== SwapStatus.None) return;
     const t2 = managed.responderTimeout;
     const taker = managed.takerQrlAccount;
-    if (t2 === null || taker === null || nowS() < t2) return;
+    if (t2 === null || taker === null) return;
+    if (managed.lockSentAt === null ? !walkedAway : nowS() < t2) return;
     state.addCooldown(taker, nowS() + requestMode.cooldownS);
   }
 
@@ -789,6 +792,11 @@ export function createMakerEngine(deps: EngineDeps): MakerEngine {
       protocol?.fillProof !== undefined &&
       nowS() >= protocol.fillProof.auth.expiresAt;
     const sponsorMarginS = Math.ceil(cfg.txTimeoutMs / 1000) + 60;
+    // The taker released the take or let the fill's response window run out.
+    const walkedAway =
+      Boolean(view?.released) ||
+      fillResponseExpired ||
+      protocol?.releaseObserved === true;
     const decision = decide({
       bookStatus: lifecycleBookStatus,
       released: Boolean(view?.released) || fillResponseExpired,
@@ -1030,7 +1038,7 @@ export function createMakerEngine(deps: EngineDeps): MakerEngine {
 
       case "refund": {
         if (managed.hashlock === null) break;
-        noteTakerNeverLocked(managed, rState);
+        noteTakerNeverLocked(managed, rState, walkedAway);
         managed.refundSentAt = nowS();
         state.upsert(managed);
         const hash = await sender(iLeg).send(
@@ -1186,7 +1194,7 @@ export function createMakerEngine(deps: EngineDeps): MakerEngine {
             }
           }
         }
-        noteTakerNeverLocked(managed, rState);
+        noteTakerNeverLocked(managed, rState, walkedAway);
         state.delete(managed.id);
         log(
           `order ${short(managed.id)} ${decision === "finish" ? "settled" : "dropped"}`,
@@ -1450,7 +1458,7 @@ export function createMakerEngine(deps: EngineDeps): MakerEngine {
         } catch (err) {
           // A poisoned state file and a lost lease both mean no further write
           // can land, so they end the whole tick. Counting them per order would
-          // keep the loop control.running against a state file it cannot touch.
+          // keep the loop running against a state file it cannot touch.
           if (
             err instanceof StateFilePoisonedError ||
             err instanceof StateLeaseLostError

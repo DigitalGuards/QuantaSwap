@@ -893,7 +893,20 @@ export class OrderBookClient {
       ...(shareToken === undefined ? {} : { shareToken }),
     });
     const response = record(payload, "signed create response");
-    exactKeys(response, ["order", "makerToken"], "signed create response");
+    // A private order's response also echoes the share capability it was
+    // created with.
+    exactKeys(
+      response,
+      shareToken === undefined
+        ? ["order", "makerToken"]
+        : ["order", "makerToken", "shareToken"],
+      "signed create response",
+    );
+    if (shareToken !== undefined && response.shareToken !== shareToken) {
+      throw new Error(
+        "signed create response changed the committed share capability",
+      );
+    }
     const returnedToken = stringMatching(
       response["makerToken"],
       MAKER_TOKEN_RE,

@@ -89,6 +89,7 @@ interface BookRow {
   fill: SignedFillV1 | null;
   fillDigest: string | null;
   selected: SelectedFillIntentV1 | null;
+  released: boolean;
   cancel: SignedCancelV1 | null;
   cancelDigest: string | null;
   createdAt: number;
@@ -185,6 +186,12 @@ export class FakeMakerBook extends OrderBookClient {
     });
   }
 
+  /** The taker walked away from the take with an authorized release. */
+  release(orderId: string): void {
+    const row = this.orders.get(orderId);
+    if (row !== undefined) row.released = true;
+  }
+
   cancelInBook(orderId: string): void {
     const row = this.orders.get(orderId);
     if (row !== undefined) row.status = "cancelled";
@@ -210,7 +217,7 @@ export class FakeMakerBook extends OrderBookClient {
       hashlock: row.fill?.fill.hashlock ?? null,
       initiatorTimeout: row.fill?.fill.initiatorTimeout ?? null,
       responderTimeout: row.fill?.fill.responderTimeout ?? null,
-      released: false,
+      released: row.released,
       makerSeen: true,
       visibility: order.visibility,
       prelocked: false,
@@ -424,12 +431,17 @@ export class FakeMakerBook extends OrderBookClient {
       fill: null,
       fillDigest: null,
       selected: null,
+      released: false,
       cancel: null,
       cancelDigest: null,
       createdAt: this.clock(),
     };
     this.orders.set(id, row);
-    return { order: this.view(row), makerToken };
+    return {
+      order: this.view(row),
+      makerToken,
+      ...(shareToken === undefined ? {} : { shareToken }),
+    };
   }
 }
 
@@ -446,6 +458,12 @@ export interface MakerHarnessOptions {
   usdFeed?: boolean;
   /** Age of the upstream prices of that feed, in seconds. */
   usdFeedAgeS?: number;
+  /** A client for the engine and the request maker to use in place of the
+   *  in-memory book, for a run against a real order book process. */
+  engineBook?: OrderBookClient;
+  /** Start of the harness clock; the wall clock for a run against a real
+   *  order book, which judges time by its own. */
+  startS?: number;
 }
 
 const KEEP_ENV = [
@@ -513,7 +531,7 @@ export interface MakerHarness {
 export async function makerHarness(
   options: MakerHarnessOptions = {},
 ): Promise<MakerHarness> {
-  const time = { now: START };
+  const time = { now: options.startS ?? START };
   const clock = (): number => time.now;
   const mode = options.mode ?? "ladder";
   const stateFile =
@@ -646,7 +664,7 @@ export async function makerHarness(
     const engine = createMakerEngine({
       cfg,
       deployment: DEPLOYMENT,
-      book,
+      book: options.engineBook ?? book,
       eth: makerSenders.eth,
       qrl: makerSenders.qrl,
       protocolSigner: maker,
@@ -669,7 +687,7 @@ export async function makerHarness(
         cfg,
         request: cfg.requestMode,
         deployment: DEPLOYMENT,
-        book,
+        book: options.engineBook ?? book,
         signer: maker,
         state,
         feed,

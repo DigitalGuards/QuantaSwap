@@ -372,6 +372,40 @@ void describe("request mode: each refusal reaches the log with nothing signed", 
     }
   });
 
+  void it("side-closed: the quote closed the side the request needs", async () => {
+    const h = await makerHarness({ mode: "request" });
+    try {
+      // With no free ETH above the floor the sell side of the quote closes.
+      const limits = h.cfg.requestMode?.assetLimits.get("ETH");
+      assert.ok(limits !== undefined);
+      limits.floor = 10n ** 30n;
+      await h.engine.tick();
+      const request = requestFor(h, {
+        direction: "eth->qrl",
+        assetUnits: ETH_001,
+      });
+      await expectRefused(h, request, "side-closed");
+    } finally {
+      await h.close();
+    }
+  });
+
+  void it("sponsor-fee-reserve: the fee reserve does not cover another sponsored order", async () => {
+    const h = await requestHarness();
+    try {
+      const request = requestFor(h, {
+        direction: "qrl->eth",
+        assetUnits: ETH_01,
+        payout: "sponsored",
+      });
+      assert.ok(h.cfg.requestMode !== null);
+      h.cfg.requestMode.sponsorFeeQrlWei = 10n ** 30n;
+      await expectRefused(h, request, "sponsor-fee-reserve");
+    } finally {
+      await h.close();
+    }
+  });
+
   void it("inventory: the QRL the order needs is not free above the floor", async () => {
     const h = await requestHarness();
     try {
@@ -857,6 +891,45 @@ void describe("request mode: the cooldown", () => {
       });
       const id = await answer(h, other);
       assert.equal(h.book.orders.has(id), true, "another taker is served");
+    } finally {
+      await h.close();
+    }
+  });
+
+  void it("is written when the taker's proposal was filled and the taker walked away before the maker locked", async () => {
+    const h = await requestHarness();
+    try {
+      const orderId = await toFill(
+        h,
+        requestFor(h, { direction: "qrl->eth", assetUnits: ETH_001 }),
+      );
+      h.book.release(orderId);
+      await h.engine.tick();
+      assert.equal(
+        h.makerSenders.qrl.sent.filter((s) => s.value > 0n).length,
+        0,
+        "the maker never locked",
+      );
+      assert.equal(h.state.all().length, 0, "the record is gone");
+      assert.equal(
+        h.state.cooldownAccounts(h.now).has(h.taker.address.toLowerCase()),
+        true,
+      );
+    } finally {
+      await h.close();
+    }
+  });
+
+  void it("is not written when the book simply lost the order before any lock", async () => {
+    const h = await requestHarness();
+    try {
+      const orderId = await toFill(
+        h,
+        requestFor(h, { direction: "qrl->eth", assetUnits: ETH_001 }),
+      );
+      h.book.dropOrder(orderId);
+      await h.engine.tick();
+      assert.equal(h.state.cooldownAccounts(h.now).size, 0);
     } finally {
       await h.close();
     }

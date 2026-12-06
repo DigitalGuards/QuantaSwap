@@ -502,7 +502,10 @@ Safety properties:
   the order is signed and stored with it. The settlement steps honour the
   marker even if `MM_SPONSOR_CLAIMS` changes later.
 - **Cooldown.** A taker whose proposal was filled and who never locked their
-  leg is refused for `MM_REQUEST_COOLDOWN_S`. The list is persisted and bounded.
+  leg is refused for `MM_REQUEST_COOLDOWN_S`: either the maker locked and the
+  taker's window passed, or the taker walked away (a release, or the fill's
+  response window ran out) before the maker locked. The list is persisted and
+  bounded.
 - **Budgets survive restarts.** Each fill is recorded in the same write as its
   proof, and the log outlives the order.
 - **Own key and state.** Run it with its own key pair and wallet. A state file
