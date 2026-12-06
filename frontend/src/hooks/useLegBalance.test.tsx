@@ -19,7 +19,13 @@ vi.mock("@/lib/htlc", () => ({
   }),
 }));
 
-const { useLegBalance, ZERO_BALANCE_POLL_MS } = await import("./useLegBalance");
+const {
+  BALANCE_RETRY_BASE_MS,
+  BALANCE_RETRY_MAX_MS,
+  ZERO_BALANCE_POLL_MS,
+  balanceRetryDelayMs,
+  useLegBalance,
+} = await import("./useLegBalance");
 
 const QRL_A = `Q${"a".repeat(128)}`;
 const QRL_B = `Q${"b".repeat(128)}`;
@@ -61,17 +67,86 @@ describe("useLegBalance", () => {
     expect(calls).toEqual([`qrl:${QRL_A}`]);
   });
 
-  it("fails open as null on RPC error without polling", async () => {
+  it("fails open as null on RPC error and tries again with a growing wait", async () => {
     answers[`eth:${ETH_A}`] = new Error("rpc down");
     const { result } = renderHook(() => useLegBalance("eth", ETH_A));
     await act(async () => {
       await Promise.resolve();
     });
     expect(result.current).toBeNull();
+    expect(calls).toHaveLength(1);
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(ZERO_BALANCE_POLL_MS * 2);
+      await vi.advanceTimersByTimeAsync(BALANCE_RETRY_BASE_MS - 1);
     });
-    expect(calls).toEqual([`eth:${ETH_A}`]);
+    expect(calls).toHaveLength(1);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1);
+    });
+    expect(calls).toHaveLength(2);
+    // The second wait is twice as long as the first.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(BALANCE_RETRY_BASE_MS * 2 - 1);
+    });
+    expect(calls).toHaveLength(2);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1);
+    });
+    expect(calls).toHaveLength(3);
+    expect(result.current).toBeNull();
+  });
+
+  it("caps the wait between tries of a failing read", () => {
+    expect(balanceRetryDelayMs(1)).toBe(BALANCE_RETRY_BASE_MS);
+    expect(balanceRetryDelayMs(2)).toBe(BALANCE_RETRY_BASE_MS * 2);
+    expect(balanceRetryDelayMs(40)).toBe(BALANCE_RETRY_MAX_MS);
+  });
+
+  it("shows the balance once a retry succeeds and stops reading when it is positive", async () => {
+    answers[`eth:${ETH_A}`] = new Error("rpc down");
+    const { result } = renderHook(() => useLegBalance("eth", ETH_A));
+    await act(async () => {
+      await Promise.resolve();
+    });
+    answers[`eth:${ETH_A}`] = 5n;
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(BALANCE_RETRY_BASE_MS);
+    });
+    expect(result.current).toBe(5n);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(BALANCE_RETRY_MAX_MS * 2);
+    });
+    expect(calls).toHaveLength(2);
+  });
+
+  it("reads again when the page becomes visible after a failed read", async () => {
+    answers[`eth:${ETH_A}`] = new Error("rpc down");
+    const { result } = renderHook(() => useLegBalance("eth", ETH_A));
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(calls).toHaveLength(1);
+    answers[`eth:${ETH_A}`] = 7n;
+    await act(async () => {
+      document.dispatchEvent(new Event("visibilitychange"));
+      await Promise.resolve();
+    });
+    expect(calls).toHaveLength(2);
+    expect(result.current).toBe(7n);
+  });
+
+  it("does not read on visibility while the balance is positive, and not after unmount", async () => {
+    answers[`qrl:${QRL_A}`] = 10n;
+    const { unmount } = renderHook(() => useLegBalance("qrl", QRL_A));
+    await act(async () => {
+      await Promise.resolve();
+    });
+    document.dispatchEvent(new Event("visibilitychange"));
+    expect(calls).toHaveLength(1);
+    answers[`qrl:${QRL_A}`] = new Error("rpc down");
+    unmount();
+    document.dispatchEvent(new Event("visibilitychange"));
+    await vi.advanceTimersByTimeAsync(BALANCE_RETRY_MAX_MS);
+    expect(calls).toHaveLength(1);
   });
 
   it("polls while confirmed zero and stops once funds arrive", async () => {

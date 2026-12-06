@@ -61,6 +61,7 @@ import { CLAIM_MARGIN_S } from "@/config";
 import {
   CROSSED_CLAIM_NOTE,
   HOLD_END_NOTE,
+  claimDeadlineText,
   QRL_BLOCK_NOTE,
   claimedByOther,
   payoutStillOpen,
@@ -922,6 +923,8 @@ export function SwapFlow({
   }
   const openIdx = steps.findIndex((step) => !step.done);
   const claimStepIdx = steps.findIndex((step) => step.key === "claim-initiator");
+  const claimLegTimeout = legs[iLeg]?.timeout;
+  const claimCutoffS = claimLegTimeout === undefined ? undefined : claimLegTimeout - CLAIM_MARGIN_S;
   const takerClaimZeroGas = swap.role === "taker" && !complete && takerClaimBalance === 0n;
   // An automatic start waits while the own transaction is awaited, the wallet
   // of the leg is missing, the connected account differs from the swap's, or a
@@ -960,6 +963,7 @@ export function SwapFlow({
           : "button",
     holdLeftS: heldWindow === undefined ? 0 : Math.max(0, heldWindow.endS - nowS),
     claimGasMissingStepIdx: takerClaimZeroGas ? claimStepIdx : -1,
+    claimCutoffS,
     copy: presentation,
     chainName: { eth: legByKey("eth").name, qrl: legByKey("qrl").name },
     symbol:
@@ -1316,8 +1320,8 @@ export function SwapFlow({
                           className="rounded-md border border-amber-400/40 bg-amber-400/10 p-2.5 text-xs leading-relaxed text-amber-400"
                         >
                           {holdWin !== undefined
-                            ? `Your connected ${iCfg.name} wallet holds 0 ${iCfg.display} for network fees. Your maker normally collects for you and pays the fee; the ${iPlan.symbol} still goes strictly to your agreed address.`
-                            : `Your connected ${iCfg.name} wallet holds 0 ${iCfg.display} for network fees, so it cannot send this transaction itself. Your ${iPlan.symbol} is locked for your agreed address. Keep waiting for your maker to collect for you, switch to any funded ${iCfg.name} account to click Collect (payout still goes strictly to your agreed address), or send a small amount of ${iCfg.display} to this address for fees.`}
+                            ? `Your connected ${iCfg.name} wallet holds 0 ${iCfg.display} for network fees. A maker that runs the reference maker software usually collects for you and pays the fee. This page cannot check that yours does. The ${iPlan.symbol} still goes only to your agreed address. ${claimDeadlineText(claimCutoffS)}`
+                            : `Your connected ${iCfg.name} wallet holds 0 ${iCfg.display} for network fees, so it cannot send this transaction itself. Your ${iPlan.symbol} is locked for your agreed address. You can wait for your maker to collect for you, switch to any funded ${iCfg.name} account to click Collect (payout still goes strictly to your agreed address), or send a small amount of ${iCfg.display} to this address for fees. If you switch accounts, the page shows its warning about a different wallet. That is expected for this one step. ${claimDeadlineText(claimCutoffS)}`}
                         </p>
                       ) : null}
                       {holdWin !== undefined &&
@@ -1332,7 +1336,7 @@ export function SwapFlow({
                         ) : (
                           <WaitMeter
                             testId="claim-hold"
-                            label="Waiting for your maker to collect for you"
+                            label="Giving your maker time to collect for you"
                             elapsedS={Math.max(
                               0,
                               Math.min(holdWin.endS - holdWin.startS, nowS - holdWin.startS),

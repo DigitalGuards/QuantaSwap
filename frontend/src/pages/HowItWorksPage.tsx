@@ -147,10 +147,11 @@ export function HowItWorksPage() {
         </p>
         <p>
           That means you can receive on a network where you hold nothing for fees when you take an
-          order. The reference market maker sends your final payout for you as soon as the code is
-          public and pays the fee itself, and human makers can submit it for you from the swap
-          screen too. Nobody can redirect the funds, and you can always collect yourself from any
-          funded wallet.
+          order. A maker that runs the reference market maker software usually sends your final
+          payout for you as soon as the code is public and pays the fee itself, and human makers can
+          submit it for you from the swap screen. The page cannot check that a given maker does
+          this. Nobody can redirect the funds, and you can always collect yourself from any funded
+          wallet before the time shown on the swap screen.
         </p>
         <p>
           Posting your own order requires a small fee balance on both networks: only the maker holds

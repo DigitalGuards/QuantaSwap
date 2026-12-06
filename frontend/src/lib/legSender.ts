@@ -272,16 +272,28 @@ const claimSendFailure = (err: unknown, broadcast: boolean, fallback: string): E
     ? Object.assign(new Error("User rejected the request"), { code: 4001 })
     : new Error(fallback);
 
+/** How long the zero-balance check waits before it reads a second time. A node
+ *  that lags can report 0 for an account that was just funded. */
+export const CLAIM_BALANCE_RECHECK_MS = 3_000;
+
 /** Advisory pre-broadcast zero-balance check for claims. Because
  *  claimSendFailure strips wallet errors to protect the secret, a zero-gas
  *  sender would otherwise see only a generic failure. A failed balance read
- *  fails open so an RPC hiccup never blocks a funded claimer. */
+ *  fails open so an RPC hiccup never blocks a funded claimer. A zero stops
+ *  the send only when a second reading, after a short wait, is also zero.
+ *  It runs before the simulation and the fee estimate, so nothing that
+ *  carries the code leaves the page when the sender has no fee coin. The same
+ *  sender serves the maker's own collect and the collect for the taker, so
+ *  the message names the two ways out that hold for both. */
 async function assertClaimSenderHasGas(leg: LegKey, account: string): Promise<void> {
-  const balance = await getNativeBalance(leg, account).catch(() => null);
-  if (balance !== 0n) return;
+  const first = await getNativeBalance(leg, account).catch(() => null);
+  if (first !== 0n) return;
+  await new Promise<void>((resolve) => setTimeout(resolve, CLAIM_BALANCE_RECHECK_MS));
+  const second = await getNativeBalance(leg, account).catch(() => null);
+  if (second !== 0n) return;
   const cfg = legByKey(leg);
   throw new Error(
-    `Your connected ${cfg.name} wallet has 0 ${cfg.display} to pay the network fee; the code was not sent. Wait for your maker to collect for you, switch to a funded ${cfg.name} account, or add a small amount of ${cfg.display}.`,
+    `Your connected ${cfg.name} wallet has 0 ${cfg.display} to pay the network fee; the code was not sent. Switch to a funded ${cfg.name} account, or add a small amount of ${cfg.display}.`,
   );
 }
 
@@ -300,6 +312,7 @@ export const makePreflightedClaimSender =
       await h.ensureSepolia();
       const signer = await h.browserProvider.getSigner();
       const from = await signer.getAddress();
+      await assertClaimSenderHasGas("eth", from);
       try {
         const result: unknown = await h.browserProvider.send("eth_call", [
           { from, to: ETH_LEG.htlc, data, value: `0x${valueWei.toString(16)}` },
@@ -328,7 +341,6 @@ export const makePreflightedClaimSender =
           "The fee estimate for collecting on Ethereum failed; the code was not sent",
         );
       }
-      await assertClaimSenderHasGas("eth", from);
       await guard?.();
       let broadcast = false;
       try {
@@ -354,6 +366,7 @@ export const makePreflightedClaimSender =
     if (!h.qrlAccount) throw new Error("QRL wallet not connected");
     assertQip55ExecutionReady(h.qrlAccount, QRL_LEG.htlc);
     await assertQrlNetwork((method, params) => h.qrlRequest({ method, params }));
+    await assertClaimSenderHasGas("qrl", h.qrlAccount);
     const callTx: Record<string, unknown> = {
       from: h.qrlAccount,
       to: QRL_LEG.htlc,
@@ -380,7 +393,6 @@ export const makePreflightedClaimSender =
     } catch {
       throw new Error("The fee estimate for collecting on QRL 2.0 failed; the code was not sent");
     }
-    await assertClaimSenderHasGas("qrl", h.qrlAccount);
     const sendTx = qrlSettlementTx(h.qrlAccount, data, valueWei, h.qrlTransport, gasLimit);
     // The network recheck runs before the cutoff guard, so nothing
     // network-bound sits between the guard reading the escrow's deadline and

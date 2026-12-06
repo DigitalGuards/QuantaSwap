@@ -254,7 +254,7 @@ describe("claim hold", () => {
     await tick(6_000);
     expect(screen.getByTestId("swap-now").textContent).toContain("Your maker may collect for you.");
     const hold = screen.getByTestId("claim-hold");
-    expect(hold.textContent).toContain("Waiting for your maker to collect for you");
+    expect(hold.textContent).toContain("Giving your maker time to collect for you");
     expect(hold.textContent).toContain(HOLD_END_NOTE);
     expect(hold.textContent).toContain(QRL_BLOCK_NOTE);
   });

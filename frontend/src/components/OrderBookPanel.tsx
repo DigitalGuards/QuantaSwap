@@ -697,8 +697,8 @@ export function OrderBookPanel({
                 className="text-xs leading-relaxed text-identity-accent"
               >
                 {pendingReceiveLeg === "qrl"
-                  ? `Your connected ${QRL_LEG.name} address holds 0 ${QRL_LEG.display}. Signing this request costs no fees, and automated makers submit the final ${QRL_LEG.display} payout for you so an empty address can receive its first ${QRL_LEG.display}. If a human maker does not submit it for you, any funded QRL address can trigger delivery to your agreed address.`
-                  : `Your connected ${ETH_LEG.name} address holds 0 ${ETH_LEG.display}. Automated makers submit the final payout for you so an empty address can receive funds without gas. If a human maker does not submit it for you, any funded Ethereum address can trigger delivery to your agreed address.`}
+                  ? `Your connected ${QRL_LEG.name} address holds 0 ${QRL_LEG.display}. Signing this request costs no fees. A maker that runs the reference maker software usually sends the final ${QRL_LEG.display} payout for you and pays its fee, so an empty address can receive its first ${QRL_LEG.display}. This page cannot check that this maker does. If nobody sends it, any funded QRL address can trigger delivery to your agreed address.`
+                  : `Your connected ${ETH_LEG.name} address holds 0 ${ETH_LEG.display}. A maker that runs the reference maker software usually sends the final payout for you and pays its fee, so an empty address can receive funds without gas. This page cannot check that this maker does. If nobody sends it, any funded Ethereum address can trigger delivery to your agreed address.`}
               </p>
             ) : null}
             <div className="flex flex-wrap gap-2">
@@ -823,8 +823,9 @@ export function OrderBookPanel({
             <p className="text-xs text-muted-foreground">Connect both wallets to take an order.</p>
           ) : qrlBalance === 0n && (ethBalance === null || ethBalance > 0n) ? (
             <p data-testid="book-empty-qrl-tip" className="text-xs text-identity-accent">
-              Your QRL address holds 0 {QRL_LEG.display}. Take an ask above to receive your first{" "}
-              {QRL_LEG.display}: automated makers cover the QRL payout fee for you.
+              {asset.address === null
+                ? `Your QRL address holds 0 ${QRL_LEG.display}. Take an ask above to receive your first ${QRL_LEG.display}. A maker that runs the reference maker software usually pays the fee for the ${QRL_LEG.display} payout. This page cannot check that this maker does.`
+                : `Your QRL address holds 0 ${QRL_LEG.display}. To receive your first ${QRL_LEG.display}, take an ask above. You pay with ${pair} on ${ETH_LEG.name}, so you also need some ${pair} and a little ${ETH_LEG.display} for the network fee. A maker that runs the reference maker software usually pays the fee for the ${QRL_LEG.display} payout. This page cannot check that this maker does.`}
             </p>
           ) : null}
           {takeDisabled ? (

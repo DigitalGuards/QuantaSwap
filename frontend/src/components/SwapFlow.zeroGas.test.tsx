@@ -9,7 +9,7 @@
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { MemoryRouter } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { LegKey } from "@/config";
+import { CLAIM_MARGIN_S, type LegKey } from "@/config";
 import type { LegState } from "@/lib/htlc";
 import type { ActiveSwap } from "@/lib/activeSwap";
 import { markFreshSwap } from "@/lib/freshSwaps";
@@ -169,6 +169,15 @@ describe("SwapFlow empty-address taker claim UX", () => {
     // promise that the wallet will open automatically.
     const duringHoldNote = screen.getByTestId("claim-zero-gas-note");
     expect(duringHoldNote.textContent).toContain("holds 0 Quanta for network fees");
+    // The note says what the page can know, names the collect-by time in local
+    // time and keeps one plain risk sentence.
+    const cutoffText = new Date((NOW + 7200 - CLAIM_MARGIN_S) * 1000).toLocaleString();
+    expect(duringHoldNote.textContent).toContain("This page cannot check that yours does.");
+    expect(duringHoldNote.textContent).toContain(`collected by ${cutoffText}`);
+    expect(duringHoldNote.textContent).toContain(
+      "If nobody collects by then, the payout goes back to your maker. Your own side is already paid out.",
+    );
+    expect(duringHoldNote.textContent).not.toContain("normally collects");
     const holdStatus = screen.getByTestId("swap-now").textContent;
     expect(holdStatus).toContain("the Collect button appears.");
     expect(holdStatus).not.toContain("wallet opens for it");
@@ -178,9 +187,15 @@ describe("SwapFlow empty-address taker claim UX", () => {
     expect(claimCalls).toHaveLength(0);
 
     const postHoldStatus = screen.getByTestId("swap-now").textContent;
-    expect(postHoldStatus).toContain("Waiting for your maker to collect for you");
+    expect(postHoldStatus).toContain("This page cannot check that yours does.");
+    expect(postHoldStatus).toContain(`collected by ${cutoffText}`);
+    expect(postHoldStatus).toContain("the payout goes back to your maker");
     const postHoldNote = screen.getByTestId("claim-zero-gas-note");
     expect(postHoldNote.textContent).toContain("switch to any funded");
+    expect(postHoldNote.textContent).toContain(`collected by ${cutoffText}`);
+    expect(postHoldNote.textContent).toContain(
+      "If you switch accounts, the page shows its warning about a different wallet. That is expected for this one step.",
+    );
 
     // Switching to another funded QRL account clears the zero-gas warning and
     // allows clicking Collect (HTLCv3 pays the agreed taker address).
