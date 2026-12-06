@@ -62,7 +62,9 @@ async function withServer(
       });
     },
   );
-  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  await new Promise<void>((resolve) => {
+    server.listen(0, "127.0.0.1", resolve);
+  });
   const address = server.address();
   assert.ok(address !== null && typeof address !== "string");
   const client = new OrderBookClient(
@@ -72,7 +74,11 @@ async function withServer(
   try {
     await run(client, seen);
   } finally {
-    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await new Promise<void>((resolve) => {
+      server.close(() => {
+        resolve();
+      });
+    });
   }
 }
 
@@ -98,10 +104,12 @@ void describe("order book client: quotes", () => {
         () => json(201, { result: "stored" }),
         async (client, seen) => {
           assert.equal(await client.postQuote(signed), "stored");
-          assert.equal(seen[0]?.method, "POST");
-          assert.equal(seen[0]?.url, "/api/quotes");
-          assert.ok(isRecord(seen[0]?.body));
-          assert.deepEqual(Object.keys(seen[0].body).sort(), ["auth", "quote"]);
+          const posted = seen[0];
+          assert.ok(posted !== undefined);
+          assert.equal(posted.method, "POST");
+          assert.equal(posted.url, "/api/quotes");
+          assert.ok(isRecord(posted.body));
+          assert.deepEqual(Object.keys(posted.body).sort(), ["auth", "quote"]);
         },
       );
       await withServer(
