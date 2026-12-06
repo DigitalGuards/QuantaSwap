@@ -173,7 +173,7 @@ export const CROSSED_CLAIM_NOTE =
 export const claimDeadlineText = (timeoutS: number | undefined): string => {
   const local = (seconds: number): string => new Date(seconds * 1000).toLocaleString();
   return timeoutS === undefined
-    ? "Collect before the time limit. After it your maker can take the payout back, and it already has your payment."
+    ? "The payout has a time limit. After it passes, your maker can take the payout back, and it already has your payment."
     : `Collect by ${local(timeoutS - CLAIM_MARGIN_S)}. From ${local(timeoutS)} your maker can take the payout back, and it already has your payment.`;
 };
 

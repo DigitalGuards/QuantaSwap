@@ -1320,7 +1320,7 @@ export function SwapFlow({
                         >
                           {holdWin !== undefined
                             ? `You hold 0 ${iCfg.display} for fees. Your maker may collect for you. ${claimDeadlineText(claimLegTimeout)}`
-                            : `Not collected yet. Press Collect from a funded ${iCfg.name} account (the wallet warning is expected here), or add a little ${iCfg.display} to your connected address. ${claimDeadlineText(claimLegTimeout)}`}
+                            : `Not collected yet. Press Collect from a funded ${iCfg.name} account, or add a little ${iCfg.display} to your connected address. The payout still goes to your address; the wallet warning is expected here. ${claimDeadlineText(claimLegTimeout)}`}
                         </p>
                       ) : null}
                       {holdWin !== undefined &&

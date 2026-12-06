@@ -396,9 +396,9 @@ describe("nowLine", () => {
         claimGasMissingStepIdx: 3,
       }),
     );
-    expect(result.line?.text).toContain("Collect before the time limit.");
+    expect(result.line?.text).toContain("The payout has a time limit.");
     expect(result.line?.text).toContain(
-      "After it your maker can take the payout back, and it already has your payment.",
+      "After it passes, your maker can take the payout back, and it already has your payment.",
     );
   });
 });

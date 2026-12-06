@@ -303,11 +303,11 @@ export function PostOrderCard({
   const missingReceiveGas = (receiveLeg === "eth" ? ethBalance : qrlBalance) === 0n;
   const zeroGasWarning =
     missingGiveGas && missingReceiveGas
-      ? `Posting needs fee coin on both networks: ${ETH_LEG.display} and ${QRL_LEG.display}.`
+      ? `Posting needs ${ETH_LEG.display} and ${QRL_LEG.display} for fees. Add a little of each, or take an order from the book.`
       : missingReceiveGas
         ? receiveLeg === "qrl"
-          ? `Posting needs ${QRL_LEG.display} for fees: you send the first collect yourself. With 0 ${QRL_LEG.display}, take an ask from the order book.`
-          : `Posting needs ${ETH_LEG.display} for fees: you send the first collect yourself. With 0 ${ETH_LEG.display}, take a bid from the order book.`
+          ? `Posting needs ${QRL_LEG.display} for fees: you send the first collect transaction yourself. With 0 ${QRL_LEG.display}, take an ask from the order book.`
+          : `Posting needs ${ETH_LEG.display} for fees: you send the first collect transaction yourself. With 0 ${ETH_LEG.display}, take a bid from the order book.`
         : missingGiveGas
           ? giveLeg === "qrl"
             ? `You hold 0 ${QRL_LEG.display}, so you cannot lock or pay fees. Fund this address or switch wallets.`
@@ -327,6 +327,14 @@ export function PostOrderCard({
 
   const ready = Boolean(ethAccount && qrlAccount && Number(fromAmount) > 0 && Number(toAmount) > 0);
   const signingScheme = orderSigningSchemeForWallet(qrlWalletRdns);
+  // The fold under the button starts open while the QRL wallet cannot sign
+  // orders, because it names the wallets that can. The reader's own toggle
+  // wins afterwards; only a wallet that cannot sign opens it again.
+  const [postFoldOpen, setPostFoldOpen] = useState(signingScheme === null);
+  const cannotSign = signingScheme === null;
+  useEffect(() => {
+    if (cannotSign) setPostFoldOpen(true);
+  }, [cannotSign]);
 
   const publishSignedStage = async (stage: SignedOrderStage) => {
     if (!verifyOrderCapabilities(stage.order, stage.auth, stage.makerToken, stage.shareToken)) {
@@ -1134,7 +1142,8 @@ export function PostOrderCard({
         ) : null}
         <details
           data-testid="post-happens-details"
-          open={signingScheme === null}
+          open={postFoldOpen}
+          onToggle={(event) => setPostFoldOpen(event.currentTarget.open)}
           className="text-xs text-muted-foreground"
         >
           <summary className="cursor-pointer">What happens when you post</summary>

@@ -211,7 +211,9 @@ describe("SwapFlow empty-address taker claim UX", () => {
 
     const postHoldNote = screen.getByTestId("claim-zero-gas-note");
     expect(postHoldNote.textContent).toContain("Not collected yet. Press Collect from a funded");
-    expect(postHoldNote.textContent).toContain("(the wallet warning is expected here)");
+    expect(postHoldNote.textContent).toContain(
+      "The payout still goes to your address; the wallet warning is expected here.",
+    );
     expect(postHoldNote.textContent).toContain(`Collect by ${cutoffText}.`);
 
     // Switching to another funded QRL account clears the zero-gas warning and

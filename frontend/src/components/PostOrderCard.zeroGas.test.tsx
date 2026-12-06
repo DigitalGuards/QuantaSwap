@@ -98,7 +98,7 @@ describe("PostOrderCard zero-balance guards", () => {
 
     const warning = await screen.findByTestId("post-zero-gas-warning");
     expect(warning.textContent).toContain(
-      "Posting needs fee coin on both networks: ETH and Quanta.",
+      "Posting needs ETH and Quanta for fees. Add a little of each, or take an order from the book.",
     );
     const button = screen.getByRole("button", { name: /Need fees on both networks to post/ });
     expect(button.hasAttribute("disabled")).toBe(true);

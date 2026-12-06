@@ -14,19 +14,20 @@ vi.mock("@/lib/htlc", async (importOriginal) => {
 
 const { PostOrderCard } = await import("./PostOrderCard");
 
-const renderCard = (qrlWalletRdns = "com.qrlwallet.extension") =>
-  render(
-    <PostOrderCard
-      ethAccount="0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-      qrlAccount={hexToQ(`0x${"ab".repeat(64)}`)}
-      browserProvider={new BrowserProvider({ request: vi.fn() })}
-      ensureSepolia={vi.fn()}
-      qrlRequest={vi.fn()}
-      qrlTransport={null}
-      qrlWalletRdns={qrlWalletRdns}
-      onPosted={vi.fn()}
-    />,
-  );
+const card = (qrlWalletRdns: string) => (
+  <PostOrderCard
+    ethAccount="0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    qrlAccount={hexToQ(`0x${"ab".repeat(64)}`)}
+    browserProvider={new BrowserProvider({ request: vi.fn() })}
+    ensureSepolia={vi.fn()}
+    qrlRequest={vi.fn()}
+    qrlTransport={null}
+    qrlWalletRdns={qrlWalletRdns}
+    onPosted={vi.fn()}
+  />
+);
+
+const renderCard = (qrlWalletRdns = "com.qrlwallet.extension") => render(card(qrlWalletRdns));
 
 beforeEach(() => {
   localStorage.clear();
@@ -110,5 +111,42 @@ describe("PostOrderCard fold state by wallet", () => {
     renderCard();
     expect(screen.queryByRole("button", { name: "Use a compatible QRL wallet" })).toBeNull();
     expect(screen.getByTestId("post-happens-details").hasAttribute("open")).toBe(false);
+  });
+});
+
+describe("PostOrderCard fold follows the reader", () => {
+  const foldOf = () => {
+    const fold = screen.getByTestId("post-happens-details");
+    if (!(fold instanceof HTMLDetailsElement)) throw new Error("not a details element");
+    return fold;
+  };
+  const toggleByHand = (fold: HTMLDetailsElement, open: boolean) => {
+    fold.open = open;
+    fireEvent(fold, new Event("toggle"));
+  };
+
+  it("stays open when a signing wallet connects after the reader opened it", () => {
+    const { rerender } = renderCard("com.example.unsupported");
+    toggleByHand(foldOf(), false);
+    toggleByHand(foldOf(), true);
+    rerender(card("com.qrlwallet.extension"));
+    expect(foldOf().open).toBe(true);
+  });
+
+  it("stays closed when the reader closed it while the wallet cannot sign", () => {
+    const { rerender } = renderCard("com.example.unsupported");
+    expect(foldOf().open).toBe(true);
+    toggleByHand(foldOf(), false);
+    rerender(card("com.example.other"));
+    expect(foldOf().open).toBe(false);
+    rerender(card("com.qrlwallet.extension"));
+    expect(foldOf().open).toBe(false);
+  });
+
+  it("opens when a wallet that cannot sign connects later", () => {
+    const { rerender } = renderCard();
+    expect(foldOf().open).toBe(false);
+    rerender(card("com.example.unsupported"));
+    expect(foldOf().open).toBe(true);
   });
 });
