@@ -206,7 +206,9 @@ describe("SwapFlow empty-address taker claim UX", () => {
     const postHoldStatus = screen.getByTestId("swap-now").textContent;
     expect(postHoldStatus).toContain("This page cannot check that yours does.");
     expect(postHoldStatus).toContain(`collected by ${cutoffText}`);
-    expect(postHoldStatus).toContain("it can go back to your maker, who has already received your payment");
+    expect(postHoldStatus).toContain(
+      "it can go back to your maker, who has already received your payment",
+    );
     const postHoldNote = screen.getByTestId("claim-zero-gas-note");
     expect(postHoldNote.textContent).toContain("switch to any funded");
     expect(postHoldNote.textContent).toContain(`collected by ${cutoffText}`);
