@@ -21,15 +21,17 @@ import { InvalidInputError } from "@/utils/guards";
 /** The wait for the maker's order, from the moment the request is accepted. */
 export const ORDER_WAIT_MS = 30_000;
 const POLL_MS = 1_000;
-/** The book's request window, used when its refusal names no delay. */
-export const DEFAULT_RETRY_MINUTES = 10;
+/** The book's refusal text for a source that still has a request waiting. */
+const PENDING_TEXT = "pending request";
 
 export type RequestOutcome =
   | { kind: "order"; order: OrderView; request: SwapRequestV1 }
   | { kind: "price-changed" }
   | { kind: "offline" }
+  | { kind: "book-down" }
+  | { kind: "refused" }
   | { kind: "no-answer" }
-  | { kind: "busy"; minutes: number }
+  | { kind: "busy"; pending: boolean }
   | { kind: "mismatch" };
 
 export interface RequestDeps {
@@ -154,17 +156,14 @@ export async function runSwapRequest(
     }
   } catch (error) {
     if (error instanceof OrderBookBusyError) {
-      const minutes =
-        error.retryAfterS === undefined
-          ? DEFAULT_RETRY_MINUTES
-          : Math.max(1, Math.ceil(error.retryAfterS / 60));
-      return { kind: "busy", minutes };
+      return { kind: "busy", pending: error.message.includes(PENDING_TEXT) };
     }
     if (error instanceof OrderBookHttpError) {
-      if (error.status === 429) return { kind: "busy", minutes: DEFAULT_RETRY_MINUTES };
-      if (error.status === 400 || error.status === 409) return { kind: "price-changed" };
+      if (error.status === 429) return { kind: "busy", pending: error.message.includes(PENDING_TEXT) };
+      if (error.status === 409) return { kind: "price-changed" };
+      if (error.status === 400) return { kind: "refused" };
     }
-    return { kind: "offline" };
+    return { kind: "book-down" };
   }
   const started = deps.mono();
   while (deps.mono() - started < ORDER_WAIT_MS) {

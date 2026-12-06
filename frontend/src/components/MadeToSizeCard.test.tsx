@@ -357,16 +357,20 @@ describe("amounts and button labels", () => {
     expect(swapButton().disabled).toBe(true);
   });
 
-  it("a wallet that cannot sign messages gets the take text and no request", async () => {
+  it("a wallet that cannot sign messages disables the button with the Post card label", async () => {
     mount([signer], { qrlWalletRdns: "org.example.other" });
     await flush(0);
     type("swap-pay", "0.01");
-    await act(async () => {
-      fireEvent.click(swapButton());
-      await vi.advanceTimersByTimeAsync(0);
-    });
-    expect(postSwapRequest).not.toHaveBeenCalled();
-    expect(screen.getByText(/Portable V2 orders require message signing/)).toBeTruthy();
+    expect(swapButton().textContent).toBe("Use a compatible QRL wallet");
+    expect(swapButton().disabled).toBe(true);
+  });
+
+  it("a closed side reads as not available", async () => {
+    listQuotes.mockResolvedValue([ethQuote(NOW, 0x46, { buyWeiPerUnit: "0" })]);
+    mount([signer]);
+    await flush(0);
+    type("swap-pay", "0.01");
+    expect(swapButton().textContent).toBe("Not available right now");
   });
 });
 
@@ -485,14 +489,22 @@ describe("the Swap press", () => {
     };
     const accepted = () =>
       Promise.resolve({ requestDigest: `0x${"00".repeat(32)}`, orderId: "0".repeat(64) });
-    await run(() => Promise.reject(new TypeError("down")), "House is offline.");
     await run(
-      () => Promise.reject(new OrderBookBusyError("slow", 125)),
-      "Too many requests from this network. Try again in 3 minutes.",
+      () => Promise.reject(new TypeError("down")),
+      "The order book did not answer. Nothing was signed and nothing moved.",
     );
     await run(
-      () => Promise.reject(new OrderBookHttpError("slow", 429)),
-      "Too many requests from this network. Try again in 10 minutes.",
+      () => Promise.reject(new OrderBookHttpError("bad", 400)),
+      "The request was refused. Nothing was signed and nothing moved.",
+    );
+    await run(
+      () =>
+        Promise.reject(new OrderBookHttpError("this source already has a pending request", 429)),
+      "A request of yours is still waiting. Try again in half a minute.",
+    );
+    await run(
+      () => Promise.reject(new OrderBookBusyError("slow", 125)),
+      "Too many requests from this network. Try again later.",
     );
     await run(accepted, "The answer did not match the request. Nothing was signed.");
     // Accepted, then silence while quotes keep arriving.

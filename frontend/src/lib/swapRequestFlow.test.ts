@@ -216,32 +216,37 @@ describe("runSwapRequest", () => {
     expect((await runSwapRequest(d, args)).kind).toBe("offline");
   });
 
-  it("a book that cannot be reached or answers 5xx or 404 on the post is offline", async () => {
+  it("a book that cannot be reached or answers 5xx or 404 on the post is down", async () => {
     for (const error of [
       new TypeError("network"),
       new OrderBookHttpError("down", 500),
       new OrderGoneError("not found"),
     ]) {
       const d = deps({ post: () => Promise.reject(error) });
-      expect((await runSwapRequest(d, args)).kind).toBe("offline");
+      expect((await runSwapRequest(d, args)).kind).toBe("book-down");
       expect(d.fetchOrder).not.toHaveBeenCalled();
     }
   });
 
-  it("a 400 or 409 on the post means the price changed", async () => {
-    for (const status of [400, 409]) {
-      const d = deps({ post: () => Promise.reject(new OrderBookHttpError("no", status)) });
-      expect((await runSwapRequest(d, args)).kind).toBe("price-changed");
-    }
+  it("a 409 on the post means the price changed and a 400 means refused", async () => {
+    const stale = deps({ post: () => Promise.reject(new OrderBookHttpError("no", 409)) });
+    expect((await runSwapRequest(stale, args)).kind).toBe("price-changed");
+    const bad = deps({ post: () => Promise.reject(new OrderBookHttpError("no", 400)) });
+    expect((await runSwapRequest(bad, args)).kind).toBe("refused");
   });
 
-  it("a rate limit names minutes: the delay when given, the book's window otherwise", async () => {
-    const withDelay = deps({ post: () => Promise.reject(new OrderBookBusyError("slow", 125)) });
-    expect(await runSwapRequest(withDelay, args)).toEqual({ kind: "busy", minutes: 3 });
-    const without = deps({ post: () => Promise.reject(new OrderBookBusyError("slow")) });
-    expect(await runSwapRequest(without, args)).toEqual({ kind: "busy", minutes: 10 });
-    const plain429 = deps({ post: () => Promise.reject(new OrderBookHttpError("slow", 429)) });
-    expect(await runSwapRequest(plain429, args)).toEqual({ kind: "busy", minutes: 10 });
+  it("a rate limit tells a waiting request of yours from the general limit", async () => {
+    const waiting = deps({
+      post: () =>
+        Promise.reject(new OrderBookHttpError("this source already has a pending request", 429)),
+    });
+    expect(await runSwapRequest(waiting, args)).toEqual({ kind: "busy", pending: true });
+    const general = deps({
+      post: () => Promise.reject(new OrderBookHttpError("too many swap requests", 429)),
+    });
+    expect(await runSwapRequest(general, args)).toEqual({ kind: "busy", pending: false });
+    const shed = deps({ post: () => Promise.reject(new OrderBookBusyError("slow", 125)) });
+    expect(await runSwapRequest(shed, args)).toEqual({ kind: "busy", pending: false });
   });
 
   it("an accepted answer with other identifiers is a mismatch and no order is read", async () => {

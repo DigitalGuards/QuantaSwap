@@ -175,6 +175,7 @@ function MadeToSizeCard({
   // The first reason the button cannot be pressed, in the order the brief lists.
   const blocked = ((): string | null => {
     if (!ethAccount || !qrlAccount) return "Connect both wallets";
+    if (signingScheme === null) return "Use a compatible QRL wallet";
     if (!view.plan.ok) {
       switch (view.plan.reason) {
         case "empty":
@@ -182,6 +183,7 @@ function MadeToSizeCard({
         case "below-min":
           return `Minimum is ${fmtAsset(view.plan.minAssetUnits)}`;
         case "closed":
+          return "Not available right now";
         case "above-max":
           return `Maximum is ${fmtAsset(view.plan.maxAssetUnits)} right now`;
       }
@@ -226,7 +228,19 @@ function MadeToSizeCard({
       case "busy":
         return {
           kind: "text",
-          text: `Too many requests from this network. Try again in ${String(outcome.minutes)} minutes.`,
+          text: outcome.pending
+            ? "A request of yours is still waiting. Try again in half a minute."
+            : "Too many requests from this network. Try again later.",
+        };
+      case "book-down":
+        return {
+          kind: "text",
+          text: "The order book did not answer. Nothing was signed and nothing moved.",
+        };
+      case "refused":
+        return {
+          kind: "text",
+          text: "The request was refused. Nothing was signed and nothing moved.",
         };
       case "mismatch":
       case "order":
@@ -236,13 +250,7 @@ function MadeToSizeCard({
 
   const swap = async (snapshot: SwapPlan, quote: TrustedQuote) => {
     if (busyRef.current || !ethAccount || !qrlAccount) return;
-    if (signingScheme === null) {
-      setStatus({
-        kind: "text",
-        text: "Portable V2 orders require message signing. Use MyQRLWallet Extension or the MyQRLWallet web wallet.",
-      });
-      return;
-    }
+    if (signingScheme === null) return;
     busyRef.current = true;
     setStatus({ kind: "asking" });
     const taker = { takerEthAccount: ethAccount, takerQrlAccount: qrlAccount };
