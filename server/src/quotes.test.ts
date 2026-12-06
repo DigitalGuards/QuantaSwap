@@ -287,6 +287,21 @@ void describe("QuoteTable", () => {
     assert.equal(table.signerCount, MAX_QUOTE_SIGNERS + 1);
   });
 
+  void it("holds reserved signers to the per-source bound", () => {
+    const clock = new Clock(T0);
+    const reservedKey = testKey(71);
+    const table = new QuoteTable({
+      now: clock.now,
+      reserved: [reservedKey.account, testKey(72).account],
+    });
+    table.submit(...submitArgs(quoteFor(reservedKey, T0)), "same");
+    table.submit(...submitArgs(quoteFor(testKey(72), T0)), "same");
+    refusedWith(
+      () => table.submit(...submitArgs(quoteFor(testKey(73), T0)), "same"),
+      429,
+    );
+  });
+
   void it("finds a live quote by signer and digest only", () => {
     const clock = new Clock(T0);
     const table = new QuoteTable({ now: clock.now });
@@ -379,6 +394,14 @@ void describe("RequestTable", () => {
     );
     clock.seconds = T0 + 121;
     refusedWith(() => requests.submit(requestFor(digest, T0 + 121), "a"), 409);
+  });
+
+  void it("refuses a request that names a quote a newer one has replaced", () => {
+    const { clock, quotes, requests, digest } = setup();
+    clock.seconds = T0 + 5;
+    quotes.submit(...submitArgs(quoteFor(key, T0 + 5, {}, 120)), "maker");
+    assert.notEqual(quotes.list()[0]?.quoteDigest, digest);
+    refusedWith(() => requests.submit(requestFor(digest, T0 + 5), "a"), 409);
   });
 
   void it("refuses a request outside the fit check", () => {

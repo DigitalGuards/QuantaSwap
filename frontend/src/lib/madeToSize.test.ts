@@ -1,3 +1,4 @@
+import { existsSync, readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { shake256 } from "@noble/hashes/sha3.js";
 import { SCHEME_TAG_MSG, computeMessageDigest } from "@qrlwallet/connect";
@@ -249,4 +250,24 @@ describe("the order a request stands for", () => {
       swapRequestOrder({ ...request(), asset: "USDC" }, quoteBody(), makerCommitment),
     ).toThrow(/asset/);
   });
+});
+
+describe("the shared wire file", () => {
+  const sources = [
+    new URL("./protocol-v2-wire.ts", import.meta.url),
+    new URL("../../../server/src/protocol-v2-wire.ts", import.meta.url),
+    new URL("../../../marketmaker/src/protocol-v2-wire.ts", import.meta.url),
+  ];
+
+  it.skipIf(!sources.every((source) => existsSync(source)))(
+    "is byte-identical in the page, the book and the maker kit",
+    () => {
+      const [own, ...others] = sources.map((source) => readFileSync(source));
+      expect(own).toBeDefined();
+      expect(others).toHaveLength(2);
+      for (const other of others) {
+        expect(Buffer.compare(own ?? Buffer.alloc(0), other)).toBe(0);
+      }
+    },
+  );
 });

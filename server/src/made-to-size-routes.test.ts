@@ -331,15 +331,30 @@ void describe("made-to-size routes", () => {
       400,
     );
 
+    // One real order makes the book write its data files, so the file checks
+    // below read data. The order is listed and the quote is not.
+    const order = await call(book, "POST", "/api/orders", {
+      body: {
+        direction: "eth->qrl",
+        fromAmount: "1000000000000000000",
+        toAmount: "1000000000000000000",
+        makerEthAccount: `0x${"1".repeat(40)}`,
+        makerQrlAccount: `Q${"2".repeat(128)}`,
+      },
+      source: "198.51.100.5",
+    });
+    assert.equal(order.status, 201);
+
     // Nothing leaks into the orders list, the status, the feed or the files.
     const secrets = [
       liveDigest,
       String(accepted.json.requestDigest),
       key.account,
     ];
-    assert.deepEqual((await call(book, "GET", "/api/orders")).json, {
-      orders: [],
-    });
+    assert.equal(
+      rowsOf(await call(book, "GET", "/api/orders"), "orders").length,
+      1,
+    );
     const status = await call(book, "GET", "/api/status");
     const feed = await call(book, "GET", "/api/federation/v2/events");
     assert.equal(status.status, 200);
@@ -349,7 +364,8 @@ void describe("made-to-size routes", () => {
         assert.equal(surface.includes(secret), false);
     }
     for (const file of [book.dataFile, book.federationDataFile]) {
-      if (!existsSync(file)) continue;
+      // Both files exist after startup, so the check below reads real data.
+      assert.equal(existsSync(file), true, file);
       const text = readFileSync(file, "utf8");
       for (const secret of secrets) assert.equal(text.includes(secret), false);
     }
@@ -413,9 +429,10 @@ void describe("made-to-size routes", () => {
   void it("leaves the routes of an old client unchanged", async () => {
     const book = await startBook();
     assert.equal((await call(book, "GET", "/api/health")).status, 200);
-    assert.deepEqual((await call(book, "GET", "/api/orders")).json, {
-      orders: [],
-    });
+    assert.equal(
+      rowsOf(await call(book, "GET", "/api/orders"), "orders").length,
+      0,
+    );
     assert.equal((await call(book, "GET", "/api/quotes/extra")).status, 404);
     assert.equal((await call(book, "DELETE", "/api/quotes")).status, 404);
   });

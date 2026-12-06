@@ -1177,8 +1177,8 @@ maker. There is no tolerance in basis points.
 | gives QRL, receives the asset | `eth->qrl`  | asset units  | QRL wei     | `toAmount * 10^d >= fromAmount * sellWeiPerUnit` | `minAssetUnits <= fromAmount <= maxSellAssetUnits` |
 
 A closed side fits nothing. The shared vector file `config/protocol-v2-vectors.json`
-carries fit cases (`fitCases`) that the book's tests and the maker's tests both
-read.
+carries fit cases (`fitCases`) that the book's tests read. The maker kit's
+reference arithmetic reads the same cases when it lands.
 
 ### SwapRequest
 
@@ -1224,7 +1224,8 @@ with an older `issuedAt` than the stored one, or a different quote with the same
 Bounds: the table holds 16 signer accounts (`503` beyond that) and one source
 may hold 2 of them (`429`). A signer already in the table can always update and
 add assets. `ORDERBOOK_QUOTE_RESERVED` (comma-separated lower-case Q accounts, at
-most 16) names signers whose quotes bypass the 16-signer bound. The body cap is
+most 16) names signers whose quotes skip the 16-signer bound. The per-source
+bound still applies to them. The body cap is
 the signed-protocol cap of 32 KiB. The route is mutation-class for rate limits
 and uses the taker admission lane, so a flood of takers can delay a quote but
 a quote lives for 90 s and a maker republishes every tick.

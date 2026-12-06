@@ -103,15 +103,19 @@ export class QuoteTable {
         );
       }
     }
-    if (record === undefined && !this.reserved.has(signer)) {
+    if (record === undefined) {
       let unreservedSigners = 0;
       let fromSource = 0;
       for (const [other, otherRecord] of this.signers) {
-        if (this.reserved.has(other)) continue;
-        unreservedSigners += 1;
+        if (!this.reserved.has(other)) unreservedSigners += 1;
         if (otherRecord.source === source) fromSource += 1;
       }
-      if (unreservedSigners >= MAX_QUOTE_SIGNERS) {
+      // A reserved signer skips the table bound only; the per-source bound
+      // holds for every signer.
+      if (
+        !this.reserved.has(signer) &&
+        unreservedSigners >= MAX_QUOTE_SIGNERS
+      ) {
         throw new ApiError(503, "the quote table is full");
       }
       if (fromSource >= MAX_QUOTE_SIGNERS_PER_SOURCE) {

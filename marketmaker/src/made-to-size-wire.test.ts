@@ -1,4 +1,5 @@
 import { strict as assert } from "node:assert";
+import { existsSync, readFileSync } from "node:fs";
 import { describe, it } from "node:test";
 import { V2_TEST_EXTENDED_SEED } from "./protocol-v2-test-helper.js";
 import { loadMadeToSizeVectors } from "./vector-test-helper.js";
@@ -291,3 +292,30 @@ void describe("the order a request stands for", () => {
     );
   });
 });
+
+// A checkout has all three copies. The packaged image carries compiled tests
+// and no sources, so the check skips itself there.
+const wireSources = [
+  new URL("./protocol-v2-wire.ts", import.meta.url.replace("/dist/", "/src/")),
+  new URL(
+    "../../server/src/protocol-v2-wire.ts",
+    import.meta.url.replace("/dist/", "/src/"),
+  ),
+  new URL(
+    "../../frontend/src/lib/protocol-v2-wire.ts",
+    import.meta.url.replace("/dist/", "/src/"),
+  ),
+];
+
+void it(
+  "keeps the three copies of the wire file byte-identical",
+  { skip: !wireSources.every((source) => existsSync(source)) },
+  () => {
+    const [own, ...others] = wireSources.map((source) => readFileSync(source));
+    assert.ok(own !== undefined);
+    assert.equal(others.length, 2);
+    for (const other of others) {
+      assert.equal(Buffer.compare(own, other), 0);
+    }
+  },
+);
