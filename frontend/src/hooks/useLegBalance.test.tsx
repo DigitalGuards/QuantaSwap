@@ -134,19 +134,76 @@ describe("useLegBalance", () => {
     expect(result.current).toBe(7n);
   });
 
-  it("does not read on visibility while the balance is positive, and not after unmount", async () => {
+  it("leaves a positive balance alone when the page becomes visible", async () => {
     answers[`qrl:${QRL_A}`] = 10n;
-    const { unmount } = renderHook(() => useLegBalance("qrl", QRL_A));
+    renderHook(() => useLegBalance("qrl", QRL_A));
     await act(async () => {
       await Promise.resolve();
     });
     document.dispatchEvent(new Event("visibilitychange"));
     expect(calls).toHaveLength(1);
+  });
+
+  it("stops reading after unmount while a retry is pending", async () => {
     answers[`qrl:${QRL_A}`] = new Error("rpc down");
-    unmount();
-    document.dispatchEvent(new Event("visibilitychange"));
-    await vi.advanceTimersByTimeAsync(BALANCE_RETRY_MAX_MS);
+    const { unmount } = renderHook(() => useLegBalance("qrl", QRL_A));
+    await act(async () => {
+      await Promise.resolve();
+    });
     expect(calls).toHaveLength(1);
+    unmount();
+    await vi.advanceTimersByTimeAsync(BALANCE_RETRY_MAX_MS * 2);
+    expect(calls).toHaveLength(1);
+  });
+
+  it("stops polling after unmount while a zero poll is pending", async () => {
+    answers[`qrl:${QRL_A}`] = 0n;
+    const { unmount } = renderHook(() => useLegBalance("qrl", QRL_A));
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(vi.getTimerCount()).toBe(1);
+    unmount();
+    expect(vi.getTimerCount()).toBe(0);
+    await vi.advanceTimersByTimeAsync(ZERO_BALANCE_POLL_MS * 2);
+    expect(calls).toHaveLength(1);
+  });
+
+  it("removes its visibility listener on unmount while the balance reads zero", async () => {
+    const add = vi.spyOn(document, "addEventListener");
+    const remove = vi.spyOn(document, "removeEventListener");
+    answers[`qrl:${QRL_A}`] = 0n;
+    const { unmount } = renderHook(() => useLegBalance("qrl", QRL_A));
+    await act(async () => {
+      await Promise.resolve();
+    });
+    const added = add.mock.calls.filter(([type]) => type === "visibilitychange");
+    expect(added).toHaveLength(1);
+    unmount();
+    const removed = remove.mock.calls.filter(([type]) => type === "visibilitychange");
+    expect(removed).toHaveLength(1);
+    expect(removed[0]?.[1]).toBe(added[0]?.[1]);
+    add.mockRestore();
+    remove.mockRestore();
+  });
+
+  it("clears a stale zero within one zero poll after a long outage", async () => {
+    answers[`qrl:${QRL_A}`] = 0n;
+    const { result } = renderHook(() => useLegBalance("qrl", QRL_A));
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(result.current).toBe(0n);
+    answers[`qrl:${QRL_A}`] = new Error("rpc down");
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(138_000);
+    });
+    expect(result.current).toBe(0n);
+    answers[`qrl:${QRL_A}`] = 5n * 10n ** 17n;
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(ZERO_BALANCE_POLL_MS);
+    });
+    expect(result.current).toBe(5n * 10n ** 17n);
   });
 
   it("polls while confirmed zero and stops once funds arrive", async () => {

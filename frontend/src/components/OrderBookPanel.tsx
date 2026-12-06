@@ -698,7 +698,7 @@ export function OrderBookPanel({
               >
                 {pendingReceiveLeg === "qrl"
                   ? `Your connected ${QRL_LEG.name} address holds 0 ${QRL_LEG.display}. Signing this request costs no fees. A maker that runs the reference maker software usually sends the final ${QRL_LEG.display} payout for you and pays its fee, so an empty address can receive its first ${QRL_LEG.display}. This page cannot check that this maker does. If nobody sends it, any funded QRL address can trigger delivery to your agreed address.`
-                  : `Your connected ${ETH_LEG.name} address holds 0 ${ETH_LEG.display}. A maker that runs the reference maker software usually sends the final payout for you and pays its fee, so an empty address can receive funds without gas. This page cannot check that this maker does. If nobody sends it, any funded Ethereum address can trigger delivery to your agreed address.`}
+                  : `Your connected ${ETH_LEG.name} address holds 0 ${ETH_LEG.display}. A maker that runs the reference maker software usually sends the final payout for you and pays its fee, so an empty address can receive funds without holding any ${ETH_LEG.display} for the fee. This page cannot check that this maker does. If nobody sends it, any funded Ethereum address can trigger delivery to your agreed address.`}
               </p>
             ) : null}
             <div className="flex flex-wrap gap-2">

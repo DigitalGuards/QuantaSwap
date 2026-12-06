@@ -39,6 +39,9 @@ export function useLegBalance(
     let running = false;
     let failures = 0;
     let lastWasZero = false;
+    // The last reading that succeeded was 0: a later outage must not hold the
+    // stale zero longer than the zero poll would.
+    let lastGoodWasZero = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
 
     const schedule = (delayMs: number) => {
@@ -57,6 +60,7 @@ export function useLegBalance(
             if (!alive) return;
             failures = 0;
             lastWasZero = value === 0n;
+            lastGoodWasZero = lastWasZero;
             setReading((prev) =>
               prev !== null && prev.key === readKey && prev.value === value
                 ? prev
@@ -72,8 +76,10 @@ export function useLegBalance(
         .finally(() => {
           running = false;
           if (!alive) return;
-          if (failures > 0) schedule(balanceRetryDelayMs(failures));
-          else if (lastWasZero && pollWhenZeroMs > 0) schedule(pollWhenZeroMs);
+          if (failures > 0) {
+            const wait = balanceRetryDelayMs(failures);
+            schedule(lastGoodWasZero && pollWhenZeroMs > 0 ? Math.min(wait, pollWhenZeroMs) : wait);
+          } else if (lastWasZero && pollWhenZeroMs > 0) schedule(pollWhenZeroMs);
         });
     }
 

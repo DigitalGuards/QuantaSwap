@@ -150,6 +150,23 @@ afterEach(() => {
 });
 
 describe("SwapFlow empty-address taker claim UX", () => {
+  it("names the collect-by time from the lock's on-chain timeout when it differs from the announced one", async () => {
+    balances[`qrl:${TAKER_QRL}`] = 0n;
+    legStatus.eth = 1;
+    legStatus.qrl = 1;
+    legTimeoutIn.qrl = 9000;
+    markFreshSwap(HASHLOCK);
+    renderFlow(makeSwap("taker"));
+    await flush();
+    legStatus.eth = 2;
+    await flush(5_000);
+    const note = screen.getByTestId("claim-zero-gas-note").textContent;
+    expect(note).toContain(
+      `collected by ${new Date((NOW + 9000 - CLAIM_MARGIN_S) * 1000).toLocaleString()}`,
+    );
+    expect(note).not.toContain(new Date((NOW + 7200 - CLAIM_MARGIN_S) * 1000).toLocaleString());
+  });
+
   it("suppresses auto-start for a 0-Quanta taker, explains options, and lets a funded account collect", async () => {
     balances[`qrl:${TAKER_QRL}`] = 0n;
     balances[`qrl:${FUNDED_QRL}`] = 10n ** 18n;
@@ -175,7 +192,7 @@ describe("SwapFlow empty-address taker claim UX", () => {
     expect(duringHoldNote.textContent).toContain("This page cannot check that yours does.");
     expect(duringHoldNote.textContent).toContain(`collected by ${cutoffText}`);
     expect(duringHoldNote.textContent).toContain(
-      "If nobody collects by then, the payout goes back to your maker. Your own side is already paid out.",
+      "After that it can go back to your maker, who has already received your payment.",
     );
     expect(duringHoldNote.textContent).not.toContain("normally collects");
     const holdStatus = screen.getByTestId("swap-now").textContent;
@@ -189,7 +206,7 @@ describe("SwapFlow empty-address taker claim UX", () => {
     const postHoldStatus = screen.getByTestId("swap-now").textContent;
     expect(postHoldStatus).toContain("This page cannot check that yours does.");
     expect(postHoldStatus).toContain(`collected by ${cutoffText}`);
-    expect(postHoldStatus).toContain("the payout goes back to your maker");
+    expect(postHoldStatus).toContain("it can go back to your maker, who has already received your payment");
     const postHoldNote = screen.getByTestId("claim-zero-gas-note");
     expect(postHoldNote.textContent).toContain("switch to any funded");
     expect(postHoldNote.textContent).toContain(`collected by ${cutoffText}`);

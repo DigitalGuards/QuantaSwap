@@ -171,7 +171,11 @@ export const CROSSED_CLAIM_NOTE =
 /** What a taker with no fee coin needs to know about the collect time: the
  *  cutoff in local time when it is known, and the plain risk sentences. */
 export const claimDeadlineText = (cutoffS: number | undefined): string =>
-  `${cutoffS === undefined ? "" : `The payout must be collected by ${new Date(cutoffS * 1000).toLocaleString()}. `}If nobody collects by then, the payout goes back to your maker. Your own side is already paid out.`;
+  `${
+    cutoffS === undefined
+      ? "The payout must be collected before its time limit."
+      : `The payout must be collected by ${new Date(cutoffS * 1000).toLocaleString()}.`
+  } After that it can go back to your maker, who has already received your payment.`;
 
 export const HOLD_END_NOTE =
   "If your maker has not collected for you when the bar is full, the Collect button appears.";
