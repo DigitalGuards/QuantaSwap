@@ -294,7 +294,7 @@ async function assertClaimSenderHasGas(leg: LegKey, account: string): Promise<vo
   if (second !== 0n) return;
   const cfg = legByKey(leg);
   throw new Error(
-    `Your connected ${cfg.name} wallet has 0 ${cfg.display} to pay the network fee; the code was not sent. Switch to a funded ${cfg.name} account, or add a small amount of ${cfg.display}.`,
+    `Your ${cfg.name} wallet has 0 ${cfg.display} for the fee, so nothing was sent. Switch to a funded account or add a little ${cfg.display}.`,
   );
 }
 

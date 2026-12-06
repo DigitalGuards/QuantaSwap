@@ -117,7 +117,7 @@ describe("OrderBookPanel zero-balance guidance", () => {
     renderBook();
 
     const tip = await screen.findByTestId("book-empty-qrl-tip");
-    expect(tip.textContent).toContain("Take an ask above to receive your first Quanta");
+    expect(tip.textContent).toContain("0 Quanta yet? Take an ask above.");
 
     const rows = await screen.findAllByRole("button", { name: /0\.20/ });
     const askRow = rows[0];
@@ -125,10 +125,8 @@ describe("OrderBookPanel zero-balance guidance", () => {
     fireEvent.click(askRow);
 
     const note = await screen.findByTestId("take-empty-receive-note");
-    expect(note.textContent).toContain("holds 0 Quanta");
-    expect(note.textContent).toContain("usually sends the final Quanta payout");
-    expect(note.textContent).toContain("This page cannot check that this maker does.");
-    expect(note.textContent).not.toContain("automated makers");
+    expect(note.textContent).toContain("You hold 0 Quanta for fees.");
+    expect(note.textContent).toContain("The maker usually sends your payout for you.");
     expect(screen.queryByTestId("take-zero-pay-warning")).toBeNull();
     const confirm = screen.getByRole("button", { name: "Confirm take" });
     expect(confirm.hasAttribute("disabled")).toBe(false);
@@ -137,14 +135,14 @@ describe("OrderBookPanel zero-balance guidance", () => {
   it("words the empty-QRL tip for a token pair with the token and the fee coin", async () => {
     renderBook();
     const nativeTip = await screen.findByTestId("book-empty-qrl-tip");
-    expect(nativeTip.textContent).toContain("Take an ask above to receive your first Quanta.");
-    expect(nativeTip.textContent).toContain("This page cannot check that a given maker does.");
+    expect(nativeTip.textContent).toContain("0 Quanta yet? Take an ask above.");
+    expect(nativeTip.textContent).toContain("The maker usually pays the payout fee.");
     expect(nativeTip.textContent).not.toContain("USDC");
 
     fireEvent.click(screen.getByRole("tab", { name: "QRL/USDC" }));
     const tokenTip = await screen.findByTestId("book-empty-qrl-tip");
-    expect(tokenTip.textContent).toContain("you also need some USDC and a little ETH");
-    expect(tokenTip.textContent).toContain("This page cannot check that a given maker does.");
+    expect(tokenTip.textContent).toContain("You pay in USDC and need a little ETH for the fee.");
+    expect(tokenTip.textContent).toContain("The maker usually pays the payout fee.");
   });
 
   it("blocks taking a bid when the connected QRL wallet holds 0 Quanta", async () => {
@@ -156,7 +154,7 @@ describe("OrderBookPanel zero-balance guidance", () => {
     fireEvent.click(bidRow);
 
     const warning = await screen.findByTestId("take-zero-pay-warning");
-    expect(warning.textContent).toContain("Taking a bid requires locking Quanta");
+    expect(warning.textContent).toContain("You hold 0 Quanta, so you cannot take a bid.");
     const confirm = screen.getByRole("button", { name: "Confirm take" });
     expect(confirm.hasAttribute("disabled")).toBe(true);
   });
@@ -172,7 +170,7 @@ describe("OrderBookPanel zero-balance guidance", () => {
     fireEvent.click(askRow);
 
     const warning = await screen.findByTestId("take-zero-pay-warning");
-    expect(warning.textContent).toContain("Taking an ask requires ETH");
+    expect(warning.textContent).toContain("Taking an ask needs ETH to lock your side.");
     const confirm = screen.getByRole("button", { name: "Confirm take" });
     expect(confirm.hasAttribute("disabled")).toBe(true);
   });

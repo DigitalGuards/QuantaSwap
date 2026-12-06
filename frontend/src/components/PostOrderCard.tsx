@@ -303,15 +303,15 @@ export function PostOrderCard({
   const missingReceiveGas = (receiveLeg === "eth" ? ethBalance : qrlBalance) === 0n;
   const zeroGasWarning =
     missingGiveGas && missingReceiveGas
-      ? `Both connected addresses hold 0 balance for network fees. Posting an order requires ${ETH_LEG.display} on ${ETH_LEG.name} and ${QRL_LEG.display} on ${QRL_LEG.name} to lock and collect.`
+      ? `Posting needs fee coin on both networks: ${ETH_LEG.display} and ${QRL_LEG.display}.`
       : missingReceiveGas
         ? receiveLeg === "qrl"
-          ? `Your connected ${QRL_LEG.name} address holds 0 ${QRL_LEG.display} for network fees. Posting your own order requires ${QRL_LEG.display} to collect the taker's lock and reveal the swap code. Take an open ask on the order book to receive your first ${QRL_LEG.display} (makers can submit collection for you), or add a small amount of ${QRL_LEG.display} first.`
-          : `Your connected ${ETH_LEG.name} address holds 0 ${ETH_LEG.display} for network fees. Posting your own order requires ${ETH_LEG.display} to collect the taker's lock and reveal the swap code. Take an open bid on the order book to receive funds on an empty Ethereum address (makers can submit collection for you), or add a small amount of ${ETH_LEG.display} first.`
+          ? `Posting needs ${QRL_LEG.display} for fees: you send the first collect yourself. With 0 ${QRL_LEG.display}, take an ask from the order book.`
+          : `Posting needs ${ETH_LEG.display} for fees: you send the first collect yourself. With 0 ${ETH_LEG.display}, take a bid from the order book.`
         : missingGiveGas
           ? giveLeg === "qrl"
-            ? `Your connected ${QRL_LEG.name} address holds 0 ${QRL_LEG.display}, so it cannot lock funds or pay network fees on ${QRL_LEG.name}. Fund this address or switch to a funded wallet to post this order.`
-            : `Your connected ${ETH_LEG.name} address holds 0 ${ETH_LEG.display}, so it cannot lock funds or pay network fees on ${ETH_LEG.name}. Fund this address or switch to a funded wallet to post this order.`
+            ? `You hold 0 ${QRL_LEG.display}, so you cannot lock or pay fees. Fund this address or switch wallets.`
+            : `You hold 0 ${ETH_LEG.display}, so you cannot lock or pay fees. Fund this address or switch wallets.`
           : null;
   const zeroGasBlocked = zeroGasWarning !== null;
   const zeroGasButtonLabel =
