@@ -1,16 +1,19 @@
 import { PRIMARY_ORDERBOOK_ID, type EthAssetSymbol } from "@/config";
 import type { ActiveSwap } from "@/lib/activeSwap";
-import type { OrderView } from "@/lib/orderbook";
+import { submitFillIntent, type OrderView } from "@/lib/orderbook";
 import type { FillIntentView } from "@/lib/orderbookClient";
 import {
   fillDigest,
   intentDigest,
+  signFillIntentV1,
   verifyFillIntentV1,
   verifyFillV1,
   verifyOrderV1Auth,
+  type OrderSigningScheme,
   type SignedFillIntentV1,
   type SignedFillV1,
 } from "@/lib/orderSigning";
+import { generateSecret } from "@/lib/secrets";
 
 export interface SignedTakerRecovery {
   orderDigest: string;
@@ -102,6 +105,71 @@ export function buildSignedTakerSwap({
     responderTimeout: null,
     createdAt: now,
   };
+}
+
+/**
+ * The signed take, shared by the order book rows, the private order page and
+ * the Swap card: sign the fill request, build the recovery record, hand it to
+ * `onRecovery` BEFORE the request goes to the book (so a crash after this
+ * point still leaves a swap to resume), then submit and confirm the book kept
+ * exactly what was signed. Throws before any signature when the wallet cannot
+ * sign messages. A failure after `onRecovery` ran leaves the recovery record
+ * in place: the caller keeps it and proceeds, as the callers always did.
+ */
+export async function takeSignedOrder({
+  order,
+  asset,
+  taker,
+  signingScheme,
+  walletRdns,
+  request,
+  shareToken = null,
+  now,
+  onRecovery,
+}: {
+  /** An order whose proof the caller has checked; routed to its book. */
+  order: OrderView;
+  asset: EthAssetSymbol;
+  taker: SignedTakeAccounts;
+  signingScheme: OrderSigningScheme | null;
+  walletRdns: string | null;
+  request: Parameters<typeof signFillIntentV1>[0]["request"];
+  shareToken?: string | null;
+  /** Seconds the order's validity is judged at; the device clock when absent. */
+  now?: number;
+  onRecovery: (swap: ActiveSwap) => void;
+}): Promise<ActiveSwap> {
+  if (signingScheme === null || order.orderDigest === undefined) {
+    throw new Error(
+      "Portable V2 orders require message signing. Use MyQRLWallet Extension or the MyQRLWallet web wallet.",
+    );
+  }
+  const releaseSecret = (await generateSecret()).preimage;
+  const signed = await signFillIntentV1({
+    body: { orderDigest: order.orderDigest, ...taker },
+    order,
+    releaseSecret,
+    walletRdns,
+    request,
+    ...(now === undefined ? {} : { now }),
+  });
+  const digest = intentDigest(signed.intent, signed.auth);
+  const recovery = buildSignedTakerSwap({
+    order,
+    asset,
+    accounts: taker,
+    signedIntent: signed,
+    intentDigestHex: digest,
+    releaseSecret,
+    ...(shareToken === null ? {} : { shareToken }),
+    ...(now === undefined ? {} : { now }),
+  });
+  onRecovery(recovery);
+  const submitted = await submitFillIntent(order.id, signed, order.bookId, shareToken ?? undefined);
+  if (submitted.intentDigest !== digest || !sameSignedIntent(submitted, signed)) {
+    throw new Error("The order book did not keep your signed request.");
+  }
+  return recovery;
 }
 
 interface IntentSelectionOptions {

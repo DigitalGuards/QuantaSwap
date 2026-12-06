@@ -221,3 +221,62 @@ export const LEGACY_RELEASE_PATH: string = (() => {
   if (typeof raw !== "string" || raw === "") return "";
   return normalizeBasePath(raw);
 })();
+
+// Quote signers the Swap card trusts, as a JSON build variable, for example:
+// VITE_QUOTE_SIGNERS='[{"id":"house","label":"QuantaSwap maker","qrl":"Q..."}]'
+// Empty by default: no signer, no Swap card.
+export interface QuoteSigner {
+  id: string;
+  label: string;
+  qrl: string;
+}
+
+const SIGNER_ID_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
+const SIGNER_LABEL_RE = /^[A-Za-z0-9][A-Za-z0-9 ._'-]{0,39}$/;
+const SIGNER_QRL_RE = /^Q[0-9a-f]{128}$/;
+const MAX_QUOTE_SIGNERS = 8;
+
+export function parseQuoteSigners(raw: unknown): QuoteSigner[] {
+  if (typeof raw !== "string" || raw === "") return [];
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new Error("VITE_QUOTE_SIGNERS must be valid JSON");
+  }
+  if (!isArray(parsed)) throw new Error("VITE_QUOTE_SIGNERS must be an array");
+  if (parsed.length > MAX_QUOTE_SIGNERS) {
+    throw new Error(`VITE_QUOTE_SIGNERS cannot contain more than ${MAX_QUOTE_SIGNERS} entries`);
+  }
+  const signers = parsed.map((entry, index): QuoteSigner => {
+    if (!isRecord(entry)) throw new Error(`VITE_QUOTE_SIGNERS entry ${index} must be an object`);
+    const keys = Object.keys(entry).sort();
+    if (keys.length !== 3 || keys[0] !== "id" || keys[1] !== "label" || keys[2] !== "qrl") {
+      throw new Error(`VITE_QUOTE_SIGNERS entry ${index} has unexpected fields`);
+    }
+    const id = entry.id;
+    const label = entry.label;
+    const qrl = entry.qrl;
+    if (typeof id !== "string" || !SIGNER_ID_RE.test(id)) {
+      throw new Error(`VITE_QUOTE_SIGNERS entry ${index} has an invalid id`);
+    }
+    if (typeof label !== "string" || !SIGNER_LABEL_RE.test(label)) {
+      throw new Error(`VITE_QUOTE_SIGNERS entry ${index} has an invalid label`);
+    }
+    if (typeof qrl !== "string" || !SIGNER_QRL_RE.test(qrl)) {
+      throw new Error(`VITE_QUOTE_SIGNERS entry ${index} has an invalid qrl account`);
+    }
+    return { id, label, qrl };
+  });
+  if (new Set(signers.map((signer) => signer.id)).size !== signers.length) {
+    throw new Error("VITE_QUOTE_SIGNERS contains duplicate ids");
+  }
+  if (new Set(signers.map((signer) => signer.qrl)).size !== signers.length) {
+    throw new Error("VITE_QUOTE_SIGNERS contains duplicate accounts");
+  }
+  return signers;
+}
+
+export const QUOTE_SIGNERS: readonly QuoteSigner[] = parseQuoteSigners(
+  import.meta.env.VITE_QUOTE_SIGNERS,
+);

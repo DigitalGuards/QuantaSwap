@@ -395,14 +395,16 @@ export function aggregateMirrorOrders(
   };
 }
 
-export function authenticateDirectOrder(order: OrderView, bookId: string): OrderView {
+export function authenticateDirectOrder(order: OrderView, bookId: string, now?: number): OrderView {
   if (order.makerAuth === undefined) {
     if (bookId !== PRIMARY_ORDERBOOK_ID && order.visibility !== "private") {
       throw new Error("unsigned public orders are available from the primary book only");
     }
     return localOrder(order, undefined, [bookId]);
   }
-  if (!verifyOrderV1Auth(order)) throw new Error("order has an invalid portable maker proof");
+  if (!(now === undefined ? verifyOrderV1Auth(order) : verifyOrderV1Auth(order, now))) {
+    throw new Error("order has an invalid portable maker proof");
+  }
   const digest = portableOrderDigest(order);
   return localOrder(order, digest, [bookId]);
 }

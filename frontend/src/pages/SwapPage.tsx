@@ -10,6 +10,7 @@ import { OrderBookPanel } from "@/components/OrderBookPanel";
 import { AwaitHashlock } from "@/components/AwaitHashlock";
 import { markFreshSwap } from "@/lib/freshSwaps";
 import { NetworkPanel } from "@/components/NetworkPanel";
+import { MadeToSizeSlot } from "@/components/MadeToSizeCard";
 
 interface Props {
   eth: ReturnType<typeof useEthWallet>;
@@ -84,37 +85,50 @@ export function SwapPage({ eth, qrl, swap, setSwap }: Props) {
           </div>
         ) : (
           <div className="space-y-4 lg:grid lg:grid-cols-2 lg:items-start lg:gap-6 lg:space-y-0">
-            {myOrder ? (
-              <MyOrderCard
-                myOrder={myOrder}
-                ethAccount={eth.account}
-                qrlAccount={qrl.account}
-                browserProvider={eth.browserProvider}
-                ensureSepolia={eth.ensureSepolia}
-                qrlRequest={qrl.request}
-                qrlTransport={qrl.kind}
-                qrlWalletRdns={qrl.rdns}
-                onMatched={(matched) => {
-                  setMyOrder(null);
-                  markFreshSwap(matched.hashlock);
-                  setSwap(matched);
-                  if (matched.hashlock) void navigate(`/swap/${matched.hashlock}`);
-                }}
-                onClosed={() => setMyOrder(null)}
-              />
-            ) : (
-              <PostOrderCard
-                ethAccount={eth.account}
-                qrlAccount={qrl.account}
-                browserProvider={eth.browserProvider}
-                ensureSepolia={eth.ensureSepolia}
-                qrlRequest={qrl.request}
-                qrlTransport={qrl.kind}
-                qrlWalletRdns={qrl.rdns}
-                prefill={prefill}
-                onPosted={setMyOrder}
-              />
-            )}
+            <MadeToSizeSlot
+              ethAccount={eth.account}
+              qrlAccount={qrl.account}
+              qrlRequest={qrl.request}
+              qrlWalletRdns={qrl.rdns}
+              takeDisabled={Boolean(myOrder)}
+              onTaken={(taken) => {
+                setNotice(null);
+                markFreshSwap(taken.hashlock);
+                setSwap(taken);
+              }}
+            >
+              {myOrder ? (
+                <MyOrderCard
+                  myOrder={myOrder}
+                  ethAccount={eth.account}
+                  qrlAccount={qrl.account}
+                  browserProvider={eth.browserProvider}
+                  ensureSepolia={eth.ensureSepolia}
+                  qrlRequest={qrl.request}
+                  qrlTransport={qrl.kind}
+                  qrlWalletRdns={qrl.rdns}
+                  onMatched={(matched) => {
+                    setMyOrder(null);
+                    markFreshSwap(matched.hashlock);
+                    setSwap(matched);
+                    if (matched.hashlock) void navigate(`/swap/${matched.hashlock}`);
+                  }}
+                  onClosed={() => setMyOrder(null)}
+                />
+              ) : (
+                <PostOrderCard
+                  ethAccount={eth.account}
+                  qrlAccount={qrl.account}
+                  browserProvider={eth.browserProvider}
+                  ensureSepolia={eth.ensureSepolia}
+                  qrlRequest={qrl.request}
+                  qrlTransport={qrl.kind}
+                  qrlWalletRdns={qrl.rdns}
+                  prefill={prefill}
+                  onPosted={setMyOrder}
+                />
+              )}
+            </MadeToSizeSlot>
             <div className="space-y-4">
               <OrderBookPanel
                 ethAccount={eth.account}
