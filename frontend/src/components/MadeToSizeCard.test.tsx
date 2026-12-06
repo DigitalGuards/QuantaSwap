@@ -124,7 +124,7 @@ const flush = async (ms = 0) => {
 };
 
 const PAGE_ONLY = '<div data-testid="child">the page</div>';
-const WRAPPED = `<div class="contents">${PAGE_ONLY}</div>`;
+const WRAPPED = `<div class="space-y-4">${PAGE_ONLY}</div>`;
 const card = () => screen.queryByTestId("made-to-size-card");
 const swapButton = (): HTMLButtonElement => {
   const found = screen

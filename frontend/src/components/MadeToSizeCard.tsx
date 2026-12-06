@@ -80,7 +80,7 @@ export function MadeToSizeSlot({ children, signers = QUOTE_SIGNERS, ...wallets }
   // not a quote exists, so their state survives the card coming and going. The
   // wrapper lays out as the children alone while there is no card.
   return (
-    <div className={speaking === null ? "contents" : "space-y-4"}>
+    <div className={"space-y-4"}>
       {speaking === null ? null : (
         <MadeToSizeCard
           {...wallets}
@@ -405,9 +405,9 @@ function MadeToSizeCard({
             {status.text}
           </p>
         ) : null}
-        {priceChanged ? (
+        {priceChanged && view.derivedText !== "" ? (
           <p role="status" className="text-sm text-amber-400">
-            {`The price changed. You now receive ${view.derivedText === "" ? "" : `${view.derivedText} ${receiveUnit}`}.`}
+            {`The price changed. You now receive ${view.derivedText} ${receiveUnit}.`}
           </p>
         ) : null}
         <Button
@@ -420,7 +420,8 @@ function MadeToSizeCard({
             ? "Requesting…"
             : busy
               ? `Asking ${signer.label}...`
-              : (blocked ?? (priceChanged ? "Swap at the new price" : "Swap"))}
+              : (blocked ??
+                (priceChanged && view.derivedText !== "" ? "Swap at the new price" : "Swap"))}
         </Button>
       </CardContent>
     </Card>
