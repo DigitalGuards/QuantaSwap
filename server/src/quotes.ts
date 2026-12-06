@@ -120,13 +120,7 @@ export class QuoteTable {
     const record = this.signers.get(signer);
     const current = record?.assets.get(verified.quote.asset);
     const seenKey = `${signer}|${verified.quote.asset}`;
-    if (
-      current !== undefined &&
-      verified.auth.issuedAt === current.auth.issuedAt &&
-      verified.quoteDigest === current.quoteDigest
-    ) {
-      return "unchanged";
-    }
+    if (current?.quoteDigest === verified.quoteDigest) return "unchanged";
     const seen = this.highest.get(seenKey);
     if (seen !== undefined && verified.auth.issuedAt <= seen.issuedAt) {
       throw new ApiError(409, "a newer quote is already stored");
