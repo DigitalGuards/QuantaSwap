@@ -5,7 +5,7 @@
 // nothing a maker does not republish within a tick. Time comes in as a
 // function, so the tables are exercised with a hand-moved clock.
 
-import { requireAsset } from "./assets.js";
+import { QRL_BOUNDS, requireAsset } from "./assets.js";
 import { ApiError } from "./errors.js";
 import {
   deriveSwapRequestIds,
@@ -42,9 +42,20 @@ interface StoredQuote extends QuoteEntry {
   expiresAt: number;
 }
 
+/** A replaced quote, kept for request matching only, without its proof. */
+interface SupersededQuote {
+  quote: QuoteV2Body;
+  quoteDigest: string;
+  expiresAt: number;
+}
+
+/** Superseded quotes kept per (signer, asset); the oldest is dropped first. */
+export const MAX_SUPERSEDED_PER_ASSET = 24;
+
 interface SignerRecord {
   source: string;
   assets: Map<string, StoredQuote>;
+  superseded: Map<string, SupersededQuote[]>;
 }
 
 export type QuoteSubmitResult = "stored" | "unchanged";
@@ -72,7 +83,13 @@ export class QuoteTable {
       for (const [asset, stored] of record.assets) {
         if (stored.expiresAt <= now) record.assets.delete(asset);
       }
-      if (record.assets.size === 0) this.signers.delete(signer);
+      for (const [asset, list] of record.superseded) {
+        const live = list.filter((entry) => entry.expiresAt > now);
+        if (live.length === 0) record.superseded.delete(asset);
+        else record.superseded.set(asset, live);
+      }
+      if (record.assets.size === 0 && record.superseded.size === 0)
+        this.signers.delete(signer);
     }
   }
 
@@ -125,8 +142,19 @@ export class QuoteTable {
     const target: SignerRecord = record ?? {
       source,
       assets: new Map<string, StoredQuote>(),
+      superseded: new Map<string, SupersededQuote[]>(),
     };
     target.source = source;
+    if (current !== undefined) {
+      const kept = target.superseded.get(verified.quote.asset) ?? [];
+      kept.push({
+        quote: current.quote,
+        quoteDigest: current.quoteDigest,
+        expiresAt: current.expiresAt,
+      });
+      while (kept.length > MAX_SUPERSEDED_PER_ASSET) kept.shift();
+      target.superseded.set(verified.quote.asset, kept);
+    }
     target.assets.set(verified.quote.asset, {
       quote: verified.quote,
       auth: verified.auth,
@@ -157,15 +185,31 @@ export class QuoteTable {
     return entries;
   }
 
-  /** The live quote of this signer with this digest, if the book holds it. */
-  find(signer: string, quoteDigest: string): QuoteEntry | undefined {
+  /**
+   * The live quote of this signer with this digest, if the book holds it. A
+   * quote that a newer one replaced still matches until its own expiry.
+   */
+  find(
+    signer: string,
+    quoteDigest: string,
+  ): { quote: QuoteV2Body; quoteDigest: string } | undefined {
     this.sweep(this.now());
     const record = this.signers.get(signer);
     if (record === undefined) return undefined;
     for (const stored of record.assets.values()) {
       if (stored.quoteDigest === quoteDigest) return stored;
     }
+    for (const list of record.superseded.values()) {
+      const match = list.find((entry) => entry.quoteDigest === quoteDigest);
+      if (match !== undefined) return match;
+    }
     return undefined;
+  }
+
+  /** Superseded quotes held for one signer and asset (for tests). */
+  supersededCount(signer: string, asset: string): number {
+    this.sweep(this.now());
+    return this.signers.get(signer)?.superseded.get(asset)?.length ?? 0;
   }
 
   get signerCount(): number {
@@ -177,7 +221,8 @@ export class QuoteTable {
 /**
  * Why a request does not fit its quote, or null when it fits. Exact integer
  * arithmetic with the asset's own decimals; there is no tolerance. The maker
- * mirrors these rules, so a request the book admits is one the maker signs.
+ * refuses the same protocol bounds and the same fit, so a request that passes
+ * here is one the maker's policy can sign.
  */
 export function requestMisfit(
   request: SwapRequestV1,
@@ -189,6 +234,17 @@ export function requestMisfit(
   const from = BigInt(request.fromAmount);
   const to = BigInt(request.toAmount);
   if (from === 0n || to === 0n) return "amounts must be positive";
+  // Protocol amount bounds on both sides, the QRL side included, as the book
+  // applies them to orders. They run before the fit check.
+  const assetBounds = requireAsset(quote.asset);
+  const [fromBounds, toBounds] =
+    request.direction === "qrl->eth"
+      ? [QRL_BOUNDS, assetBounds]
+      : [assetBounds, QRL_BOUNDS];
+  if (from < fromBounds.minBaseUnits || from > fromBounds.maxBaseUnits)
+    return "amount is outside the protocol bounds";
+  if (to < toBounds.minBaseUnits || to > toBounds.maxBaseUnits)
+    return "amount is outside the protocol bounds";
   const min = BigInt(quote.minAssetUnits);
   if (request.direction === "qrl->eth") {
     // The user gives the asset (the maker's toAmount) and receives QRL.

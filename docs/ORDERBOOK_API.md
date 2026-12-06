@@ -1221,11 +1221,17 @@ quote is already held. The newest `issuedAt` wins per (signer, asset). A quote
 with an older `issuedAt` than the stored one, or a different quote with the same
 `issuedAt`, answers `409`. A quote is dropped at its `expiresAt`.
 
+When a newer quote replaces one, the book keeps the older one until its own
+`expiresAt` for request matching only: at most 24 per (signer, asset), oldest
+dropped first, body and digest without the proof. `GET /quotes` lists only the
+newest. A request that names the older quote is checked against that quote.
+
 Bounds: the table holds 16 signer accounts (`503` beyond that) and one source
 may hold 2 of them (`429`). A signer already in the table can always update and
 add assets. `ORDERBOOK_QUOTE_RESERVED` (comma-separated lower-case Q accounts, at
 most 16) names signers whose quotes skip the 16-signer bound. The per-source
-bound still applies to them. The body cap is
+bound still applies to them, so a deployment with a house maker lists it in
+`ORDERBOOK_QUOTE_RESERVED` and gives it a source of its own. The body cap is
 the signed-protocol cap of 32 KiB. The route is mutation-class for rate limits
 and uses the taker admission lane, so a flood of takers can delay a quote but
 a quote lives for 90 s and a maker republishes every tick.
@@ -1246,11 +1252,16 @@ page's list; the book's answer is a transport.
 { "request": {/* the thirteen request fields */} }
 ```
 
+Clients take `issuedAt` from the maker's clock (the newest quote's `issuedAt`
+plus the seconds since the page received it). A device clock that is off by
+more than 30 s gets a request refused.
+
 → `201 {"requestDigest": "0x...", "orderId": "<64 hex>"}`. The book refuses
 unless the fields are well formed (`400`), `issuedAt` is within 30 s of the
 book's clock (`400`), a live quote of `makerQrlAccount` with that `quoteDigest`
-exists (`409`), and the amounts pass the fit check and the size limits of that
-quote (`400`). An identical request that is still pending answers `200` with the
+exists (`409`), and the amounts lie inside the protocol amount bounds on both sides, the QRL
+side included, then pass the fit check and the size limits of that quote
+(`400`). An identical request that is still pending answers `200` with the
 same identifiers and spends no slot.
 
 Per source: 1 pending request, 6 per 10 minutes and 20 per 24 hours (`429`).

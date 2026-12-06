@@ -396,12 +396,105 @@ void describe("RequestTable", () => {
     refusedWith(() => requests.submit(requestFor(digest, T0 + 121), "a"), 409);
   });
 
-  void it("refuses a request that names a quote a newer one has replaced", () => {
+  void it("accepts a request naming a replaced quote until that quote expires", () => {
     const { clock, quotes, requests, digest } = setup();
     clock.seconds = T0 + 5;
     quotes.submit(...submitArgs(quoteFor(key, T0 + 5, {}, 120)), "maker");
     assert.notEqual(quotes.list()[0]?.quoteDigest, digest);
-    refusedWith(() => requests.submit(requestFor(digest, T0 + 5), "a"), 409);
+    assert.equal(quotes.list().length, 1);
+    assert.doesNotThrow(() => requests.submit(requestFor(digest, T0 + 5), "a"));
+    // The first quote expires at T0 + 120; the second lives until T0 + 125.
+    clock.seconds = T0 + 120;
+    assert.equal(quotes.list().length, 1);
+    refusedWith(() => requests.submit(requestFor(digest, T0 + 120), "b"), 409);
+  });
+
+  void it("keeps at most 24 replaced quotes per signer and asset, oldest dropped first", () => {
+    const { clock, quotes, requests, digest } = setup();
+    const digests = [digest];
+    for (let index = 1; index <= 26; index += 1) {
+      clock.seconds = T0 + index;
+      quotes.submit(...submitArgs(quoteFor(key, T0 + index, {}, 120)), "maker");
+      digests.push(quotes.list()[0]?.quoteDigest ?? "");
+    }
+    assert.equal(quotes.supersededCount(key.account, "ETH"), 24);
+    assert.equal(quotes.list().length, 1);
+    // Digests 0 and 1 were dropped; 2 is the oldest kept; 26 is the newest.
+    refusedWith(
+      () => requests.submit(requestFor(digests[0] ?? "", T0 + 26), "a"),
+      409,
+    );
+    refusedWith(
+      () => requests.submit(requestFor(digests[1] ?? "", T0 + 26), "b"),
+      409,
+    );
+    assert.doesNotThrow(() =>
+      requests.submit(requestFor(digests[2] ?? "", T0 + 26), "c"),
+    );
+  });
+
+  void it("runs the fit check against the quote the request names", () => {
+    const { clock, quotes, requests, digest } = setup();
+    clock.seconds = T0 + 5;
+    quotes.submit(
+      ...submitArgs(
+        quoteFor(
+          key,
+          T0 + 5,
+          { sellWeiPerUnit: "3000000000000000000000" },
+          120,
+        ),
+      ),
+      "maker",
+    );
+    // 20.2 QRL for 0.01 ETH fits the first quote's price, not the second's.
+    assert.doesNotThrow(() => requests.submit(requestFor(digest, T0 + 5), "a"));
+  });
+
+  void it("refuses a request after its expiry by the book clock", () => {
+    const { clock, requests, digest } = setup();
+    clock.seconds = T0 + 30;
+    refusedWith(() => requests.submit(requestFor(digest, T0), "a"), 400);
+    clock.seconds = T0 + 29;
+    assert.doesNotThrow(() => requests.submit(requestFor(digest, T0), "a"));
+  });
+
+  void it("refuses a QRL amount under the minimum and over the maximum, on both sides", () => {
+    const { requests, digest } = setup();
+    // eth->qrl: toAmount is QRL. 1 wei is under the 0.001 QRL minimum.
+    refusedWith(
+      () => requests.submit(requestFor(digest, T0, { toAmount: "1" }), "a"),
+      400,
+    );
+    refusedWith(
+      () =>
+        requests.submit(
+          requestFor(digest, T0, { toAmount: (10n ** 29n).toString() }),
+          "b",
+        ),
+      400,
+    );
+    // qrl->eth: fromAmount is QRL.
+    const give = { direction: "qrl->eth", toAmount: "10000000000000000" };
+    refusedWith(
+      () =>
+        requests.submit(
+          requestFor(digest, T0, { ...give, fromAmount: "1" }),
+          "c",
+        ),
+      400,
+    );
+    refusedWith(
+      () =>
+        requests.submit(
+          requestFor(digest, T0, {
+            ...give,
+            fromAmount: (10n ** 25n).toString(),
+          }),
+          "d",
+        ),
+      400,
+    );
   });
 
   void it("refuses a request outside the fit check", () => {
