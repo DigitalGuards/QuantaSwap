@@ -23,7 +23,7 @@ import { StateFile } from "./state.js";
 const STATE = join(mkdtempSync(join(tmpdir(), "quantaswap-config-")), "s.json");
 const NOW = 1_800_000_000;
 
-describe("request mode settings", () => {
+void describe("request mode settings", () => {
   void it("is off by default and a ladder maker is unchanged", () => {
     const cfg = configWith({});
     assert.equal(cfg.requestMode, null);
@@ -45,10 +45,11 @@ describe("request mode settings", () => {
     assert.equal(rm.maxMidAgeS, 600);
     assert.equal(rm.qrlFloorWei, 5n * 10n ** 18n);
     const eth = rm.assetLimits.get("ETH");
-    assert.equal(eth?.perOrderMin, 10n ** 15n);
-    assert.equal(eth?.perOrderMax, 10n ** 17n);
-    assert.equal(eth?.hourBudget, 3n * 10n ** 17n);
-    assert.equal(eth?.floor, 5n * 10n ** 16n);
+    assert.ok(eth !== undefined);
+    assert.equal(eth.perOrderMin, 10n ** 15n);
+    assert.equal(eth.perOrderMax, 10n ** 17n);
+    assert.equal(eth.hourBudget, 3n * 10n ** 17n);
+    assert.equal(eth.floor, 5n * 10n ** 16n);
     assert.equal(cfg.tickMs, 5_000);
     assert.equal(cfg.initiatorWindowS, 4500);
     assert.equal(cfg.responderWindowS, 1800);
@@ -61,9 +62,10 @@ describe("request mode settings", () => {
       MM_ASSETS: "ETH,USDC",
     });
     const usdc = cfg.requestMode?.assetLimits.get("USDC");
-    assert.equal(usdc?.perOrderMin, 1_000_000n);
-    assert.equal(usdc?.perOrderMax, 200_000_000n);
-    assert.equal(usdc?.hourBudget, 600_000_000n);
+    assert.ok(usdc !== undefined);
+    assert.equal(usdc.perOrderMin, 1_000_000n);
+    assert.equal(usdc.perOrderMax, 200_000_000n);
+    assert.equal(usdc.hourBudget, 600_000_000n);
   });
 
   void it("refuses a limit that is no positive number", () => {
@@ -121,7 +123,7 @@ describe("request mode settings", () => {
   });
 });
 
-describe("a state file belongs to one kind of maker", () => {
+void describe("a state file belongs to one kind of maker", () => {
   const dir = mkdtempSync(join(tmpdir(), "quantaswap-mode-"));
 
   void it("a request maker's file is refused by a ladder maker", () => {
@@ -200,7 +202,7 @@ describe("a state file belongs to one kind of maker", () => {
   });
 });
 
-describe("the private-row entry points stay narrow", () => {
+void describe("the private-row entry points stay narrow", () => {
   const maker = new ProtocolSigner(MAKER_SEED);
   const taker = new ProtocolSigner(TAKER_SEED);
   const ethMaker = `0x${"a".repeat(40)}`;

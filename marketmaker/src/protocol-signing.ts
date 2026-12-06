@@ -1045,11 +1045,10 @@ export class ProtocolSigner {
     const order = normalizeOrderBody(options.order.order);
     const orderAuth = options.order.auth;
     if (order.visibility !== "public") {
-      const named = isRestricted(order) ? allowedTakerOf(order) : null;
+      const named = isRestricted(order) ? allowedTakerOf(order) : undefined;
       if (
         options.restricted !== true ||
-        named === null ||
-        named.qrl !== this.address ||
+        named?.qrl !== this.address ||
         named.eth !== options.takerEthAccount.toLowerCase()
       ) {
         throw new Error("headless taker supports public signed orders only");

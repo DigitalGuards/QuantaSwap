@@ -1516,33 +1516,29 @@ function parseRequestInfo(
     ],
     field,
   );
-  if (info["version"] !== 1) throw new Error(`${field}.version is malformed`);
-  if (typeof info["sponsored"] !== "boolean") {
+  if (info.version !== 1) throw new Error(`${field}.version is malformed`);
+  if (typeof info.sponsored !== "boolean") {
     throw new Error(`${field}.sponsored is malformed`);
   }
   return {
     version: 1,
     requestDigest: proofString(
-      info["requestDigest"],
+      info.requestDigest,
       BYTES32_RE,
       `${field}.requestDigest`,
     ),
     shareToken: proofString(
-      info["shareToken"],
+      info.shareToken,
       /^[0-9a-f]{64}$/,
       `${field}.shareToken`,
     ),
     quoteDigest: proofString(
-      info["quoteDigest"],
+      info.quoteDigest,
       BYTES32_RE,
       `${field}.quoteDigest`,
     ),
-    sponsored: info["sponsored"],
-    assetUnits: proofString(
-      info["assetUnits"],
-      AMOUNT_RE,
-      `${field}.assetUnits`,
-    ),
+    sponsored: info.sponsored,
+    assetUnits: proofString(info.assetUnits, AMOUNT_RE, `${field}.assetUnits`),
   };
 }
 
@@ -1771,23 +1767,23 @@ function parseFillLog(raw: unknown): FillRecord[] {
     if (
       !isRecord(item) ||
       Object.keys(item).length !== 4 ||
-      typeof item["orderId"] !== "string" ||
-      !/^[0-9a-f]{64}$/.test(item["orderId"]) ||
-      typeof item["asset"] !== "string" ||
-      !isAssetSymbol(item["asset"]) ||
-      typeof item["at"] !== "number" ||
-      !Number.isSafeInteger(item["at"]) ||
-      item["at"] <= 0 ||
-      typeof item["assetUnits"] !== "string" ||
-      !AMOUNT_RE.test(item["assetUnits"])
+      typeof item.orderId !== "string" ||
+      !/^[0-9a-f]{64}$/.test(item.orderId) ||
+      typeof item.asset !== "string" ||
+      !isAssetSymbol(item.asset) ||
+      typeof item.at !== "number" ||
+      !Number.isSafeInteger(item.at) ||
+      item.at <= 0 ||
+      typeof item.assetUnits !== "string" ||
+      !AMOUNT_RE.test(item.assetUnits)
     ) {
       throw new Error("fill record is malformed");
     }
     return {
-      orderId: item["orderId"],
-      asset: item["asset"],
-      at: item["at"],
-      assetUnits: item["assetUnits"],
+      orderId: item.orderId,
+      asset: item.asset,
+      at: item.at,
+      assetUnits: item.assetUnits,
     };
   });
 }
@@ -1802,17 +1798,17 @@ function parseCooldowns(raw: unknown): CooldownRecord[] {
     if (
       !isRecord(item) ||
       Object.keys(item).length !== 2 ||
-      typeof item["account"] !== "string" ||
-      !/^q[0-9a-f]{128}$/.test(item["account"]) ||
-      seen.has(item["account"]) ||
-      typeof item["until"] !== "number" ||
-      !Number.isSafeInteger(item["until"]) ||
-      item["until"] <= 0
+      typeof item.account !== "string" ||
+      !/^q[0-9a-f]{128}$/.test(item.account) ||
+      seen.has(item.account) ||
+      typeof item.until !== "number" ||
+      !Number.isSafeInteger(item.until) ||
+      item.until <= 0
     ) {
       throw new Error("cooldown record is malformed");
     }
-    seen.add(item["account"]);
-    return { account: item["account"], until: item["until"] };
+    seen.add(item.account);
+    return { account: item.account, until: item.until };
   });
 }
 

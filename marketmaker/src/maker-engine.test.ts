@@ -29,9 +29,10 @@ async function settleLadderSwap(h: MakerHarness): Promise<void> {
   h.book.addIntent(row.id, proposal);
   await h.engine.tick(); // selects the proposal and publishes the fill
   const filled = h.book.orders.get(row.id);
-  assert.equal(filled?.status, "locking");
-  const fill = filled?.fill;
-  assert.ok(fill !== undefined && fill !== null);
+  assert.ok(filled !== undefined);
+  assert.equal(filled.status, "locking");
+  const fill = filled.fill;
+  assert.ok(fill !== null);
 
   h.advance(2);
   await h.engine.tick(); // locks the ETH leg
@@ -66,8 +67,8 @@ async function settleLadderSwap(h: MakerHarness): Promise<void> {
   );
 }
 
-describe("maker engine on the injected seam", () => {
-  it("runs a ladder swap from posting to settlement", async () => {
+void describe("maker engine on the injected seam", () => {
+  void it("runs a ladder swap from posting to settlement", async () => {
     const h = await makerHarness();
     try {
       await settleLadderSwap(h);

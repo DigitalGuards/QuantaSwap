@@ -20,6 +20,7 @@ import {
   type MakerHarnessOptions,
   type Who,
 } from "./maker-test-harness.js";
+import { isArray, isRecord } from "./guards.js";
 import { verifyQuoteV2 } from "./protocol-signing.js";
 import { FakeLegSender } from "./taker-test-harness.js";
 
@@ -124,10 +125,10 @@ const CASES: {
   },
 ];
 
-describe("request mode: a request to a finished swap", () => {
+void describe("request mode: a request to a finished swap", () => {
   for (const sponsored of [true, false]) {
     for (const c of CASES) {
-      it(`${c.name}, payout ${sponsored ? "sponsored" : "self"}`, async () => {
+      void it(`${c.name}, payout ${sponsored ? "sponsored" : "self"}`, async () => {
         const h = await requestHarness({
           assets: ["ETH", "USDC"],
           usdFeed: true,
@@ -144,10 +145,11 @@ describe("request mode: a request to a finished swap", () => {
           });
           const orderId = await toFill(h, request);
           const row = h.book.orders.get(orderId);
-          assert.equal(row?.signed.order.visibility, "private");
-          assert.equal(row?.status, "locking");
-          assert.equal(row?.signed.order.fromAmount, request.fromAmount);
-          assert.equal(row?.signed.order.toAmount, request.toAmount);
+          assert.ok(row !== undefined);
+          assert.equal(row.signed.order.visibility, "private");
+          assert.equal(row.status, "locking");
+          assert.equal(row.signed.order.fromAmount, request.fromAmount);
+          assert.equal(row.signed.order.toAmount, request.toAmount);
           assert.equal(
             h.state.all().find((o) => o.id === orderId)?.request?.sponsored,
             sponsored,
@@ -161,8 +163,8 @@ describe("request mode: a request to a finished swap", () => {
   }
 });
 
-describe("request mode: the quote", () => {
-  it("publishes a quote the book's own check accepts, then answers requests against it", async () => {
+void describe("request mode: the quote", () => {
+  void it("publishes a quote the book's own check accepts, then answers requests against it", async () => {
     const h = await requestHarness();
     try {
       assert.equal(h.book.quotes.length, 1);
@@ -183,7 +185,7 @@ describe("request mode: the quote", () => {
     }
   });
 
-  it("posts no ladder: a request maker lists nothing on its own", async () => {
+  void it("posts no ladder: a request maker lists nothing on its own", async () => {
     const h = await requestHarness();
     try {
       await h.engine.tick();
@@ -194,15 +196,16 @@ describe("request mode: the quote", () => {
   });
 });
 
-describe("request mode: a book without the routes", () => {
-  it("logs once and idles, then resumes when the routes are back", async () => {
+void describe("request mode: a book without the routes", () => {
+  void it("logs once and idles, then resumes when the routes are back", async () => {
     const h = await makerHarness({ mode: "request" });
     try {
+      const quoteCount = (): number => h.book.quotes.length;
       h.book.missingRoutes = true;
       await h.engine.tick();
       await h.engine.tick();
       await h.requestMaker?.poll();
-      assert.equal(h.book.quotes.length, 0);
+      assert.equal(quoteCount(), 0);
       assert.equal(
         h.logs.filter((l) => l.includes("does not serve quotes")).length,
         1,
@@ -215,7 +218,7 @@ describe("request mode: a book without the routes", () => {
       h.book.missingRoutes = false;
       h.advance(601);
       await h.engine.tick();
-      assert.equal(h.book.quotes.length > 0, true, "quotes resume");
+      assert.notEqual(quoteCount(), 0, "quotes resume");
       assert.equal(h.health.snapshot().requestMode?.bookSupportsRequests, true);
     } finally {
       await h.close();
@@ -223,8 +226,8 @@ describe("request mode: a book without the routes", () => {
   });
 });
 
-describe("request mode: state on disk", () => {
-  it("keeps the proof, both tokens and the marker, and nothing else about the taker", async () => {
+void describe("request mode: state on disk", () => {
+  void it("keeps the proof, both tokens and the marker, and nothing else about the taker", async () => {
     const h = await requestHarness();
     try {
       const request = requestFor(h, {
@@ -233,14 +236,18 @@ describe("request mode: state on disk", () => {
       });
       const orderId = await answer(h, request);
       const file = readFileSync(h.stateFile, "utf8");
-      const envelope = JSON.parse(file) as {
-        mode?: string;
-        orders: { id: string; request?: { sponsored: boolean } }[];
-      };
+      const envelope: unknown = JSON.parse(file);
+      assert.ok(isRecord(envelope));
       assert.equal(envelope.mode, "request");
-      assert.equal(envelope.orders.length, 1);
-      assert.equal(envelope.orders[0]?.id, orderId);
-      assert.equal(envelope.orders[0]?.request?.sponsored, false);
+      const orders = envelope.orders;
+      assert.ok(isArray(orders));
+      assert.equal(orders.length, 1);
+      const stored = orders[0];
+      assert.ok(isRecord(stored));
+      assert.equal(stored.id, orderId);
+      const info = stored.request;
+      assert.ok(isRecord(info));
+      assert.equal(info.sponsored, false);
     } finally {
       await h.close();
     }

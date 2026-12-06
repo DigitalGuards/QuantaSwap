@@ -5,8 +5,9 @@
 // accounts. From there the order runs through the same lifecycle as any other
 // (maker-engine.ts): fill, lock, claim, sponsor, refund.
 //
-// Nothing here moves funds. Signing an order is a promise, not a payment: the
-// funds move only in the engine, after a fill, behind its decision core.
+// Nothing here moves funds. Signing an order makes a promise and pays
+// nothing: the funds move only in the engine, after a fill, behind its
+// decision core.
 
 import { randomBytes } from "node:crypto";
 import { assetInfo, type AssetSymbol } from "./assets.js";

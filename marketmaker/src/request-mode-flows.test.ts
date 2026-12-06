@@ -7,8 +7,11 @@ import { describe, it } from "node:test";
 import { encodeClaim, getSwapState, SwapStatus } from "./htlc.js";
 import {
   OTHER_TAKER_ETH,
+  OTHER_TAKER_SEED,
   TAKER_ETH,
+  TAKER_SEED,
   answer,
+  forgeIntent,
   makerHarness,
   orderIdOf,
   propose,
@@ -51,7 +54,7 @@ async function expectRefused(
   assert.equal(h.book.orders.size, listed, "nothing reached the book");
 }
 
-describe("request mode: each refusal reaches the log with nothing signed", () => {
+void describe("request mode: each refusal reaches the log with nothing signed", () => {
   void it("quote-unknown: the digest names no quote this maker published", async () => {
     const h = await requestHarness();
     try {
@@ -399,7 +402,7 @@ describe("request mode: each refusal reaches the log with nothing signed", () =>
   });
 });
 
-describe("request mode: one body per id, through every restart marker", () => {
+void describe("request mode: one body per id, through every restart marker", () => {
   void it("restart after persist and before publish republishes the same bytes", async () => {
     const h = await requestHarness();
     try {
@@ -535,7 +538,7 @@ describe("request mode: one body per id, through every restart marker", () => {
   });
 });
 
-describe("request mode: proposals", () => {
+void describe("request mode: proposals", () => {
   void it("a proposal for another order's digest is not selected", async () => {
     const h = await requestHarness();
     try {
@@ -564,9 +567,47 @@ describe("request mode: proposals", () => {
       await h.close();
     }
   });
+
+  void it("a proposal from accounts the order does not name is ignored, and the named taker is still served", async () => {
+    const h = await requestHarness();
+    try {
+      const orderId = await answer(
+        h,
+        requestFor(h, { direction: "qrl->eth", assetUnits: ETH_001 }),
+      );
+      // First in line, validly signed, from the wrong QRL account.
+      forgeIntent(h, orderId, {
+        qrlSeed: OTHER_TAKER_SEED,
+        qrl: h.otherTaker.address,
+        eth: TAKER_ETH,
+      });
+      // The right QRL account with another Ethereum account.
+      forgeIntent(h, orderId, {
+        qrlSeed: TAKER_SEED,
+        qrl: h.taker.address,
+        eth: OTHER_TAKER_ETH,
+      });
+      await h.engine.tick();
+      assert.equal(h.book.orders.get(orderId)?.status, "open", "not filled");
+      assert.equal(
+        h.state.all().find((o) => o.id === orderId)?.protocol?.selectedIntent,
+        undefined,
+        "nothing selected",
+      );
+      propose(h, orderId, "taker");
+      await h.engine.tick();
+      assert.equal(h.book.orders.get(orderId)?.status, "locking");
+      assert.equal(
+        h.book.orders.get(orderId)?.fill?.fill.takerQrlAccount,
+        h.taker.address,
+      );
+    } finally {
+      await h.close();
+    }
+  });
 });
 
-describe("request mode: the fill gate cancels a declined proposal", () => {
+void describe("request mode: the fill gate cancels a declined proposal", () => {
   async function twoOrders(
     h: MakerHarness,
   ): Promise<{ first: string; second: string }> {
@@ -667,7 +708,7 @@ describe("request mode: the fill gate cancels a declined proposal", () => {
   });
 });
 
-describe("request mode: capital at risk", () => {
+void describe("request mode: capital at risk", () => {
   void it("a third proposal never funds a swap when two are in flight, whatever is unanswered", async () => {
     const h = await requestHarness({
       env: { MM_REQUEST_MAX_UNANSWERED: "6" },
@@ -718,7 +759,7 @@ describe("request mode: capital at risk", () => {
   });
 });
 
-describe("request mode: the sponsor marker", () => {
+void describe("request mode: the sponsor marker", () => {
   async function swapUntilClaimed(
     h: MakerHarness,
     payout: "sponsored" | "self",
@@ -775,7 +816,7 @@ describe("request mode: the sponsor marker", () => {
   });
 });
 
-describe("request mode: the cooldown", () => {
+void describe("request mode: the cooldown", () => {
   void it("is written for a taker who never locked, survives a restart, and refuses that taker only", async () => {
     const h = await requestHarness();
     try {
@@ -851,7 +892,7 @@ describe("request mode: the cooldown", () => {
   });
 });
 
-describe("request mode: health", () => {
+void describe("request mode: health", () => {
   void it("reports counts and reason codes only", async () => {
     const h = await requestHarness();
     try {
@@ -861,8 +902,9 @@ describe("request mode: health", () => {
       });
       await expectRefused(h, request, "outside-limits");
       const snapshot = h.health.snapshot();
-      assert.deepEqual(snapshot.requestMode?.lastRefusals, ["outside-limits"]);
-      assert.equal(snapshot.requestMode?.inFlight, 0);
+      assert.ok(snapshot.requestMode !== undefined);
+      assert.deepEqual(snapshot.requestMode.lastRefusals, ["outside-limits"]);
+      assert.equal(snapshot.requestMode.inFlight, 0);
       const text = JSON.stringify(snapshot);
       assert.equal(text.includes(h.taker.address), false, "no account");
       assert.equal(text.includes(orderIdOf(request)), false, "no order id");

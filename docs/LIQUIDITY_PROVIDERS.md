@@ -47,6 +47,13 @@ Run a client against the order book API. You have two starting points:
   `npm test`). Configuration is documented in `marketmaker/.env.example`; the
   packaged runtime mounts the two signing secrets from untracked mode-0600
   files and never copies them into the image.
+- **Request mode of the same program** (`MM_REQUEST_MODE=true`): a second
+  instance with its own keys posts no ladder. It signs a price quote per asset
+  and answers swap requests with private orders made to the requested size. It
+  keeps its own state file, applies caps on swaps in flight, unanswered orders,
+  hourly and daily volume, and a cooldown for takers who never lock, and runs the
+  same lifecycle and decision core as the ladder. See
+  [Request mode](../marketmaker/README.md#request-mode-made-to-size-swaps).
 - **Write your own**: the API is small. Portable authority is ML-DSA-87 signed;
   bearer capabilities remain only for origin-local presence and private rows.
   `marketmaker/src/orderbook.ts` and

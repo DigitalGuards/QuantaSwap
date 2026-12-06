@@ -70,8 +70,9 @@ The headless kit publishes public signed orders only. It creates each raw maker
 capability before signing, commits its domain-separated SHA-256 digest inside
 OrderV2, and persists the raw capability with the proof before the first POST.
 An uncertain create can retry the exact request without minting a new order or
-losing administrative access. Private signed orders remain a browser flow until
-the kit has an allowed-taker policy and operator interface.
+losing administrative access. The ladder maker signs public orders only. The
+private, taker-restricted orders of the request mode below are the one other
+kind the kit signs.
 
 For raw maker token `m`, serialized as 64 lowercase hex characters without
 `0x`, the signed field is:
@@ -452,6 +453,68 @@ backup location. Do not commit the encrypted artifacts to this source repository
 unless repository access, key rotation, retention, and recovery have been
 deliberately designed for that purpose. Test a restore with testnet-only funds
 before relying on the backup.
+
+## Request mode (made-to-size swaps)
+
+`MM_REQUEST_MODE=true` turns an instance into a request maker. It posts no
+ladder. Each tick it signs a quote per asset (its price on both sides and live
+size limits, valid for 90 seconds) and posts it to the order book. A page that
+lists this instance's QRL account among its trusted quote signers turns one
+typed amount into a request. Every 3 seconds the maker reads the requests
+addressed to it, runs each through the pure policy in `src/request-policy.ts`,
+and for an accepted one signs a private order that carries exactly the amounts
+of the request and names the requester's two accounts. From there the order runs
+through the same lifecycle as a ladder order: fill, lock, depth-verified claim,
+sponsored payout, refund. Every irreversible action still flows through
+`decide()`; request mode adds no way to move funds.
+
+What the policy checks before it signs (each refusal has its own reason code,
+which the log and the health endpoint report, with no account or order id):
+
+- the request's quote is one this process published, unexpired or expired less
+  than 30 seconds ago, and the amounts fit that quote's price and limits;
+- swaps in flight and unanswered orders are under their caps, the hour and day
+  budgets hold, the retained rows are under the bound;
+- inventory above the floors covers the order and the fee reserves are intact;
+- the requester's pay balance covers what it pays and a fee balance is left (a
+  failed read means no order);
+- the requester's QRL account is outside the cooldown list and has no swap in
+  flight with this maker;
+- a sponsored payout is answered only with sponsoring on and the fee reserve
+  covering lock, collect and push.
+
+Safety properties:
+
+- **One body per id.** The order id derives from the request, so a request
+  whose id is stored or still retained is never answered again. The signed order
+  and both capabilities reach the state file before the first publish, and a
+  restart republishes the same bytes.
+- **Fill gate.** A proposal is selected only while swaps in flight are under
+  `MM_REQUEST_MAX_INFLIGHT`, the order has at least 300 seconds left, and the
+  fill keeps the hour and day budgets. Otherwise the order is cancelled with a
+  signed cancel. The gate runs before the selection is written, so a declined
+  proposal leaves nothing selected. Funds move only after a fill, so idle
+  capital never exceeds the per-order maximum times the in-flight cap, whatever
+  the number of unanswered orders.
+- **Only the named takers.** A proposal is selected only if its Ethereum and QRL
+  accounts are exactly the two the order names.
+- **Sponsor marker.** Whether the maker sends the taker's payout is decided when
+  the order is signed and stored with it. The settlement steps honour the
+  marker even if `MM_SPONSOR_CLAIMS` changes later.
+- **Cooldown.** A taker whose proposal was filled and who never locked their
+  leg is refused for `MM_REQUEST_COOLDOWN_S`. The list is persisted and bounded.
+- **Budgets survive restarts.** Each fill is recorded in the same write as its
+  proof, and the log outlives the order.
+- **Own key and state.** Run it with its own key pair and wallet. A state file
+  written by a request maker refuses to open under a ladder maker and the other
+  way round, and the settings refuse to start without a state path of their own.
+  The loader cannot see which keys another instance uses, so that stays the
+  operator's rule.
+- **Older book.** A book that answers 404 on the quote and request routes gets
+  one log line per ten minutes while the maker idles.
+
+Request orders are not repriced: their terms are the request's. Every setting is
+documented in `.env.example`.
 
 ## Operator independence
 

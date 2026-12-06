@@ -1059,7 +1059,7 @@ export class OrderBookClient {
       {},
       { routeMissingOn404: true },
     );
-    const result = payload["result"];
+    const result = payload.result;
     if (result !== "stored" && result !== "unchanged") {
       throw new OrderBookResponseError("quote response is malformed");
     }
@@ -1078,7 +1078,7 @@ export class OrderBookClient {
       {},
       { routeMissingOn404: true },
     );
-    const rows = payload["requests"];
+    const rows = payload.requests;
     if (!isArray(rows)) {
       throw new OrderBookResponseError("request list is malformed");
     }
@@ -1087,9 +1087,9 @@ export class OrderBookClient {
     for (const row of rows) {
       try {
         const entry = record(row, "request row");
-        const request = parseSwapRequestV1(entry["request"]);
+        const request = parseSwapRequestV1(entry.request);
         if (
-          entry["requestDigest"] !== computeSwapRequestDigest(request) ||
+          entry.requestDigest !== computeSwapRequestDigest(request) ||
           request.makerQrlAccount !== maker
         ) {
           throw new Error("request row does not match its digest");

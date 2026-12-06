@@ -30,6 +30,7 @@ import {
   OrderGoneError,
 } from "./orderbook.js";
 import type { SelectedFillIntentV1 } from "./policy.js";
+import { isRecord } from "./guards.js";
 import { PriceFeed } from "./price.js";
 import { protocolV2Config } from "./protocol-v2-config.js";
 import {
@@ -37,6 +38,7 @@ import {
   ProtocolSigner,
   SHARE_CAPABILITY_DOMAIN,
   EMPTY_CAPABILITY_COMMITMENT,
+  buildFillIntentV1Payload,
   buildOrderV1Payload,
   capabilityCommitment,
   computeCancelDigest,
@@ -54,7 +56,10 @@ import {
   type SwapRequestV1,
   type SignedQuoteV2,
 } from "./protocol-signing.js";
-import { V2_TEST_EXTENDED_SEED } from "./protocol-v2-test-helper.js";
+import {
+  V2_TEST_EXTENDED_SEED,
+  signProtocolV2Auth,
+} from "./protocol-v2-test-helper.js";
 import { RequestMaker, type BalanceReader } from "./request-mode.js";
 import { StateFile, type StateMode } from "./state.js";
 import {
@@ -89,7 +94,47 @@ interface BookRow {
   createdAt: number;
 }
 
-const lower = (value: unknown): string => String(value).toLowerCase();
+const lower = (value: string): string => value.toLowerCase();
+
+interface CreateBody {
+  order: SignedOrderV1["order"];
+  auth: SignedOrderV1["auth"];
+  makerToken: string;
+  shareToken?: string;
+}
+
+function isCreateBody(value: unknown): value is CreateBody {
+  return (
+    isRecord(value) &&
+    isRecord(value.order) &&
+    isRecord(value.auth) &&
+    typeof value.makerToken === "string" &&
+    (value.shareToken === undefined || typeof value.shareToken === "string")
+  );
+}
+
+interface FillBody extends SignedFillV1 {
+  intent: SelectedFillIntentV1["intent"];
+  intentAuth: SelectedFillIntentV1["auth"];
+}
+
+function isFillBody(value: unknown): value is FillBody {
+  return (
+    isRecord(value) &&
+    isRecord(value.fill) &&
+    isRecord(value.auth) &&
+    isRecord(value.intent) &&
+    isRecord(value.intentAuth)
+  );
+}
+
+function isCancelBody(value: unknown): value is SignedCancelV1 {
+  return isRecord(value) && isRecord(value.cancel) && isRecord(value.auth);
+}
+
+function isQuoteBody(value: unknown): value is SignedQuoteV2 {
+  return isRecord(value) && isRecord(value.quote) && isRecord(value.auth);
+}
 
 /** An order book in memory. It subclasses the real client and answers at the
  *  JSON level, so the client's own response authentication still runs. */
@@ -177,19 +222,19 @@ export class FakeMakerBook extends OrderBookClient {
       updatedAt: this.clock(),
     };
     if (order.allowedTakerEth !== undefined)
-      view["allowedTakerEth"] = order.allowedTakerEth;
+      view.allowedTakerEth = order.allowedTakerEth;
     if (order.allowedTakerQrl !== undefined)
-      view["allowedTakerQrl"] = order.allowedTakerQrl;
+      view.allowedTakerQrl = order.allowedTakerQrl;
     if (row.fill !== null && row.selected !== null) {
-      view["fill"] = row.fill.fill;
-      view["fillAuth"] = row.fill.auth;
-      view["fillDigest"] = row.fillDigest;
-      view["selectedIntent"] = row.selected;
+      view.fill = row.fill.fill;
+      view.fillAuth = row.fill.auth;
+      view.fillDigest = row.fillDigest;
+      view.selectedIntent = row.selected;
     }
     if (row.cancel !== null) {
-      view["cancelProof"] = row.cancel.cancel;
-      view["cancelAuth"] = row.cancel.auth;
-      view["cancelDigest"] = row.cancelDigest;
+      view.cancelProof = row.cancel.cancel;
+      view.cancelAuth = row.cancel.auth;
+      view.cancelDigest = row.cancelDigest;
     }
     return view;
   }
@@ -221,6 +266,18 @@ export class FakeMakerBook extends OrderBookClient {
     headers: Record<string, string> = {},
     options: { routeMissingOn404?: boolean } = {},
   ): Promise<Record<string, unknown>> {
+    // Yield once, as a real transport does, then answer from memory.
+    await Promise.resolve();
+    return this.route(method, path, body, headers, options);
+  }
+
+  private route(
+    method: string,
+    path: string,
+    body: unknown,
+    headers: Record<string, string>,
+    options: { routeMissingOn404?: boolean },
+  ): Record<string, unknown> {
     this.calls.push({ method, path });
     if (this.unavailable) {
       throw new OrderBookUnavailableError("order book is down");
@@ -238,8 +295,8 @@ export class FakeMakerBook extends OrderBookClient {
         if (this.conflictOnQuote) {
           throw new OrderBookConflictError("older quote");
         }
-        const signed = body as SignedQuoteV2;
-        this.quotes.push(signed);
+        if (!isQuoteBody(body)) throw new Error("malformed quote body");
+        this.quotes.push(body);
         return { result: "stored" };
       }
       const maker = url.searchParams.get("maker");
@@ -262,7 +319,8 @@ export class FakeMakerBook extends OrderBookClient {
       if (this.failCreate) {
         throw new OrderBookUnavailableError("order book is down");
       }
-      return this.createRow(body as Record<string, unknown>);
+      if (!isCreateBody(body)) throw new Error("malformed create body");
+      return this.createRow(body);
     }
     if (orderRoute === null) throw new Error(`unsupported route ${route}`);
     const id = orderRoute[1] ?? "";
@@ -281,10 +339,8 @@ export class FakeMakerBook extends OrderBookClient {
     }
     if (method === "POST" && action === "fill") {
       const row = this.find(id, headers, true);
-      const fill = body as SignedFillV1 & {
-        intent: SelectedFillIntentV1["intent"];
-        intentAuth: SelectedFillIntentV1["auth"];
-      };
+      if (!isFillBody(body)) throw new Error("malformed fill body");
+      const fill = body;
       if (row.status !== "open") throw new Error("order is not open");
       const selected: SelectedFillIntentV1 = {
         intentDigest: computeFillIntentDigest(fill.intent, fill.intentAuth),
@@ -300,7 +356,8 @@ export class FakeMakerBook extends OrderBookClient {
     }
     if (method === "POST" && action === "cancel/signed") {
       const row = this.find(id, headers, true);
-      const cancel = body as SignedCancelV1;
+      if (!isCancelBody(body)) throw new Error("malformed cancel body");
+      const cancel = body;
       row.cancel = { cancel: cancel.cancel, auth: cancel.auth };
       row.cancelDigest = computeCancelDigest(
         cancel.cancel,
@@ -313,14 +370,10 @@ export class FakeMakerBook extends OrderBookClient {
     throw new Error(`unsupported route ${method} ${route}`);
   }
 
-  private createRow(body: Record<string, unknown>): Record<string, unknown> {
-    const signed: SignedOrderV1 = {
-      order: body["order"] as SignedOrderV1["order"],
-      auth: body["auth"] as SignedOrderV1["auth"],
-    };
-    const makerToken = String(body["makerToken"]);
-    const shareToken =
-      body["shareToken"] === undefined ? undefined : String(body["shareToken"]);
+  private createRow(body: CreateBody): Record<string, unknown> {
+    const signed: SignedOrderV1 = { order: body.order, auth: body.auth };
+    const makerToken = body.makerToken;
+    const shareToken = body.shareToken;
     const order = signed.order;
     if (
       !verifyOfficialV1Proof(
@@ -389,8 +442,10 @@ export interface MakerHarnessOptions {
   overrides?: Partial<Config>;
   stateFile?: string;
   /** A price feed that prices every asset (ETH at 2000 USD, USDC at 1 USD,
-   *  QRL at 1 USD) instead of the pinned ETH mid. */
+   *  QRL at 1 USD) where the default feed pins the ETH mid. */
   usdFeed?: boolean;
+  /** Age of the upstream prices of that feed, in seconds. */
+  usdFeedAgeS?: number;
 }
 
 const KEEP_ENV = [
@@ -408,14 +463,14 @@ export function configWith(env: Record<string, string>): Config {
   const keys = new Set([...KEEP_ENV, ...Object.keys(env)]);
   const before = new Map([...keys].map((k) => [k, process.env[k]]));
   try {
-    for (const key of keys) delete process.env[key];
-    process.env["MM_ETH_PRIVATE_KEY"] = "test-only-unused-key";
-    process.env["MM_QRL_HEXSEED"] = "test-only-unused-seed";
+    for (const key of keys) Reflect.deleteProperty(process.env, key);
+    process.env.MM_ETH_PRIVATE_KEY = "test-only-unused-key";
+    process.env.MM_QRL_HEXSEED = "test-only-unused-seed";
     for (const [key, value] of Object.entries(env)) process.env[key] = value;
     return loadConfig();
   } finally {
     for (const [key, value] of before) {
-      if (value === undefined) delete process.env[key];
+      if (value === undefined) Reflect.deleteProperty(process.env, key);
       else process.env[key] = value;
     }
   }
@@ -429,7 +484,7 @@ export interface Balances {
 
 export interface MakerHarness {
   clock: () => number;
-  now: number;
+  readonly now: number;
   advance(seconds: number): void;
   cfg: Config;
   book: FakeMakerBook;
@@ -441,11 +496,11 @@ export interface MakerHarness {
   otherTaker: ProtocolSigner;
   makerSenders: Record<LegKey, FakeLegSender>;
   takerSenders: Record<LegKey, FakeLegSender>;
-  state: StateFile;
+  readonly state: StateFile;
   stateFile: string;
   health: MakerHealth;
-  engine: MakerEngine;
-  requestMaker: RequestMaker | undefined;
+  readonly engine: MakerEngine;
+  readonly requestMaker: RequestMaker | undefined;
   balances: Balances;
   logs: string[];
   /** A restart: a new state object, engine and request maker over the same
@@ -514,15 +569,17 @@ export async function makerHarness(
     failNext: false,
   };
   const reader: BalanceReader = {
-    native: async (leg, account) => {
+    native: (leg, account) => {
       if (balances.failNext) {
         balances.failNext = false;
-        throw new Error("rpc down");
+        return Promise.reject(new Error("rpc down"));
       }
-      return balances.native.get(`${leg}:${lower(account)}`) ?? 10n ** 22n;
+      return Promise.resolve(
+        balances.native.get(`${leg}:${lower(account)}`) ?? 10n ** 22n,
+      );
     },
-    token: async (_token, account) =>
-      balances.token.get(lower(account)) ?? 10n ** 13n,
+    token: (_token, account) =>
+      Promise.resolve(balances.token.get(lower(account)) ?? 10n ** 13n),
   };
   const logs: string[] = [];
   const log = (...args: unknown[]): void => {
@@ -535,13 +592,17 @@ export async function makerHarness(
             {
               name: "test",
               minIntervalS: 0,
-              fetch: async () => ({
-                qrl: { usd: 1, atS: clock() },
-                assets: {
-                  ETH: { usd: 2_000, atS: clock() },
-                  USDC: { usd: 1, atS: clock() },
-                },
-              }),
+              fetch: () =>
+                Promise.resolve({
+                  qrl: { usd: 1, atS: clock() - (options.usdFeedAgeS ?? 0) },
+                  assets: {
+                    ETH: {
+                      usd: 2_000,
+                      atS: clock() - (options.usdFeedAgeS ?? 0),
+                    },
+                    USDC: { usd: 1, atS: clock() - (options.usdFeedAgeS ?? 0) },
+                  },
+                }),
             },
           ],
           refreshS: 1,
@@ -567,12 +628,12 @@ export async function makerHarness(
   });
   const control = { leaseLost: false, stopping: false, running: false };
   const stateMode: StateMode = mode === "request" ? "request" : "ladder";
-  const harness = {
-    get now() {
-      return time.now;
-    },
-  } as unknown as MakerHarness;
-  const build = (): void => {
+  interface Parts {
+    state: StateFile;
+    engine: MakerEngine;
+    requestMaker: RequestMaker | undefined;
+  }
+  const build = (): Parts => {
     const state = new StateFile(
       stateFile,
       DEPLOYMENT,
@@ -621,12 +682,14 @@ export async function makerHarness(
         log,
       });
     }
-    harness.state = state;
-    harness.engine = engine;
-    harness.requestMaker = requestMaker;
+    return { state, engine, requestMaker };
   };
-  Object.assign(harness, {
+  let parts = build();
+  return {
     clock,
+    get now() {
+      return time.now;
+    },
     advance: (seconds: number) => {
       time.now += seconds;
     },
@@ -640,11 +703,22 @@ export async function makerHarness(
     otherTaker,
     makerSenders,
     takerSenders,
+    get state() {
+      return parts.state;
+    },
     stateFile,
     health,
+    get engine() {
+      return parts.engine;
+    },
+    get requestMaker() {
+      return parts.requestMaker;
+    },
     balances,
     logs,
-    restart: build,
+    restart: () => {
+      parts = build();
+    },
     mine: (count = 2) => {
       for (let i = 0; i < count; i += 1) {
         chains.eth.snapshot();
@@ -658,9 +732,7 @@ export async function makerHarness(
       await rpc.eth.close();
       await rpc.qrl.close();
     },
-  });
-  build();
-  return harness;
+  };
 }
 
 export const randomBytes32 = (): string =>
@@ -843,4 +915,34 @@ export async function toFill(
   propose(h, orderId, who);
   await h.engine.tick();
   return orderId;
+}
+
+/** A proposal from accounts the order does not name, signed with a valid
+ *  proof: what a hostile taker's own tooling would post. `qrlSeed` signs it,
+ *  `qrl` is the account it claims, `eth` the Ethereum account it claims. */
+export function forgeIntent(
+  h: MakerHarness,
+  orderId: string,
+  claim: { qrlSeed: string; qrl: string; eth: string },
+): void {
+  const row = h.book.orders.get(orderId);
+  if (row === undefined) throw new Error("order is not on the book");
+  const unsigned = {
+    issuedAt: h.now,
+    expiresAt: h.now + 100,
+    nonce: randomBytes32(),
+  };
+  const intent = {
+    orderDigest: row.digest,
+    takerEthAccount: claim.eth,
+    takerQrlAccount: claim.qrl,
+    releaseCommitment: randomBytes32(),
+  };
+  const auth = signProtocolV2Auth(
+    buildFillIntentV1Payload(intent, unsigned),
+    "qrl-sign-message-v2",
+    unsigned,
+    claim.qrlSeed,
+  );
+  h.book.addIntent(orderId, { intent, auth });
 }
