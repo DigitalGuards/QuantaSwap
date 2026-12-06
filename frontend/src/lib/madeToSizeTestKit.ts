@@ -139,3 +139,14 @@ export function signedMadeToSizeOrder(args: {
     sources: ["primary"],
   };
 }
+
+/** What a wallet answers to qrl_signMessage for `key`. */
+export function signMessageForTest(
+  key: TestKey,
+  messageBytes: Uint8Array,
+): { signature: string; publicKey: string; descriptor: string } {
+  const digest = computeMessageDigest(messageBytes);
+  const signature = new Uint8Array(CryptoBytes);
+  cryptoSignSignature(signature, digest, key.secretKey, false, SCHEME_TAG_MSG);
+  return { signature: hex(signature), publicKey: hex(key.publicKey), descriptor: "0x010000" };
+}
