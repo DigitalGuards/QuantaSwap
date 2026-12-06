@@ -460,8 +460,8 @@ describe("coinpaprikaSource", () => {
   });
 });
 
-describe("currentWithAge", () => {
-  it("returns the mid and the upstream timestamp its age runs from", async () => {
+void describe("currentWithAge", () => {
+  void it("returns the mid and the upstream timestamp its age runs from", async () => {
     const source = scripted("primary", 0, [
       {
         qrl: { usd: 0.5, atS: 990 },
@@ -482,7 +482,7 @@ describe("currentWithAge", () => {
     });
   });
 
-  it("agrees with current for every caller and returns null exactly when it does", async () => {
+  void it("agrees with current for every caller and returns null exactly when it does", async () => {
     const feed = feedWith([scripted("primary", 0, [QUOTES])]);
     assert.equal(feed.currentWithAge(500, "ETH"), null);
     await feed.maybeRefresh(1000);
@@ -495,7 +495,7 @@ describe("currentWithAge", () => {
     assert.equal(feed.currentWithAge(1000, "tUSDT"), null);
   });
 
-  it("static mode reports no timestamp, which callers read as always fresh", () => {
+  void it("static mode reports no timestamp, which callers read as always fresh", () => {
     const feed = new PriceFeed({
       sources: [],
       refreshS: 300,

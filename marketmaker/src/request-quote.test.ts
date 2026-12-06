@@ -77,8 +77,8 @@ const fixtures = [
   { name: "6 decimals", decimals: 6, scale: E6 },
 ];
 
-describe("quotePricesFromMid", () => {
-  it("scales the milli mid to wei and applies the spread on each side", () => {
+void describe("quotePricesFromMid", () => {
+  void it("scales the milli mid to wei and applies the spread on each side", () => {
     assert.deepEqual(
       quotePricesFromMid({ midMilli: 1_700_000n, spreadBps: 100n }),
       {
@@ -92,7 +92,7 @@ describe("quotePricesFromMid", () => {
     });
   });
 
-  it("keeps buy below sell for every mid and spread in range", () => {
+  void it("keeps buy below sell for every mid and spread in range", () => {
     const rng = makeRng(11n);
     for (let i = 0; i < 500; i += 1) {
       const midMilli = 1n + rng(10n ** 9n);
@@ -114,7 +114,7 @@ describe("quotePricesFromMid", () => {
     }
   });
 
-  it("refuses a mid or a spread outside the bounds", () => {
+  void it("refuses a mid or a spread outside the bounds", () => {
     assert.equal(quotePricesFromMid({ midMilli: 0n, spreadBps: 100n }), null);
     assert.equal(quotePricesFromMid({ midMilli: -5n, spreadBps: 100n }), null);
     assert.equal(quotePricesFromMid({ midMilli: 1_000n, spreadBps: 0n }), null);
@@ -133,13 +133,13 @@ describe("quotePricesFromMid", () => {
   });
 });
 
-describe("midIsFresh", () => {
-  it("accepts a mid up to the bound and refuses it one second later", () => {
+void describe("midIsFresh", () => {
+  void it("accepts a mid up to the bound and refuses it one second later", () => {
     assert.equal(midIsFresh({ nowS: 1600, midAtS: 1000, maxAgeS: 600 }), true);
     assert.equal(midIsFresh({ nowS: 1601, midAtS: 1000, maxAgeS: 600 }), false);
   });
 
-  it("counts a pinned mid (feed off) as fresh at any time", () => {
+  void it("counts a pinned mid (feed off) as fresh at any time", () => {
     assert.equal(
       midIsFresh({ nowS: 9_999_999_999, midAtS: null, maxAgeS: 600 }),
       true,
@@ -147,8 +147,8 @@ describe("midIsFresh", () => {
   });
 });
 
-describe("conversions and their rounding", () => {
-  it("floors what the user receives (pinned values)", () => {
+void describe("conversions and their rounding", () => {
+  void it("floors what the user receives (pinned values)", () => {
     // 3e17 units at 1234567890123456789012 wei per 1e18 units:
     // 370370367037037036703.6 floors to ...703.
     assert.equal(
@@ -162,7 +162,7 @@ describe("conversions and their rounding", () => {
     );
   });
 
-  it("ceils what the user must give for a typed receive amount (pinned values)", () => {
+  void it("ceils what the user must give for a typed receive amount (pinned values)", () => {
     // 476190 units at 2100000000000000001 wei per unit: 999999000000000000.476
     // ceils to ...001.
     assert.equal(
@@ -180,7 +180,7 @@ describe("conversions and their rounding", () => {
     );
   });
 
-  it("returns null on a closed side and rejects negative amounts", () => {
+  void it("returns null on a closed side and rejects negative amounts", () => {
     assert.equal(qrlOutForAssetIn(5n, 0n, 18), null);
     assert.equal(assetOutForQrlIn(5n, 0n, 6), null);
     assert.equal(assetInForQrlOut(5n, 0n, 18), null);
@@ -191,7 +191,7 @@ describe("conversions and their rounding", () => {
   });
 
   for (const fx of fixtures) {
-    it(`matches the exact-fraction reference with ${fx.name}`, () => {
+    void it(`matches the exact-fraction reference with ${fx.name}`, () => {
       const rng = makeRng(BigInt(fx.decimals) + 3n);
       for (let i = 0; i < 300; i += 1) {
         const price = 1n + rng(10n ** 22n);
@@ -207,7 +207,7 @@ describe("conversions and their rounding", () => {
       }
     });
 
-    it(`gives the smallest fitting amount for a typed receive amount with ${fx.name}`, () => {
+    void it(`gives the smallest fitting amount for a typed receive amount with ${fx.name}`, () => {
       const rng = makeRng(BigInt(fx.decimals) + 101n);
       for (let i = 0; i < 200; i += 1) {
         const price = 1n + rng(10n ** 22n);
@@ -251,7 +251,7 @@ describe("conversions and their rounding", () => {
       }
     });
 
-    it(`agrees with the fraction reference on the fit check with ${fx.name}`, () => {
+    void it(`agrees with the fraction reference on the fit check with ${fx.name}`, () => {
       const rng = makeRng(BigInt(fx.decimals) + 977n);
       for (let i = 0; i < 400; i += 1) {
         const price = 1n + rng(10n ** 21n);
@@ -287,7 +287,33 @@ describe("conversions and their rounding", () => {
     });
   }
 
-  it("treats a closed side as fitting nothing and refuses negative amounts", () => {
+  void it("fits at exact equality and not one unit short, in both directions", () => {
+    // User gives 5 USDC at 1.98 QRL: the maker pays exactly 9.9 QRL.
+    const buy = 1_980_000_000_000_000_000n;
+    const sell = 2_020_000_000_000_000_000n;
+    const prices = { buyWeiPerUnit: buy, sellWeiPerUnit: sell };
+    const exactOut = 9_900_000_000_000_000_000n;
+    const sellSide = (to: bigint): boolean =>
+      fitsQuote(
+        { direction: "eth->qrl", fromAmount: 5_000_000n, toAmount: to },
+        prices,
+        6,
+      );
+    const buySide = (from: bigint): boolean =>
+      fitsQuote(
+        { direction: "qrl->eth", fromAmount: from, toAmount: 5_000_000n },
+        prices,
+        6,
+      );
+    assert.equal(buySide(exactOut), true);
+    assert.equal(buySide(exactOut + 1n), false);
+    // User pays exactly 10.1 QRL for 5 USDC at 2.02 QRL.
+    const exactIn = 10_100_000_000_000_000_000n;
+    assert.equal(sellSide(exactIn), true);
+    assert.equal(sellSide(exactIn - 1n), false);
+  });
+
+  void it("treats a closed side as fitting nothing and refuses negative amounts", () => {
     const closedBuy = { buyWeiPerUnit: 0n, sellWeiPerUnit: 5n };
     const closedSell = { buyWeiPerUnit: 5n, sellWeiPerUnit: 0n };
     const qrlEth: OrderAmounts = {
@@ -309,7 +335,7 @@ describe("conversions and their rounding", () => {
   });
 });
 
-describe("size limits", () => {
+void describe("size limits", () => {
   const quote: QuoteTerms = {
     asset: "ETH",
     buyWeiPerUnit: 1_683n * E18,
@@ -329,26 +355,26 @@ describe("size limits", () => {
     toAmount: 0n,
   });
 
-  it("reads the asset side of each direction", () => {
+  void it("reads the asset side of each direction", () => {
     assert.equal(assetUnitsOf(give(7n)), 7n);
     assert.equal(assetUnitsOf(receive(9n)), 9n);
   });
 
-  it("holds both edges of the band for the user giving the asset", () => {
+  void it("holds both edges of the band for the user giving the asset", () => {
     assert.equal(withinSizeLimits(give(10n ** 15n - 1n), quote), false);
     assert.equal(withinSizeLimits(give(10n ** 15n), quote), true);
     assert.equal(withinSizeLimits(give(10n ** 17n), quote), true);
     assert.equal(withinSizeLimits(give(10n ** 17n + 1n), quote), false);
   });
 
-  it("holds both edges of the band for the user receiving the asset", () => {
+  void it("holds both edges of the band for the user receiving the asset", () => {
     assert.equal(withinSizeLimits(receive(10n ** 15n - 1n), quote), false);
     assert.equal(withinSizeLimits(receive(10n ** 15n), quote), true);
     assert.equal(withinSizeLimits(receive(5n * 10n ** 16n), quote), true);
     assert.equal(withinSizeLimits(receive(5n * 10n ** 16n + 1n), quote), false);
   });
 
-  it("passesQuote needs both the fit and the band", () => {
+  void it("passesQuote needs both the fit and the band", () => {
     const units = 10n ** 16n;
     const exactFrom = qrlOutForAssetIn(units, quote.buyWeiPerUnit, 18);
     assert.notEqual(exactFrom, null);

@@ -213,6 +213,10 @@ const refuse = (reason: RefusalReason): RequestDecision => ({
 
 const clampZero = (value: bigint): bigint => (value > 0n ? value : 0n);
 
+function isPayout(value: string): value is PayoutMode {
+  return value === "sponsored" || value === "self";
+}
+
 function isDirection(value: string): value is Direction {
   return value === "qrl->eth" || value === "eth->qrl";
 }
@@ -412,7 +416,7 @@ export function decideRequest(x: RequestPolicyInput): RequestDecision {
   // Point 1: the request itself.
   if (
     !isDirection(r.direction) ||
-    (r.payout !== "sponsored" && r.payout !== "self") ||
+    !isPayout(r.payout) ||
     r.fromAmount < 0n ||
     r.toAmount < 0n ||
     !Number.isSafeInteger(r.issuedAt) ||
@@ -429,8 +433,7 @@ export function decideRequest(x: RequestPolicyInput): RequestDecision {
 
   // Point 2: the quote it names, and its fit and limits.
   const quote = x.quote;
-  if (quote === null || quote.quoteDigest !== r.quoteDigest)
-    return refuse("quote-unknown");
+  if (quote?.quoteDigest !== r.quoteDigest) return refuse("quote-unknown");
   if (quote.makerQrlAccount !== r.makerQrlAccount)
     return refuse("maker-mismatch");
   if (nowS - quote.expiresAt >= QUOTE_GRACE_S) return refuse("quote-expired");

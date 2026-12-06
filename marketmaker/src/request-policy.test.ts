@@ -126,8 +126,8 @@ function buyingEth(): RequestPolicyInput {
   };
 }
 
-describe("decideRequest baseline", () => {
-  it("signs the exact economic fields of the request", () => {
+void describe("decideRequest baseline", () => {
+  void it("signs the exact economic fields of the request", () => {
     const d = decideRequest(baseline());
     assert.deepEqual(d, {
       decision: "sign",
@@ -145,7 +145,7 @@ describe("decideRequest baseline", () => {
     });
   });
 
-  it("signs the other direction and a self payout without the marker", () => {
+  void it("signs the other direction and a self payout without the marker", () => {
     const input = buyingEth();
     const d = decideRequest({
       ...input,
@@ -153,10 +153,8 @@ describe("decideRequest baseline", () => {
       sponsor: { ...input.sponsor, enabled: false },
     });
     assert.equal(d.decision, "sign");
-    if (d.decision === "sign") {
-      assert.equal(d.order.sponsored, false);
-      assert.equal(d.order.direction, "eth->qrl");
-    }
+    assert.equal(d.order.sponsored, false);
+    assert.equal(d.order.direction, "eth->qrl");
   });
 });
 
@@ -288,8 +286,8 @@ const MUTATIONS: Record<
   }),
 };
 
-describe("each refusal reason alone", () => {
-  it("has a mutation for every reason of the closed list", () => {
+void describe("each refusal reason alone", () => {
+  void it("has a mutation for every reason of the closed list", () => {
     assert.deepEqual(
       Object.keys(MUTATIONS).sort(),
       [...REFUSAL_REASONS].sort(),
@@ -297,13 +295,13 @@ describe("each refusal reason alone", () => {
   });
 
   for (const reason of REFUSAL_REASONS) {
-    it(`refuses with ${reason}`, () => {
+    void it(`refuses with ${reason}`, () => {
       const mutate = MUTATIONS[reason];
       assert.equal(reasonOf(mutate(baseline())), reason);
     });
   }
 
-  it("refuses a sponsored payout the quote did not declare", () => {
+  void it("refuses a sponsored payout the quote did not declare", () => {
     assert.equal(
       reasonOf({
         ...baseline(),
@@ -313,7 +311,7 @@ describe("each refusal reason alone", () => {
     );
   });
 
-  it("refuses a quote under another digest", () => {
+  void it("refuses a quote under another digest", () => {
     assert.equal(
       reasonOf({
         ...baseline(),
@@ -324,7 +322,7 @@ describe("each refusal reason alone", () => {
   });
 });
 
-describe("boundaries of the request checks", () => {
+void describe("boundaries of the request checks", () => {
   const at = (issuedAt: number): RequestPolicyInput => {
     const b = baseline();
     return {
@@ -333,7 +331,7 @@ describe("boundaries of the request checks", () => {
     };
   };
 
-  it("holds the issuance window at 30 s either side and 60 s of age", () => {
+  void it("holds the issuance window at 30 s either side and 60 s of age", () => {
     assert.equal(reasonOf(at(NOW - 30)), "sign");
     assert.equal(reasonOf(at(NOW - 31)), "issued-at-skew");
     assert.equal(reasonOf(at(NOW - 60)), "issued-at-skew");
@@ -342,7 +340,7 @@ describe("boundaries of the request checks", () => {
     assert.equal(reasonOf(at(NOW + 31)), "issued-at-skew");
   });
 
-  it("accepts a quote expired 29 s ago and refuses one expired 30 s ago", () => {
+  void it("accepts a quote expired 29 s ago and refuses one expired 30 s ago", () => {
     const withExpiry = (expiresAt: number): RequestPolicyInput => ({
       ...baseline(),
       quote: { ...quote(), expiresAt },
@@ -353,7 +351,7 @@ describe("boundaries of the request checks", () => {
     assert.equal(reasonOf(withExpiry(NOW - 30)), "quote-expired");
   });
 
-  it("holds the size band at both edges of the quote", () => {
+  void it("holds the size band at both edges of the quote", () => {
     const sized = (units: bigint, max: bigint): RequestPolicyInput => ({
       ...baseline(),
       quote: { ...quote(), maxBuyAssetUnits: max },
@@ -377,8 +375,8 @@ describe("boundaries of the request checks", () => {
   });
 });
 
-describe("hard caps", () => {
-  it("refuses a third swap in flight when the cap is 2", () => {
+void describe("hard caps", () => {
+  void it("refuses a third swap in flight when the cap is 2", () => {
     const withInflight = (n: number): RequestPolicyInput => ({
       ...baseline(),
       counters: { ...counters(), inflight: n },
@@ -387,7 +385,7 @@ describe("hard caps", () => {
     assert.equal(reasonOf(withInflight(2)), "inflight-cap");
   });
 
-  it("counts unanswered orders against the in-flight cap", () => {
+  void it("counts unanswered orders against the in-flight cap", () => {
     assert.equal(
       reasonOf({
         ...baseline(),
@@ -397,7 +395,7 @@ describe("hard caps", () => {
     );
   });
 
-  it("refuses a fifth unanswered order when the cap is 4", () => {
+  void it("refuses a fifth unanswered order when the cap is 4", () => {
     const wide = (unanswered: number): RequestPolicyInput => ({
       ...baseline(),
       limits: { ...limits(), maxInflight: 8 },
@@ -407,7 +405,7 @@ describe("hard caps", () => {
     assert.equal(reasonOf(wide(4)), "unanswered-cap");
   });
 
-  it("keeps the two caps in one function", () => {
+  void it("keeps the two caps in one function", () => {
     assert.equal(
       capsIssue(
         { maxInflight: 2, maxUnanswered: 4 },
@@ -432,8 +430,8 @@ describe("hard caps", () => {
   });
 });
 
-describe("budgets", () => {
-  it("holds the per-hour budget to the unit", () => {
+void describe("budgets", () => {
+  void it("holds the per-hour budget to the unit", () => {
     const used = (hourUsedAssetUnits: bigint): RequestPolicyInput => ({
       ...baseline(),
       counters: { ...counters(), hourUsedAssetUnits },
@@ -443,7 +441,7 @@ describe("budgets", () => {
     assert.equal(reasonOf(used(budget - UNITS + 1n)), "hour-budget");
   });
 
-  it("holds the per-day count and the retained-row budget", () => {
+  void it("holds the per-day count and the retained-row budget", () => {
     const day = (daySwaps: number): RequestPolicyInput => ({
       ...baseline(),
       counters: { ...counters(), daySwaps },
@@ -459,19 +457,19 @@ describe("budgets", () => {
   });
 });
 
-describe("inventory with reservations", () => {
+void describe("inventory with reservations", () => {
   const qrlReserved = (reservedWei: bigint): RequestPolicyInput => ({
     ...baseline(),
     funds: { ...funds(), qrl: { ...funds().qrl, reservedWei } },
   });
 
-  it("takes the fee reserve, the floor and the reservations off the QRL balance", () => {
+  void it("takes the fee reserve, the floor and the reservations off the QRL balance", () => {
     const exact = 1_000n * E18 - 5n * E18 - 5n * E18 - FROM;
     assert.equal(reasonOf(qrlReserved(exact)), "sign");
     assert.equal(reasonOf(qrlReserved(exact + 1n)), "inventory");
   });
 
-  it("takes the gas reserve off the balance of the native coin", () => {
+  void it("takes the gas reserve off the balance of the native coin", () => {
     const base = buyingEth();
     const withAsset = (reserved: bigint): RequestPolicyInput => ({
       ...base,
@@ -483,7 +481,7 @@ describe("inventory with reservations", () => {
     assert.equal(reasonOf(withAsset(exact + 1n)), "inventory");
   });
 
-  it("leaves the gas reserve alone for a token and checks the gas balance apart", () => {
+  void it("leaves the gas reserve alone for a token and checks the gas balance apart", () => {
     const b = buyingEth();
     const units = 5_000_000n; // 5 USDC
     const sell = 2_020_000_000_000_000_000n;
@@ -537,8 +535,8 @@ describe("inventory with reservations", () => {
   });
 });
 
-describe("the requester", () => {
-  it("needs a fee balance beyond the payment when the pay coin pays fees", () => {
+void describe("the requester", () => {
+  void it("needs a fee balance beyond the payment when the pay coin pays fees", () => {
     const b = baseline();
     const pays = (payBalance: bigint, payFeeBalance: bigint) =>
       reasonOf({ ...b, requester: { payBalance, payFeeBalance } });
@@ -546,7 +544,7 @@ describe("the requester", () => {
     assert.equal(pays(UNITS, UNITS), "requester-fee-balance");
   });
 
-  it("needs a nonzero ETH balance when a token pays", () => {
+  void it("needs a nonzero ETH balance when a token pays", () => {
     const b = baseline();
     const sell = 2_020_000_000_000_000_000n;
     const units = 5_000_000n;
@@ -597,7 +595,7 @@ describe("the requester", () => {
     );
   });
 
-  it("matches taker accounts without regard to case, either account", () => {
+  void it("matches taker accounts without regard to case, either account", () => {
     const b = baseline();
     const mixed = { ...b.request, takerEthAccount: "0x" + "AB".repeat(20) };
     assert.equal(
@@ -625,8 +623,8 @@ describe("the requester", () => {
   });
 });
 
-describe("sponsoring", () => {
-  it("covers every sponsored order already live on the lock network", () => {
+void describe("sponsoring", () => {
+  void it("covers every sponsored order already live on the lock network", () => {
     const b = baseline();
     // QRL network: reserve 5e18, fee 2e18 each: two orders fit, three do not.
     const live = (sponsoredLive: number): RequestPolicyInput => ({
@@ -637,7 +635,7 @@ describe("sponsoring", () => {
     assert.equal(reasonOf(live(2)), "sponsor-fee-reserve");
   });
 
-  it("reads the ETH network for an order that locks ETH", () => {
+  void it("reads the ETH network for an order that locks ETH", () => {
     const b = buyingEth();
     assert.equal(reasonOf(b), "sign");
     assert.equal(
@@ -646,7 +644,7 @@ describe("sponsoring", () => {
     );
   });
 
-  it("does not ask for sponsoring on a self payout", () => {
+  void it("does not ask for sponsoring on a self payout", () => {
     const b = baseline();
     assert.equal(
       reasonOf({
@@ -660,7 +658,7 @@ describe("sponsoring", () => {
   });
 });
 
-describe("live maxima", () => {
+void describe("live maxima", () => {
   const prices = { buyWeiPerUnit: BUY, sellWeiPerUnit: SELL };
   const maxima = (c: LiveCounters, f: MakerFunds, l = limits()) =>
     computeLiveMaxima({
@@ -671,14 +669,14 @@ describe("live maxima", () => {
       funds: f,
     });
 
-  it("starts at the per-order cap", () => {
+  void it("starts at the per-order cap", () => {
     assert.deepEqual(maxima(counters(), funds()), {
       maxBuyAssetUnits: 10n ** 17n,
       maxSellAssetUnits: 10n ** 17n,
     });
   });
 
-  it("shrinks to what is left of the hour budget", () => {
+  void it("shrinks to what is left of the hour budget", () => {
     const m = maxima(
       { ...counters(), hourUsedAssetUnits: 3n * 10n ** 17n - 4n * 10n ** 16n },
       funds(),
@@ -687,7 +685,7 @@ describe("live maxima", () => {
     assert.equal(m.maxSellAssetUnits, 4n * 10n ** 16n);
   });
 
-  it("shrinks to the inventory of the side the maker pays from", () => {
+  void it("shrinks to the inventory of the side the maker pays from", () => {
     const f = funds();
     const m = maxima(counters(), {
       ...f,
@@ -702,7 +700,7 @@ describe("live maxima", () => {
     assert.equal(m.maxSellAssetUnits, 10n ** 16n);
   });
 
-  it("is 0 on a closed side and for an unknown asset", () => {
+  void it("is 0 on a closed side and for an unknown asset", () => {
     assert.deepEqual(
       computeLiveMaxima({
         asset: "ETH",
@@ -737,8 +735,8 @@ function makeRng(seed: bigint): (bound: bigint) => bigint {
   };
 }
 
-describe("the published maxima and the policy agree", () => {
-  it("signs a request at each published maximum and refuses one unit more where the policy binds", () => {
+void describe("the published maxima and the policy agree", () => {
+  void it("signs a request at each published maximum and refuses one unit more where the policy binds", () => {
     const rng = makeRng(42n);
     let signedBuy = 0;
     let signedSell = 0;
@@ -827,8 +825,8 @@ describe("the published maxima and the policy agree", () => {
 
 type RequestDecision2 = ReturnType<typeof decideRequest>;
 
-describe("idle capital", () => {
-  it("never exceeds the per-order cap times the in-flight cap", () => {
+void describe("idle capital", () => {
+  void it("never exceeds the per-order cap times the in-flight cap", () => {
     for (const maxInflight of [1, 2, 3, 4]) {
       const rng = makeRng(BigInt(maxInflight) * 7919n);
       const l: RequestLimits = {
@@ -902,7 +900,7 @@ describe("idle capital", () => {
   });
 });
 
-describe("buildQuoteTerms", () => {
+void describe("buildQuoteTerms", () => {
   const build = (over: Partial<Parameters<typeof buildQuoteTerms>[0]> = {}) =>
     buildQuoteTerms({
       asset: "ETH",
@@ -916,7 +914,7 @@ describe("buildQuoteTerms", () => {
       ...over,
     });
 
-  it("quotes both sides from a fresh mid with the live limits", () => {
+  void it("quotes both sides from a fresh mid with the live limits", () => {
     assert.deepEqual(build(), {
       asset: "ETH",
       buyWeiPerUnit: BUY,
@@ -927,7 +925,7 @@ describe("buildQuoteTerms", () => {
     });
   });
 
-  it("quotes a 6-decimal asset at its own protocol minimum", () => {
+  void it("quotes a 6-decimal asset at its own protocol minimum", () => {
     const l = { ...limits(), perOrderMinAssetUnits: 1n };
     const built = build({
       asset: "USDC",
@@ -942,20 +940,20 @@ describe("buildQuoteTerms", () => {
         asset: { balance: 1_000_000_000n, floor: 5_000_000n, reserved: 0n },
       },
     });
-    assert.notEqual(built, null);
-    assert.equal(built?.minAssetUnits, 1_000_000n);
-    assert.equal(built?.buyWeiPerUnit, 1_980_000_000_000_000_000n);
-    assert.equal(built?.sellWeiPerUnit, 2_020_000_000_000_000_000n);
-    assert.equal(built?.maxSellAssetUnits, 200_000_000n);
+    if (built === null) assert.fail("a quote is expected");
+    assert.equal(built.minAssetUnits, 1_000_000n);
+    assert.equal(built.buyWeiPerUnit, 1_980_000_000_000_000_000n);
+    assert.equal(built.sellWeiPerUnit, 2_020_000_000_000_000_000n);
+    assert.equal(built.maxSellAssetUnits, 200_000_000n);
   });
 
-  it("publishes nothing without a mid, with an unknown asset or a bad spread", () => {
+  void it("publishes nothing without a mid, with an unknown asset or a bad spread", () => {
     assert.equal(build({ mid: null }), null);
     assert.equal(build({ asset: "DOGE" }), null);
     assert.equal(build({ spreadBps: 0n }), null);
   });
 
-  it("holds the mid age bound with the feed on", () => {
+  void it("holds the mid age bound with the feed on", () => {
     assert.notEqual(
       build({ mid: { milli: 1_700_000n, atS: NOW - 600 } }),
       null,
@@ -963,14 +961,14 @@ describe("buildQuoteTerms", () => {
     assert.equal(build({ mid: { milli: 1_700_000n, atS: NOW - 601 } }), null);
   });
 
-  it("counts a pinned mid as fresh with the feed off", () => {
+  void it("counts a pinned mid as fresh with the feed off", () => {
     assert.notEqual(
       build({ nowS: NOW + 10_000_000, mid: { milli: 1_700_000n, atS: null } }),
       null,
     );
   });
 
-  it("closes the buy side when the QRL inventory cannot fund the smallest order", () => {
+  void it("closes the buy side when the QRL inventory cannot fund the smallest order", () => {
     const f = funds();
     const built = build({
       funds: {
@@ -978,24 +976,24 @@ describe("buildQuoteTerms", () => {
         qrl: { ...f.qrl, reservedWei: 1_000n * E18 - 10n * E18 - 1n * E18 },
       },
     });
-    assert.notEqual(built, null);
-    assert.equal(built?.buyWeiPerUnit, 0n);
-    assert.equal(built?.maxBuyAssetUnits, 0n);
-    assert.equal(built?.sellWeiPerUnit, SELL);
+    if (built === null) assert.fail("a quote is expected");
+    assert.equal(built.buyWeiPerUnit, 0n);
+    assert.equal(built.maxBuyAssetUnits, 0n);
+    assert.equal(built.sellWeiPerUnit, SELL);
   });
 
-  it("closes the sell side when the asset inventory is under the floor", () => {
+  void it("closes the sell side when the asset inventory is under the floor", () => {
     const f = funds();
     const built = build({
       funds: { ...f, asset: { ...f.asset, balance: f.asset.floor } },
     });
-    assert.notEqual(built, null);
-    assert.equal(built?.sellWeiPerUnit, 0n);
-    assert.equal(built?.maxSellAssetUnits, 0n);
-    assert.equal(built?.buyWeiPerUnit, BUY);
+    if (built === null) assert.fail("a quote is expected");
+    assert.equal(built.sellWeiPerUnit, 0n);
+    assert.equal(built.maxSellAssetUnits, 0n);
+    assert.equal(built.buyWeiPerUnit, BUY);
   });
 
-  it("publishes nothing when both sides are closed", () => {
+  void it("publishes nothing when both sides are closed", () => {
     const f = funds();
     assert.equal(
       build({
@@ -1015,7 +1013,7 @@ describe("buildQuoteTerms", () => {
     );
   });
 
-  it("closes the whole quote at a cap, a budget or a broken fee reserve", () => {
+  void it("closes the whole quote at a cap, a budget or a broken fee reserve", () => {
     assert.equal(build({ counters: { ...counters(), inflight: 2 } }), null);
     assert.equal(build({ counters: { ...counters(), daySwaps: 40 } }), null);
     assert.equal(
