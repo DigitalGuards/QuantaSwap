@@ -318,4 +318,18 @@ export class PriceFeed {
       return null;
     return cached.milli;
   }
+
+  /** `current` plus the upstream timestamp the mid's age runs from. `atS` is
+   *  null when the mid is pinned (the feed is off), which callers treat as
+   *  always fresh. Returns null exactly when `current` does. */
+  currentWithAge(
+    nowS: number,
+    asset: AssetSymbol,
+  ): { milli: bigint; atS: number | null } | null {
+    const milli = this.current(nowS, asset);
+    if (milli === null) return null;
+    if (this.opts.staticMilli !== null) return { milli, atS: null };
+    const cached = this.mids.get(asset);
+    return cached === undefined ? null : { milli, atS: cached.atS };
+  }
 }

@@ -1,0 +1,1033 @@
+// Tests of the made-to-size limit policy: one passing baseline, one mutation
+// per refusal reason, the hard caps, the budgets, the live maxima and the
+// idle-capital bound.
+
+import { strict as assert } from "node:assert";
+import { describe, it } from "node:test";
+import {
+  REFUSAL_REASONS,
+  buildQuoteTerms,
+  capsIssue,
+  committedAssetUnits,
+  computeLiveMaxima,
+  decideRequest,
+  type LiveCounters,
+  type MakerFunds,
+  type OrderToSign,
+  type PublishedQuote,
+  type RefusalReason,
+  type RequestLimits,
+  type RequestPolicyInput,
+  type SwapRequestTerms,
+} from "./request-policy.js";
+import { qrlInForAssetOut, qrlOutForAssetIn } from "./request-quote.js";
+
+const E18 = 10n ** 18n;
+const NOW = 1_800_000_000;
+const MAKER_Q = "Q" + "1".repeat(64);
+const TAKER_Q = "Q" + "2".repeat(64);
+const TAKER_ETH = "0x" + "ab".repeat(20);
+const BUY = 1_683n * E18; // QRL wei per whole ETH the maker pays
+const SELL = 1_717n * E18; // QRL wei per whole ETH the maker asks
+
+const limits = (): RequestLimits => ({
+  maxInflight: 2,
+  maxUnanswered: 4,
+  perOrderMaxAssetUnits: 10n ** 17n,
+  perOrderMinAssetUnits: 10n ** 15n,
+  hourBudgetAssetUnits: 3n * 10n ** 17n,
+  dayMaxSwaps: 40,
+  maxRetainedRows: 60,
+});
+
+const counters = (): LiveCounters => ({
+  inflight: 0,
+  unanswered: 0,
+  hourUsedAssetUnits: 0n,
+  daySwaps: 0,
+  retainedRows: 0,
+  sponsoredLive: 0,
+});
+
+const funds = (): MakerFunds => ({
+  qrl: {
+    balanceWei: 1_000n * E18,
+    feeReserveWei: 5n * E18,
+    floorWei: 5n * E18,
+    reservedWei: 0n,
+  },
+  asset: { balance: 2n * E18, floor: 5n * 10n ** 16n, reserved: 0n },
+  ethGas: { balanceWei: 2n * E18, reserveWei: 10n ** 16n },
+});
+
+const quote = (): PublishedQuote => ({
+  quoteDigest: "0x" + "dd".repeat(32),
+  makerQrlAccount: MAKER_Q,
+  asset: "ETH",
+  buyWeiPerUnit: BUY,
+  sellWeiPerUnit: SELL,
+  minAssetUnits: 10n ** 15n,
+  maxBuyAssetUnits: 10n ** 17n,
+  maxSellAssetUnits: 10n ** 17n,
+  orderLifetimeS: 480,
+  sponsoredPayout: true,
+  expiresAt: NOW + 90,
+});
+
+/** The user gives 0.01 ETH and receives its QRL value. */
+const UNITS = 10n ** 16n;
+const FROM = qrlOutForAssetIn(UNITS, BUY, 18) ?? 0n;
+
+const request = (): SwapRequestTerms => ({
+  makerQrlAccount: MAKER_Q,
+  quoteDigest: quote().quoteDigest,
+  direction: "qrl->eth",
+  asset: "ETH",
+  fromAmount: FROM,
+  toAmount: UNITS,
+  takerEthAccount: TAKER_ETH,
+  takerQrlAccount: TAKER_Q,
+  payout: "sponsored",
+  issuedAt: NOW,
+  expiresAt: NOW + 30,
+});
+
+const baseline = (): RequestPolicyInput => ({
+  request: request(),
+  facts: { digestRecomputes: true, orderIdSeen: false },
+  quote: quote(),
+  nowS: NOW,
+  limits: limits(),
+  counters: counters(),
+  funds: funds(),
+  requester: { payBalance: 10n ** 17n, payFeeBalance: 10n ** 17n },
+  cooldownAccounts: new Set<string>(),
+  inFlightAccounts: new Set<string>(),
+  sponsor: { enabled: true, qrlFeeWei: 2n * E18, ethFeeWei: 10n ** 15n },
+});
+
+function reasonOf(input: RequestPolicyInput): RefusalReason | "sign" {
+  const d = decideRequest(input);
+  return d.decision === "sign" ? "sign" : d.reason;
+}
+
+/** The same baseline with the user giving QRL and receiving the asset. */
+function buyingEth(): RequestPolicyInput {
+  const b = baseline();
+  return {
+    ...b,
+    request: {
+      ...b.request,
+      direction: "eth->qrl",
+      fromAmount: UNITS,
+      toAmount: qrlInForAssetOut(UNITS, SELL, 18) ?? 0n,
+    },
+    requester: { payBalance: 10n ** 21n, payFeeBalance: 10n ** 21n },
+  };
+}
+
+describe("decideRequest baseline", () => {
+  it("signs the exact economic fields of the request", () => {
+    const d = decideRequest(baseline());
+    assert.deepEqual(d, {
+      decision: "sign",
+      order: {
+        direction: "qrl->eth",
+        asset: "ETH",
+        fromAmount: FROM,
+        toAmount: UNITS,
+        allowedTakerEth: TAKER_ETH,
+        allowedTakerQrl: TAKER_Q,
+        issuedAt: NOW,
+        expiresAt: NOW + 480,
+        sponsored: true,
+      },
+    });
+  });
+
+  it("signs the other direction and a self payout without the marker", () => {
+    const input = buyingEth();
+    const d = decideRequest({
+      ...input,
+      request: { ...input.request, payout: "self" },
+      sponsor: { ...input.sponsor, enabled: false },
+    });
+    assert.equal(d.decision, "sign");
+    if (d.decision === "sign") {
+      assert.equal(d.order.sponsored, false);
+      assert.equal(d.order.direction, "eth->qrl");
+    }
+  });
+});
+
+/** Each case breaks the baseline in exactly one way. */
+const MUTATIONS: Record<
+  RefusalReason,
+  (b: RequestPolicyInput) => RequestPolicyInput
+> = {
+  "invalid-request": (b) => ({
+    ...b,
+    request: { ...b.request, fromAmount: -1n },
+  }),
+  "digest-mismatch": (b) => ({
+    ...b,
+    facts: { ...b.facts, digestRecomputes: false },
+  }),
+  "order-id-seen": (b) => ({
+    ...b,
+    facts: { ...b.facts, orderIdSeen: true },
+  }),
+  "request-window": (b) => ({
+    ...b,
+    request: { ...b.request, expiresAt: NOW + 31 },
+  }),
+  "request-too-old": (b) => ({
+    ...b,
+    request: { ...b.request, issuedAt: NOW - 61, expiresAt: NOW - 31 },
+  }),
+  "issued-at-skew": (b) => ({
+    ...b,
+    request: { ...b.request, issuedAt: NOW + 31, expiresAt: NOW + 61 },
+  }),
+  "quote-unknown": (b) => ({ ...b, quote: null }),
+  "maker-mismatch": (b) => ({
+    ...b,
+    request: { ...b.request, makerQrlAccount: "Q" + "9".repeat(64) },
+  }),
+  "quote-expired": (b) => ({
+    ...b,
+    quote: { ...quote(), expiresAt: NOW - 30 },
+  }),
+  "asset-unknown": (b) => ({
+    ...b,
+    request: { ...b.request, asset: "DOGE" },
+  }),
+  "asset-mismatch": (b) => ({
+    ...b,
+    request: { ...b.request, asset: "USDC" },
+  }),
+  "side-closed": (b) => ({ ...b, quote: { ...quote(), buyWeiPerUnit: 0n } }),
+  "outside-fit": (b) => ({
+    ...b,
+    request: { ...b.request, fromAmount: FROM + 1n },
+  }),
+  "outside-limits": (b) => ({
+    ...b,
+    request: {
+      ...b.request,
+      toAmount: 10n ** 15n - 1n,
+      fromAmount: qrlOutForAssetIn(10n ** 15n - 1n, BUY, 18) ?? 0n,
+    },
+  }),
+  "inflight-cap": (b) => ({
+    ...b,
+    counters: { ...b.counters, inflight: 2 },
+  }),
+  "unanswered-cap": (b) => ({
+    ...b,
+    limits: { ...b.limits, maxInflight: 8 },
+    counters: { ...b.counters, unanswered: 4 },
+  }),
+  "hour-budget": (b) => ({
+    ...b,
+    counters: {
+      ...b.counters,
+      hourUsedAssetUnits: b.limits.hourBudgetAssetUnits - UNITS + 1n,
+    },
+  }),
+  "day-budget": (b) => ({ ...b, counters: { ...b.counters, daySwaps: 40 } }),
+  "retained-rows": (b) => ({
+    ...b,
+    counters: { ...b.counters, retainedRows: 60 },
+  }),
+  "fee-reserve": (b) => ({
+    ...b,
+    funds: {
+      ...b.funds,
+      ethGas: { balanceWei: 10n ** 16n - 1n, reserveWei: 10n ** 16n },
+    },
+  }),
+  inventory: (b) => ({
+    ...b,
+    funds: {
+      ...b.funds,
+      qrl: {
+        ...b.funds.qrl,
+        reservedWei: 1_000n * E18 - 10n * E18 - FROM + 1n,
+      },
+    },
+  }),
+  "requester-read-failed": (b) => ({
+    ...b,
+    requester: { ...b.requester, payBalance: null },
+  }),
+  "requester-pay-balance": (b) => ({
+    ...b,
+    requester: { payBalance: UNITS - 1n, payFeeBalance: 10n ** 17n },
+  }),
+  "requester-fee-balance": (b) => ({
+    ...b,
+    // Native ETH pays and funds fees: nothing is left after paying.
+    requester: { payBalance: UNITS, payFeeBalance: UNITS },
+  }),
+  "taker-cooldown": (b) => ({
+    ...b,
+    cooldownAccounts: new Set([TAKER_Q.toLowerCase()]),
+  }),
+  "taker-in-flight": (b) => ({
+    ...b,
+    inFlightAccounts: new Set([TAKER_ETH.toLowerCase()]),
+  }),
+  "sponsor-off": (b) => ({
+    ...b,
+    sponsor: { ...b.sponsor, enabled: false },
+  }),
+  "sponsor-fee-reserve": (b) => ({
+    ...b,
+    sponsor: { ...b.sponsor, qrlFeeWei: 5n * E18 + 1n },
+  }),
+};
+
+describe("each refusal reason alone", () => {
+  it("has a mutation for every reason of the closed list", () => {
+    assert.deepEqual(
+      Object.keys(MUTATIONS).sort(),
+      [...REFUSAL_REASONS].sort(),
+    );
+  });
+
+  for (const reason of REFUSAL_REASONS) {
+    it(`refuses with ${reason}`, () => {
+      const mutate = MUTATIONS[reason];
+      assert.equal(reasonOf(mutate(baseline())), reason);
+    });
+  }
+
+  it("refuses a sponsored payout the quote did not declare", () => {
+    assert.equal(
+      reasonOf({
+        ...baseline(),
+        quote: { ...quote(), sponsoredPayout: false },
+      }),
+      "sponsor-off",
+    );
+  });
+
+  it("refuses a quote under another digest", () => {
+    assert.equal(
+      reasonOf({
+        ...baseline(),
+        quote: { ...quote(), quoteDigest: "0x" + "ee".repeat(32) },
+      }),
+      "quote-unknown",
+    );
+  });
+});
+
+describe("boundaries of the request checks", () => {
+  const at = (issuedAt: number): RequestPolicyInput => {
+    const b = baseline();
+    return {
+      ...b,
+      request: { ...b.request, issuedAt, expiresAt: issuedAt + 30 },
+    };
+  };
+
+  it("holds the issuance window at 30 s either side and 60 s of age", () => {
+    assert.equal(reasonOf(at(NOW - 30)), "sign");
+    assert.equal(reasonOf(at(NOW - 31)), "issued-at-skew");
+    assert.equal(reasonOf(at(NOW - 60)), "issued-at-skew");
+    assert.equal(reasonOf(at(NOW - 61)), "request-too-old");
+    assert.equal(reasonOf(at(NOW + 30)), "sign");
+    assert.equal(reasonOf(at(NOW + 31)), "issued-at-skew");
+  });
+
+  it("accepts a quote expired 29 s ago and refuses one expired 30 s ago", () => {
+    const withExpiry = (expiresAt: number): RequestPolicyInput => ({
+      ...baseline(),
+      quote: { ...quote(), expiresAt },
+    });
+    assert.equal(reasonOf(withExpiry(NOW + 1)), "sign");
+    assert.equal(reasonOf(withExpiry(NOW)), "sign");
+    assert.equal(reasonOf(withExpiry(NOW - 29)), "sign");
+    assert.equal(reasonOf(withExpiry(NOW - 30)), "quote-expired");
+  });
+
+  it("holds the size band at both edges of the quote", () => {
+    const sized = (units: bigint, max: bigint): RequestPolicyInput => ({
+      ...baseline(),
+      quote: { ...quote(), maxBuyAssetUnits: max },
+      requester: { payBalance: 10n ** 18n, payFeeBalance: 10n ** 18n },
+      request: {
+        ...request(),
+        toAmount: units,
+        fromAmount: qrlOutForAssetIn(units, BUY, 18) ?? 0n,
+      },
+    });
+    assert.equal(reasonOf(sized(10n ** 15n, 10n ** 17n)), "sign");
+    assert.equal(
+      reasonOf(sized(10n ** 15n - 1n, 10n ** 17n)),
+      "outside-limits",
+    );
+    assert.equal(reasonOf(sized(10n ** 17n, 10n ** 17n)), "sign");
+    assert.equal(
+      reasonOf(sized(10n ** 17n + 1n, 10n ** 17n)),
+      "outside-limits",
+    );
+  });
+});
+
+describe("hard caps", () => {
+  it("refuses a third swap in flight when the cap is 2", () => {
+    const withInflight = (n: number): RequestPolicyInput => ({
+      ...baseline(),
+      counters: { ...counters(), inflight: n },
+    });
+    assert.equal(reasonOf(withInflight(1)), "sign");
+    assert.equal(reasonOf(withInflight(2)), "inflight-cap");
+  });
+
+  it("counts unanswered orders against the in-flight cap", () => {
+    assert.equal(
+      reasonOf({
+        ...baseline(),
+        counters: { ...counters(), inflight: 1, unanswered: 1 },
+      }),
+      "inflight-cap",
+    );
+  });
+
+  it("refuses a fifth unanswered order when the cap is 4", () => {
+    const wide = (unanswered: number): RequestPolicyInput => ({
+      ...baseline(),
+      limits: { ...limits(), maxInflight: 8 },
+      counters: { ...counters(), unanswered },
+    });
+    assert.equal(reasonOf(wide(3)), "sign");
+    assert.equal(reasonOf(wide(4)), "unanswered-cap");
+  });
+
+  it("keeps the two caps in one function", () => {
+    assert.equal(
+      capsIssue(
+        { maxInflight: 2, maxUnanswered: 4 },
+        { inflight: 0, unanswered: 0 },
+      ),
+      null,
+    );
+    assert.equal(
+      capsIssue(
+        { maxInflight: 2, maxUnanswered: 4 },
+        { inflight: 2, unanswered: 0 },
+      ),
+      "inflight-cap",
+    );
+    assert.equal(
+      capsIssue(
+        { maxInflight: 9, maxUnanswered: 4 },
+        { inflight: 0, unanswered: 4 },
+      ),
+      "unanswered-cap",
+    );
+  });
+});
+
+describe("budgets", () => {
+  it("holds the per-hour budget to the unit", () => {
+    const used = (hourUsedAssetUnits: bigint): RequestPolicyInput => ({
+      ...baseline(),
+      counters: { ...counters(), hourUsedAssetUnits },
+    });
+    const budget = limits().hourBudgetAssetUnits;
+    assert.equal(reasonOf(used(budget - UNITS)), "sign");
+    assert.equal(reasonOf(used(budget - UNITS + 1n)), "hour-budget");
+  });
+
+  it("holds the per-day count and the retained-row budget", () => {
+    const day = (daySwaps: number): RequestPolicyInput => ({
+      ...baseline(),
+      counters: { ...counters(), daySwaps },
+    });
+    assert.equal(reasonOf(day(39)), "sign");
+    assert.equal(reasonOf(day(40)), "day-budget");
+    const rows = (retainedRows: number): RequestPolicyInput => ({
+      ...baseline(),
+      counters: { ...counters(), retainedRows },
+    });
+    assert.equal(reasonOf(rows(59)), "sign");
+    assert.equal(reasonOf(rows(60)), "retained-rows");
+  });
+});
+
+describe("inventory with reservations", () => {
+  const qrlReserved = (reservedWei: bigint): RequestPolicyInput => ({
+    ...baseline(),
+    funds: { ...funds(), qrl: { ...funds().qrl, reservedWei } },
+  });
+
+  it("takes the fee reserve, the floor and the reservations off the QRL balance", () => {
+    const exact = 1_000n * E18 - 5n * E18 - 5n * E18 - FROM;
+    assert.equal(reasonOf(qrlReserved(exact)), "sign");
+    assert.equal(reasonOf(qrlReserved(exact + 1n)), "inventory");
+  });
+
+  it("takes the gas reserve off the balance of the native coin", () => {
+    const base = buyingEth();
+    const withAsset = (reserved: bigint): RequestPolicyInput => ({
+      ...base,
+      funds: { ...base.funds, asset: { ...base.funds.asset, reserved } },
+    });
+    // balance 2e18 - gas reserve 1e16 - floor 5e16 = 1.94e18 before reservations
+    const exact = 2n * E18 - 10n ** 16n - 5n * 10n ** 16n - UNITS;
+    assert.equal(reasonOf(withAsset(exact)), "sign");
+    assert.equal(reasonOf(withAsset(exact + 1n)), "inventory");
+  });
+
+  it("leaves the gas reserve alone for a token and checks the gas balance apart", () => {
+    const b = buyingEth();
+    const units = 5_000_000n; // 5 USDC
+    const sell = 2_020_000_000_000_000_000n;
+    const usdc: RequestPolicyInput = {
+      ...b,
+      quote: {
+        ...quote(),
+        asset: "USDC",
+        buyWeiPerUnit: 1_980_000_000_000_000_000n,
+        sellWeiPerUnit: sell,
+        minAssetUnits: 1_000_000n,
+        maxBuyAssetUnits: 200_000_000n,
+        maxSellAssetUnits: 200_000_000n,
+      },
+      request: {
+        ...b.request,
+        asset: "USDC",
+        fromAmount: units,
+        toAmount: qrlInForAssetOut(units, sell, 6) ?? 0n,
+      },
+      funds: {
+        ...b.funds,
+        asset: { balance: 55_000_000n, floor: 50_000_000n, reserved: 0n },
+        ethGas: { balanceWei: 2n * E18, reserveWei: E18 },
+      },
+      limits: {
+        ...b.limits,
+        perOrderMaxAssetUnits: 200_000_000n,
+        perOrderMinAssetUnits: 1_000_000n,
+        hourBudgetAssetUnits: 600_000_000n,
+      },
+    };
+    assert.equal(reasonOf(usdc), "sign");
+    assert.equal(
+      reasonOf({
+        ...usdc,
+        funds: {
+          ...usdc.funds,
+          asset: { ...usdc.funds.asset, floor: 50_000_001n },
+        },
+      }),
+      "inventory",
+    );
+    assert.equal(
+      reasonOf({
+        ...usdc,
+        funds: { ...usdc.funds, ethGas: { balanceWei: 1n, reserveWei: E18 } },
+      }),
+      "fee-reserve",
+    );
+  });
+});
+
+describe("the requester", () => {
+  it("needs a fee balance beyond the payment when the pay coin pays fees", () => {
+    const b = baseline();
+    const pays = (payBalance: bigint, payFeeBalance: bigint) =>
+      reasonOf({ ...b, requester: { payBalance, payFeeBalance } });
+    assert.equal(pays(UNITS + 1n, UNITS + 1n), "sign");
+    assert.equal(pays(UNITS, UNITS), "requester-fee-balance");
+  });
+
+  it("needs a nonzero ETH balance when a token pays", () => {
+    const b = baseline();
+    const sell = 2_020_000_000_000_000_000n;
+    const units = 5_000_000n;
+    const usdc: RequestPolicyInput = {
+      ...b,
+      quote: {
+        ...quote(),
+        asset: "USDC",
+        buyWeiPerUnit: 1_980_000_000_000_000_000n,
+        sellWeiPerUnit: sell,
+        minAssetUnits: 1_000_000n,
+        maxBuyAssetUnits: 200_000_000n,
+      },
+      request: {
+        ...b.request,
+        asset: "USDC",
+        toAmount: units,
+        fromAmount:
+          qrlOutForAssetIn(units, 1_980_000_000_000_000_000n, 6) ?? 0n,
+      },
+      limits: {
+        ...b.limits,
+        perOrderMaxAssetUnits: 200_000_000n,
+        perOrderMinAssetUnits: 1_000_000n,
+        hourBudgetAssetUnits: 600_000_000n,
+      },
+    };
+    assert.equal(
+      reasonOf({
+        ...usdc,
+        requester: { payBalance: units, payFeeBalance: 1n },
+      }),
+      "sign",
+    );
+    assert.equal(
+      reasonOf({
+        ...usdc,
+        requester: { payBalance: units, payFeeBalance: 0n },
+      }),
+      "requester-fee-balance",
+    );
+    assert.equal(
+      reasonOf({
+        ...usdc,
+        requester: { payBalance: units - 1n, payFeeBalance: 1n },
+      }),
+      "requester-pay-balance",
+    );
+  });
+
+  it("matches taker accounts without regard to case, either account", () => {
+    const b = baseline();
+    const mixed = { ...b.request, takerEthAccount: "0x" + "AB".repeat(20) };
+    assert.equal(
+      reasonOf({
+        ...b,
+        request: mixed,
+        cooldownAccounts: new Set([TAKER_ETH.toLowerCase()]),
+      }),
+      "taker-cooldown",
+    );
+    assert.equal(
+      reasonOf({
+        ...b,
+        inFlightAccounts: new Set([TAKER_Q.toLowerCase()]),
+      }),
+      "taker-in-flight",
+    );
+    assert.equal(
+      reasonOf({
+        ...b,
+        cooldownAccounts: new Set(["0x" + "cd".repeat(20)]),
+      }),
+      "sign",
+    );
+  });
+});
+
+describe("sponsoring", () => {
+  it("covers every sponsored order already live on the lock network", () => {
+    const b = baseline();
+    // QRL network: reserve 5e18, fee 2e18 each: two orders fit, three do not.
+    const live = (sponsoredLive: number): RequestPolicyInput => ({
+      ...b,
+      counters: { ...b.counters, sponsoredLive },
+    });
+    assert.equal(reasonOf(live(1)), "sign");
+    assert.equal(reasonOf(live(2)), "sponsor-fee-reserve");
+  });
+
+  it("reads the ETH network for an order that locks ETH", () => {
+    const b = buyingEth();
+    assert.equal(reasonOf(b), "sign");
+    assert.equal(
+      reasonOf({ ...b, sponsor: { ...b.sponsor, ethFeeWei: 10n ** 16n + 1n } }),
+      "sponsor-fee-reserve",
+    );
+  });
+
+  it("does not ask for sponsoring on a self payout", () => {
+    const b = baseline();
+    assert.equal(
+      reasonOf({
+        ...b,
+        request: { ...b.request, payout: "self" },
+        sponsor: { ...b.sponsor, enabled: false },
+        quote: { ...quote(), sponsoredPayout: false },
+      }),
+      "sign",
+    );
+  });
+});
+
+describe("live maxima", () => {
+  const prices = { buyWeiPerUnit: BUY, sellWeiPerUnit: SELL };
+  const maxima = (c: LiveCounters, f: MakerFunds, l = limits()) =>
+    computeLiveMaxima({
+      asset: "ETH",
+      prices,
+      limits: l,
+      counters: c,
+      funds: f,
+    });
+
+  it("starts at the per-order cap", () => {
+    assert.deepEqual(maxima(counters(), funds()), {
+      maxBuyAssetUnits: 10n ** 17n,
+      maxSellAssetUnits: 10n ** 17n,
+    });
+  });
+
+  it("shrinks to what is left of the hour budget", () => {
+    const m = maxima(
+      { ...counters(), hourUsedAssetUnits: 3n * 10n ** 17n - 4n * 10n ** 16n },
+      funds(),
+    );
+    assert.equal(m.maxBuyAssetUnits, 4n * 10n ** 16n);
+    assert.equal(m.maxSellAssetUnits, 4n * 10n ** 16n);
+  });
+
+  it("shrinks to the inventory of the side the maker pays from", () => {
+    const f = funds();
+    const m = maxima(counters(), {
+      ...f,
+      qrl: { ...f.qrl, reservedWei: 1_000n * E18 - 10n * E18 - 20n * E18 },
+      asset: {
+        ...f.asset,
+        reserved: 2n * E18 - 10n ** 16n - 5n * 10n ** 16n - 10n ** 16n,
+      },
+    });
+    // 20 QRL at 1683 QRL per ETH is 0.0118... ETH, rounded down.
+    assert.equal(m.maxBuyAssetUnits, (20n * E18 * E18) / BUY);
+    assert.equal(m.maxSellAssetUnits, 10n ** 16n);
+  });
+
+  it("is 0 on a closed side and for an unknown asset", () => {
+    assert.deepEqual(
+      computeLiveMaxima({
+        asset: "ETH",
+        prices: { buyWeiPerUnit: 0n, sellWeiPerUnit: SELL },
+        limits: limits(),
+        counters: counters(),
+        funds: funds(),
+      }),
+      { maxBuyAssetUnits: 0n, maxSellAssetUnits: 10n ** 17n },
+    );
+    assert.deepEqual(
+      computeLiveMaxima({
+        asset: "DOGE",
+        prices,
+        limits: limits(),
+        counters: counters(),
+        funds: funds(),
+      }),
+      { maxBuyAssetUnits: 0n, maxSellAssetUnits: 0n },
+    );
+  });
+});
+
+/** Deterministic generator: bigint below `bound`. */
+function makeRng(seed: bigint): (bound: bigint) => bigint {
+  let state = seed;
+  return (bound) => {
+    state = (state * 6364136223846793005n + 1442695040888963407n) % 2n ** 64n;
+    const hi = state;
+    state = (state * 6364136223846793005n + 1442695040888963407n) % 2n ** 64n;
+    return (((hi >> 20n) << 44n) | (state >> 20n)) % bound;
+  };
+}
+
+describe("the published maxima and the policy agree", () => {
+  it("signs a request at each published maximum and refuses one unit more where the policy binds", () => {
+    const rng = makeRng(42n);
+    let signedBuy = 0;
+    let signedSell = 0;
+    let refusedPast = 0;
+    for (let i = 0; i < 400; i += 1) {
+      const l: RequestLimits = {
+        ...limits(),
+        perOrderMaxAssetUnits: 10n ** 15n + rng(10n ** 17n),
+        hourBudgetAssetUnits: 10n ** 15n + rng(4n * 10n ** 17n),
+      };
+      const c: LiveCounters = {
+        ...counters(),
+        hourUsedAssetUnits: rng(l.hourBudgetAssetUnits / 2n + 1n),
+      };
+      const f = funds();
+      const fs: MakerFunds = {
+        ...f,
+        qrl: { ...f.qrl, reservedWei: rng(1_000n * E18 - 9n * E18) },
+        asset: { ...f.asset, reserved: rng(2n * E18 - 6n * 10n ** 16n) },
+      };
+      const built = buildQuoteTerms({
+        asset: "ETH",
+        nowS: NOW,
+        mid: { milli: 1_700_000n, atS: null },
+        maxMidAgeS: 600,
+        spreadBps: 100n,
+        limits: l,
+        counters: c,
+        funds: fs,
+      });
+      if (built === null) continue;
+      const q: PublishedQuote = {
+        ...quote(),
+        ...built,
+      };
+      const base: RequestPolicyInput = {
+        ...baseline(),
+        limits: l,
+        counters: c,
+        funds: fs,
+        quote: q,
+        requester: { payBalance: 10n ** 24n, payFeeBalance: 10n ** 24n },
+      };
+      if (built.maxBuyAssetUnits > 0n) {
+        const units = built.maxBuyAssetUnits;
+        const d = decideRequest({
+          ...base,
+          request: {
+            ...base.request,
+            direction: "qrl->eth",
+            toAmount: units,
+            fromAmount: qrlOutForAssetIn(units, built.buyWeiPerUnit, 18) ?? 0n,
+          },
+        });
+        assert.equal(d.decision, "sign");
+        signedBuy += 1;
+      }
+      if (built.maxSellAssetUnits > 0n) {
+        const units = built.maxSellAssetUnits;
+        const toAmount =
+          qrlInForAssetOut(units, built.sellWeiPerUnit, 18) ?? 0n;
+        const at = (n: bigint, quoteMax: bigint): RequestDecision2 =>
+          decideRequest({
+            ...base,
+            quote: { ...q, maxSellAssetUnits: quoteMax },
+            request: {
+              ...base.request,
+              direction: "eth->qrl",
+              fromAmount: n,
+              toAmount:
+                qrlInForAssetOut(n, built.sellWeiPerUnit, 18) ?? toAmount,
+            },
+          });
+        assert.equal(at(units, units).decision, "sign");
+        signedSell += 1;
+        if (units < l.perOrderMaxAssetUnits) {
+          const past = at(units + 1n, units + 1n);
+          assert.equal(past.decision, "refuse");
+          refusedPast += 1;
+        }
+      }
+    }
+    assert.ok(signedBuy > 50 && signedSell > 50 && refusedPast > 20);
+  });
+});
+
+type RequestDecision2 = ReturnType<typeof decideRequest>;
+
+describe("idle capital", () => {
+  it("never exceeds the per-order cap times the in-flight cap", () => {
+    for (const maxInflight of [1, 2, 3, 4]) {
+      const rng = makeRng(BigInt(maxInflight) * 7919n);
+      const l: RequestLimits = {
+        ...limits(),
+        maxInflight,
+        maxUnanswered: 4,
+        hourBudgetAssetUnits: 10n ** 30n,
+        dayMaxSwaps: 1_000_000,
+        maxRetainedRows: 1_000_000,
+      };
+      const open: OrderToSign[] = []; // unanswered orders
+      const filled: OrderToSign[] = []; // swaps in flight
+      let peak = 0n;
+      let signed = 0;
+      for (let step = 0; step < 3_000; step += 1) {
+        const c: LiveCounters = {
+          ...counters(),
+          inflight: filled.length,
+          unanswered: open.length,
+        };
+        const q = quote();
+        const buy = rng(2n) === 0n;
+        const units =
+          q.minAssetUnits + rng(q.maxBuyAssetUnits - q.minAssetUnits + 1n);
+        const r: SwapRequestTerms = buy
+          ? {
+              ...request(),
+              direction: "qrl->eth",
+              toAmount: units,
+              fromAmount: qrlOutForAssetIn(units, BUY, 18) ?? 0n,
+            }
+          : {
+              ...request(),
+              direction: "eth->qrl",
+              fromAmount: units,
+              toAmount: qrlInForAssetOut(units, SELL, 18) ?? 0n,
+            };
+        const d = decideRequest({
+          ...baseline(),
+          request: r,
+          limits: l,
+          counters: c,
+          requester: { payBalance: 10n ** 24n, payFeeBalance: 10n ** 24n },
+        });
+        if (d.decision === "sign") {
+          open.push(d.order);
+          signed += 1;
+        }
+        // A random event: an order fills, a swap finishes, an order expires.
+        const event = rng(4n);
+        if (event === 0n && open.length > 0) {
+          const [o] = open.splice(Number(rng(BigInt(open.length))), 1);
+          if (o !== undefined) filled.push(o);
+        } else if (event === 1n && filled.length > 0) {
+          filled.splice(Number(rng(BigInt(filled.length))), 1);
+        } else if (event === 2n && open.length > 0) {
+          open.splice(Number(rng(BigInt(open.length))), 1);
+        }
+        const idle = [...open, ...filled].reduce(
+          (sum, o) => sum + committedAssetUnits(o),
+          0n,
+        );
+        if (idle > peak) peak = idle;
+        assert.ok(idle <= l.perOrderMaxAssetUnits * BigInt(maxInflight));
+        assert.ok(open.length <= l.maxUnanswered);
+        assert.ok(filled.length + open.length <= maxInflight);
+      }
+      assert.ok(signed > 100);
+      assert.ok(peak > 0n);
+    }
+  });
+});
+
+describe("buildQuoteTerms", () => {
+  const build = (over: Partial<Parameters<typeof buildQuoteTerms>[0]> = {}) =>
+    buildQuoteTerms({
+      asset: "ETH",
+      nowS: NOW,
+      mid: { milli: 1_700_000n, atS: NOW - 5 },
+      maxMidAgeS: 600,
+      spreadBps: 100n,
+      limits: limits(),
+      counters: counters(),
+      funds: funds(),
+      ...over,
+    });
+
+  it("quotes both sides from a fresh mid with the live limits", () => {
+    assert.deepEqual(build(), {
+      asset: "ETH",
+      buyWeiPerUnit: BUY,
+      sellWeiPerUnit: SELL,
+      minAssetUnits: 10n ** 15n,
+      maxBuyAssetUnits: 10n ** 17n,
+      maxSellAssetUnits: 10n ** 17n,
+    });
+  });
+
+  it("quotes a 6-decimal asset at its own protocol minimum", () => {
+    const l = { ...limits(), perOrderMinAssetUnits: 1n };
+    const built = build({
+      asset: "USDC",
+      mid: { milli: 2_000n, atS: null },
+      limits: {
+        ...l,
+        perOrderMaxAssetUnits: 200_000_000n,
+        hourBudgetAssetUnits: 600_000_000n,
+      },
+      funds: {
+        ...funds(),
+        asset: { balance: 1_000_000_000n, floor: 5_000_000n, reserved: 0n },
+      },
+    });
+    assert.notEqual(built, null);
+    assert.equal(built?.minAssetUnits, 1_000_000n);
+    assert.equal(built?.buyWeiPerUnit, 1_980_000_000_000_000_000n);
+    assert.equal(built?.sellWeiPerUnit, 2_020_000_000_000_000_000n);
+    assert.equal(built?.maxSellAssetUnits, 200_000_000n);
+  });
+
+  it("publishes nothing without a mid, with an unknown asset or a bad spread", () => {
+    assert.equal(build({ mid: null }), null);
+    assert.equal(build({ asset: "DOGE" }), null);
+    assert.equal(build({ spreadBps: 0n }), null);
+  });
+
+  it("holds the mid age bound with the feed on", () => {
+    assert.notEqual(
+      build({ mid: { milli: 1_700_000n, atS: NOW - 600 } }),
+      null,
+    );
+    assert.equal(build({ mid: { milli: 1_700_000n, atS: NOW - 601 } }), null);
+  });
+
+  it("counts a pinned mid as fresh with the feed off", () => {
+    assert.notEqual(
+      build({ nowS: NOW + 10_000_000, mid: { milli: 1_700_000n, atS: null } }),
+      null,
+    );
+  });
+
+  it("closes the buy side when the QRL inventory cannot fund the smallest order", () => {
+    const f = funds();
+    const built = build({
+      funds: {
+        ...f,
+        qrl: { ...f.qrl, reservedWei: 1_000n * E18 - 10n * E18 - 1n * E18 },
+      },
+    });
+    assert.notEqual(built, null);
+    assert.equal(built?.buyWeiPerUnit, 0n);
+    assert.equal(built?.maxBuyAssetUnits, 0n);
+    assert.equal(built?.sellWeiPerUnit, SELL);
+  });
+
+  it("closes the sell side when the asset inventory is under the floor", () => {
+    const f = funds();
+    const built = build({
+      funds: { ...f, asset: { ...f.asset, balance: f.asset.floor } },
+    });
+    assert.notEqual(built, null);
+    assert.equal(built?.sellWeiPerUnit, 0n);
+    assert.equal(built?.maxSellAssetUnits, 0n);
+    assert.equal(built?.buyWeiPerUnit, BUY);
+  });
+
+  it("publishes nothing when both sides are closed", () => {
+    const f = funds();
+    assert.equal(
+      build({
+        funds: {
+          ...f,
+          qrl: { ...f.qrl, balanceWei: 0n },
+          asset: { ...f.asset, balance: 0n },
+        },
+      }),
+      null,
+    );
+    assert.equal(
+      build({
+        counters: { ...counters(), hourUsedAssetUnits: 3n * 10n ** 17n },
+      }),
+      null,
+    );
+  });
+
+  it("closes the whole quote at a cap, a budget or a broken fee reserve", () => {
+    assert.equal(build({ counters: { ...counters(), inflight: 2 } }), null);
+    assert.equal(build({ counters: { ...counters(), daySwaps: 40 } }), null);
+    assert.equal(
+      build({ counters: { ...counters(), retainedRows: 60 } }),
+      null,
+    );
+    const f = funds();
+    assert.equal(
+      build({
+        funds: { ...f, ethGas: { balanceWei: 0n, reserveWei: 10n ** 16n } },
+      }),
+      null,
+    );
+  });
+});
