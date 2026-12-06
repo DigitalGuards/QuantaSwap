@@ -344,7 +344,7 @@ void describe("boundaries of the request checks", () => {
     assert.equal(reasonOf(at(NOW + 31)), "issued-at-skew");
   });
 
-  void it("derives the order's expiry from the request's issuedAt, not from now", () => {
+  void it("derives the order's expiry from the request's issuedAt with now set apart from it", () => {
     const d = decideRequest(at(NOW - 20));
     assert.equal(d.decision, "sign");
     assert.equal(d.order.issuedAt, NOW - 20);
