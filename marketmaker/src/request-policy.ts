@@ -14,6 +14,7 @@ import { ASSETS, isAssetSymbol, type AssetSymbol } from "./assets.js";
 import type { Direction } from "./policy.js";
 import {
   assetUnitsOf,
+  ceilDiv,
   fitsQuote,
   midIsFresh,
   quotePricesFromMid,
@@ -106,8 +107,10 @@ export interface LiveCounters {
   daySwaps: number;
   /** Retained rows now. */
   retainedRows: number;
-  /** Live orders that carry the sponsor marker. */
-  sponsoredLive: number;
+  /** Live sponsored orders that lock QRL ("qrl->eth"). */
+  sponsoredLiveQrl: number;
+  /** Live sponsored orders that lock ETH or a token ("eth->qrl"). */
+  sponsoredLiveEth: number;
 }
 
 /** What the maker holds. Reservations cover its live and unlocked orders. */
@@ -148,6 +151,7 @@ export const REFUSAL_REASONS = [
   "order-id-seen",
   "malformed",
   "invalid-counters",
+  "invalid-limits",
   "request-expired",
   "issued-at-skew",
   "quote-unknown",
@@ -269,7 +273,8 @@ export function countersValid(c: LiveCounters): boolean {
     isCount(c.unanswered) &&
     isCount(c.daySwaps) &&
     isCount(c.retainedRows) &&
-    isCount(c.sponsoredLive) &&
+    isCount(c.sponsoredLiveQrl) &&
+    isCount(c.sponsoredLiveEth) &&
     c.hourUsedAssetUnits >= 0n
   );
 }
@@ -286,26 +291,84 @@ export function capsIssue(
   return null;
 }
 
+const isPositiveInt = (n: number): boolean => Number.isSafeInteger(n) && n > 0;
+const isPositiveBig = (n: bigint): boolean => typeof n === "bigint" && n > 0n;
+
+/** Limits that are no positive safe integers or bigints refuse (fail
+ *  closed): a NaN or missing limit would pass every comparison. */
+export function limitsValid(l: RequestLimits): boolean {
+  return (
+    isPositiveInt(l.maxInflight) &&
+    isPositiveInt(l.maxUnanswered) &&
+    isPositiveInt(l.dayMaxSwaps) &&
+    isPositiveInt(l.maxRetainedRows) &&
+    isPositiveBig(l.perOrderMaxAssetUnits) &&
+    isPositiveBig(l.perOrderMinAssetUnits) &&
+    isPositiveBig(l.hourBudgetAssetUnits)
+  );
+}
+
+export type FillDeclineReason =
+  | "invalid-input"
+  | "inflight-cap"
+  | "order-life-short"
+  | "hour-budget"
+  | "day-budget";
+
 export type FillDecision =
-  | { decision: "select" }
-  | { decision: "decline"; reason: "inflight-cap" | "order-life-short" };
+  { decision: "select" } | { decision: "decline"; reason: FillDeclineReason };
 
 /** The fill gate: a proposal is selected only while swaps in flight are
- *  under the cap and the order has at least 300 s of life left. Otherwise the
- *  proposal is declined and the order cancelled. Funds move only after a
- *  fill, so swaps in flight never exceed the cap and idle capital stays
- *  within the per-order cap times the cap, whatever the unanswered count. A
- *  count that is no non-negative safe integer declines. */
+ *  under the cap, the order has at least 300 s of life left, and the fill
+ *  keeps the hour and day budgets (several unanswered orders can each have
+ *  passed the budget check at signing). Otherwise the proposal is declined
+ *  and the order cancelled. Funds move only after a fill, so swaps in
+ *  flight never exceed the cap and idle capital stays within the per-order
+ *  cap times the cap, whatever the unanswered count. Any input that is no
+ *  safe integer (or positive limit) declines. */
 export function decideFillSelection(args: {
   inflight: number;
   maxInflight: number;
   orderExpiresAt: number;
   nowS: number;
+  /** Asset units of the order that would fill. */
+  orderAssetUnits: bigint;
+  /** Asset units of FILLED orders in the rolling hour, and filled swaps
+   *  today, before this fill. */
+  hourUsedAssetUnits: bigint;
+  daySwaps: number;
+  hourBudgetAssetUnits: bigint;
+  dayMaxSwaps: number;
 }): FillDecision {
-  if (!isCount(args.inflight) || args.inflight >= args.maxInflight)
+  const invalid: FillDecision = {
+    decision: "decline",
+    reason: "invalid-input",
+  };
+  if (
+    !isCount(args.inflight) ||
+    !isPositiveInt(args.maxInflight) ||
+    !Number.isSafeInteger(args.orderExpiresAt) ||
+    !Number.isSafeInteger(args.nowS) ||
+    !isCount(args.daySwaps) ||
+    !isPositiveInt(args.dayMaxSwaps) ||
+    !isPositiveBig(args.hourBudgetAssetUnits) ||
+    typeof args.orderAssetUnits !== "bigint" ||
+    args.orderAssetUnits < 0n ||
+    typeof args.hourUsedAssetUnits !== "bigint" ||
+    args.hourUsedAssetUnits < 0n
+  )
+    return invalid;
+  if (args.inflight >= args.maxInflight)
     return { decision: "decline", reason: "inflight-cap" };
   if (args.orderExpiresAt - args.nowS < MIN_ORDER_LIFE_AT_FILL_S)
     return { decision: "decline", reason: "order-life-short" };
+  if (
+    args.hourUsedAssetUnits + args.orderAssetUnits >
+    args.hourBudgetAssetUnits
+  )
+    return { decision: "decline", reason: "hour-budget" };
+  if (args.daySwaps >= args.dayMaxSwaps)
+    return { decision: "decline", reason: "day-budget" };
   return { decision: "select" };
 }
 
@@ -315,6 +378,7 @@ export function capacityIssue(
   counters: LiveCounters,
   funds: MakerFunds,
 ): RefusalReason | null {
+  if (!limitsValid(limits)) return "invalid-limits";
   if (!countersValid(counters)) return "invalid-counters";
   const caps = capsIssue(limits, counters);
   if (caps !== null) return caps;
@@ -352,21 +416,42 @@ export function computeLiveMaxima(args: {
     hourRemaining(args.limits, args.counters),
   );
   const { buyWeiPerUnit, sellWeiPerUnit } = args.prices;
+  const scale = unitScale(info.decimals);
+  const assetCap = minBig(base, ASSET_MAX_BASE_UNITS[info.symbol]);
+  // The QRL side of an order lies inside the protocol's bounds: the largest
+  // size whose QRL amount stays at most the QRL maximum (floor at the buy
+  // price, ceiling at the sell price).
+  const buyQrlCap =
+    buyWeiPerUnit === 0n
+      ? 0n
+      : ((QRL_AMOUNT_BOUNDS.max + 1n) * scale - 1n) / buyWeiPerUnit;
+  const sellQrlCap =
+    sellWeiPerUnit === 0n
+      ? 0n
+      : (QRL_AMOUNT_BOUNDS.max * scale) / sellWeiPerUnit;
   const byQrl =
     buyWeiPerUnit === 0n
       ? 0n
       : (qrlAvailable(args.funds) * unitScale(info.decimals)) / buyWeiPerUnit;
   return {
-    maxBuyAssetUnits: buyWeiPerUnit === 0n ? 0n : minBig(base, byQrl),
+    maxBuyAssetUnits:
+      buyWeiPerUnit === 0n ? 0n : minBig(minBig(assetCap, byQrl), buyQrlCap),
     maxSellAssetUnits:
       sellWeiPerUnit === 0n
         ? 0n
-        : minBig(base, assetAvailable(args.asset, args.funds)),
+        : minBig(
+            minBig(assetCap, assetAvailable(args.asset, args.funds)),
+            sellQrlCap,
+          ),
   };
 }
 
 function minBig(a: bigint, b: bigint): bigint {
   return a < b ? a : b;
+}
+
+function maxBig(a: bigint, b: bigint): bigint {
+  return a > b ? a : b;
 }
 
 /** The terms of the quote to publish for one asset, or null when both sides
@@ -402,10 +487,27 @@ export function buildQuoteTerms(args: {
     spreadBps: args.spreadBps,
   });
   if (prices === null) return null;
-  const minAssetUnits =
+  const baseMin =
     args.limits.perOrderMinAssetUnits > info.minBaseUnits
       ? args.limits.perOrderMinAssetUnits
       : info.minBaseUnits;
+  const scale = unitScale(info.decimals);
+  // Smallest size whose QRL amount reaches the protocol minimum: the floor of
+  // the buy conversion, the ceiling of the sell conversion.
+  const buyQrlMin =
+    prices.buyWeiPerUnit === 0n
+      ? 0n
+      : ceilDiv(QRL_AMOUNT_BOUNDS.min * scale, prices.buyWeiPerUnit);
+  const sellQrlMin =
+    prices.sellWeiPerUnit === 0n
+      ? 0n
+      : ((QRL_AMOUNT_BOUNDS.min - 1n) * scale) / prices.sellWeiPerUnit + 1n;
+  const minFor = (buy: boolean, sell: boolean): bigint => {
+    let m = baseMin;
+    if (buy && prices.buyWeiPerUnit > 0n) m = maxBig(m, buyQrlMin);
+    if (sell && prices.sellWeiPerUnit > 0n) m = maxBig(m, sellQrlMin);
+    return m;
+  };
   const maxima = computeLiveMaxima({
     asset: args.asset,
     prices,
@@ -413,10 +515,18 @@ export function buildQuoteTerms(args: {
     counters: args.counters,
     funds: args.funds,
   });
-  const buyOpen =
-    prices.buyWeiPerUnit > 0n && maxima.maxBuyAssetUnits >= minAssetUnits;
-  const sellOpen =
-    prices.sellWeiPerUnit > 0n && maxima.maxSellAssetUnits >= minAssetUnits;
+  const opens = (min: bigint): { buyOpen: boolean; sellOpen: boolean } => ({
+    buyOpen: prices.buyWeiPerUnit > 0n && maxima.maxBuyAssetUnits >= min,
+    sellOpen: prices.sellWeiPerUnit > 0n && maxima.maxSellAssetUnits >= min,
+  });
+  // One published minimum serves both sides: raise it for every priced side,
+  // then drop a side that cannot reach it and settle on the sides left.
+  let minAssetUnits = minFor(true, true);
+  let { buyOpen, sellOpen } = opens(minAssetUnits);
+  if (buyOpen !== sellOpen) {
+    minAssetUnits = minFor(buyOpen, sellOpen);
+    ({ buyOpen, sellOpen } = opens(minAssetUnits));
+  }
   if (!buyOpen && !sellOpen) return null;
   return {
     asset: args.asset,
@@ -435,6 +545,7 @@ export function sponsorFeeReserveCovers(args: {
   direction: Direction;
   funds: MakerFunds;
   sponsor: Pick<SponsorSettings, "qrlFeeWei" | "ethFeeWei">;
+  /** Live sponsored orders that lock on the same network as this one. */
   sponsoredLive: number;
 }): boolean {
   const qrlNetwork = args.direction === "qrl->eth";
@@ -458,6 +569,8 @@ export const committedAssetUnits = (order: OrderToSign): bigint =>
 export function decideRequest(x: RequestPolicyInput): RequestDecision {
   const r = x.request;
   const { nowS } = x;
+  if (!Number.isSafeInteger(nowS) || !limitsValid(x.limits))
+    return refuse("invalid-limits");
 
   // Point 1: the request itself.
   if (
@@ -479,8 +592,14 @@ export function decideRequest(x: RequestPolicyInput): RequestDecision {
   // Point 2: the quote it names, and its fit and limits.
   const quote = x.quote;
   if (quote?.quoteDigest !== r.quoteDigest) return refuse("quote-unknown");
-  if (quote.makerQrlAccount !== r.makerQrlAccount)
+  if (accountKey(quote.makerQrlAccount) !== accountKey(r.makerQrlAccount))
     return refuse("maker-mismatch");
+  if (
+    !Number.isSafeInteger(quote.expiresAt) ||
+    !Number.isSafeInteger(quote.orderLifetimeS) ||
+    quote.orderLifetimeS <= 0
+  )
+    return refuse("quote-unknown");
   if (nowS - quote.expiresAt >= QUOTE_GRACE_S) return refuse("quote-expired");
   if (!isAssetSymbol(r.asset)) return refuse("asset-unknown");
   if (r.asset !== quote.asset) return refuse("asset-mismatch");
@@ -548,7 +667,10 @@ export function decideRequest(x: RequestPolicyInput): RequestDecision {
         direction: r.direction,
         funds: x.funds,
         sponsor: x.sponsor,
-        sponsoredLive: x.counters.sponsoredLive,
+        sponsoredLive:
+          r.direction === "qrl->eth"
+            ? x.counters.sponsoredLiveQrl
+            : x.counters.sponsoredLiveEth,
       })
     )
       return refuse("sponsor-fee-reserve");
