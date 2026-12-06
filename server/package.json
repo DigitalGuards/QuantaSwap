@@ -41,6 +41,7 @@
   },
   "overrides": {
     "ip-address": "10.7.4",
+    "ws": "8.23.1",
     "@theqrl/mldsa87": "$@theqrl/mldsa87",
     "@theqrl/wallet.js": "6.3.0",
     "@theqrl/qrl-cryptography": "0.3.3"

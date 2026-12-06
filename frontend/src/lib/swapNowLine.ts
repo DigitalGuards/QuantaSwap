@@ -173,8 +173,8 @@ export const CROSSED_CLAIM_NOTE =
 export const claimDeadlineText = (timeoutS: number | undefined): string => {
   const local = (seconds: number): string => new Date(seconds * 1000).toLocaleString();
   return timeoutS === undefined
-    ? "The payout must be collected before its time limit. If nobody collects it in time, your maker can take it back, and your maker has already received your payment."
-    : `The payout must be collected by ${local(timeoutS - CLAIM_MARGIN_S)}. If nobody has collected it by ${local(timeoutS)}, your maker can take it back, and your maker has already received your payment.`;
+    ? "The payout has a time limit. After it passes, your maker can take the payout back, and it already has your payment."
+    : `Collect by ${local(timeoutS - CLAIM_MARGIN_S)}. From ${local(timeoutS)} your maker can take the payout back, and it already has your payment.`;
 };
 
 export const HOLD_END_NOTE =
@@ -314,7 +314,7 @@ export function nowLine(input: NowLineInput): NowLineResult {
   if (runnable !== undefined) {
     if (runnableIdx === input.claimGasMissingStepIdx) {
       return make(
-        `A maker that runs the reference maker software usually collects for you. This page cannot check that yours does. You can also use a funded ${input.chainName[runnable.leg]} wallet in step ${runnableIdx + 1} below. ${claimDeadlineText(input.claimTimeoutS)}`,
+        `Your maker may collect for you. Or use a funded ${input.chainName[runnable.leg]} wallet in step ${runnableIdx + 1} below. ${claimDeadlineText(input.claimTimeoutS)}`,
         "wait",
       );
     }

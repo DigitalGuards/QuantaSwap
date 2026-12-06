@@ -1319,8 +1319,8 @@ export function SwapFlow({
                           className="rounded-md border border-amber-400/40 bg-amber-400/10 p-2.5 text-xs leading-relaxed text-amber-400"
                         >
                           {holdWin !== undefined
-                            ? `Your connected ${iCfg.name} wallet holds 0 ${iCfg.display} for network fees. A maker that runs the reference maker software usually collects for you and pays the fee. This page cannot check that yours does. The ${iPlan.symbol} still goes only to your agreed address. ${claimDeadlineText(claimLegTimeout)}`
-                            : `Your connected ${iCfg.name} wallet holds 0 ${iCfg.display} for network fees, so it cannot send this transaction itself. Your ${iPlan.symbol} is locked for your agreed address. You can wait for your maker to collect for you, switch to any funded ${iCfg.name} account to click Collect (payout still goes strictly to your agreed address), or send a small amount of ${iCfg.display} to this address for fees. If you switch accounts, the page shows its warning about a different wallet. That is expected for this one step. ${claimDeadlineText(claimLegTimeout)}`}
+                            ? `You hold 0 ${iCfg.display} for fees. Your maker may collect for you. ${claimDeadlineText(claimLegTimeout)}`
+                            : `Not collected yet. Press Collect from a funded ${iCfg.name} account, or add a little ${iCfg.display} to your connected address. The payout still goes to your address; the wallet warning is expected here. ${claimDeadlineText(claimLegTimeout)}`}
                         </p>
                       ) : null}
                       {holdWin !== undefined &&
@@ -1335,7 +1335,7 @@ export function SwapFlow({
                         ) : (
                           <WaitMeter
                             testId="claim-hold"
-                            label="Giving your maker time to collect for you"
+                            label="Waiting for your maker to collect"
                             elapsedS={Math.max(
                               0,
                               Math.min(holdWin.endS - holdWin.startS, nowS - holdWin.startS),
@@ -1423,8 +1423,8 @@ export function SwapFlow({
                           </Button>
                           <p className="text-xs leading-relaxed text-muted-foreground">
                             {connectedOn(iLeg) === null
-                              ? `Connect a wallet on ${iCfg.name} to submit the taker's payout for them.`
-                              : `Send their ${iPlan.symbol} payout now (you pay the network fee on ${iCfg.name}; the funds still go strictly to the taker's address). Helpful when the taker holds no ${iCfg.display} for fees.`}
+                              ? `Connect a ${iCfg.name} wallet to send the taker's payout.`
+                              : `Send their ${iPlan.symbol} payout now. You pay the fee; the funds go only to the taker.`}
                           </p>
                         </div>
                       ) : null}

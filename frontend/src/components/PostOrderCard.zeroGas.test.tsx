@@ -71,8 +71,8 @@ describe("PostOrderCard zero-balance guards", () => {
     fillAmounts();
 
     const warning = await screen.findByTestId("post-zero-gas-warning");
-    expect(warning.textContent).toContain("holds 0 Quanta for network fees");
-    expect(warning.textContent).toContain("Take an open ask on the order book");
+    expect(warning.textContent).toContain("Posting needs Quanta for fees");
+    expect(warning.textContent).toContain("take an ask from the order book");
     const button = screen.getByRole("button", { name: /Quanta needed for fees to post/ });
     expect(button.hasAttribute("disabled")).toBe(true);
   });
@@ -84,8 +84,8 @@ describe("PostOrderCard zero-balance guards", () => {
     fillAmounts();
 
     const warning = await screen.findByTestId("post-zero-gas-warning");
-    expect(warning.textContent).toContain("holds 0 ETH for network fees");
-    expect(warning.textContent).toContain("Take an open bid on the order book");
+    expect(warning.textContent).toContain("Posting needs ETH for fees");
+    expect(warning.textContent).toContain("take a bid from the order book");
     const button = screen.getByRole("button", { name: /ETH needed for fees to post/ });
     expect(button.hasAttribute("disabled")).toBe(true);
   });
@@ -97,7 +97,9 @@ describe("PostOrderCard zero-balance guards", () => {
     fillAmounts();
 
     const warning = await screen.findByTestId("post-zero-gas-warning");
-    expect(warning.textContent).toContain("Both connected addresses hold 0 balance");
+    expect(warning.textContent).toContain(
+      "Posting needs ETH and Quanta for fees. Add a little of each, or take an order from the book.",
+    );
     const button = screen.getByRole("button", { name: /Need fees on both networks to post/ });
     expect(button.hasAttribute("disabled")).toBe(true);
   });

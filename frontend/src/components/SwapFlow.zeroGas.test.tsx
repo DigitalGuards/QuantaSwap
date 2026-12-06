@@ -162,9 +162,9 @@ describe("SwapFlow empty-address taker claim UX", () => {
     await flush(5_000);
     const note = screen.getByTestId("claim-zero-gas-note").textContent;
     expect(note).toContain(
-      `collected by ${new Date((NOW + 10_000 - CLAIM_MARGIN_S) * 1000).toLocaleString()}`,
+      `Collect by ${new Date((NOW + 10_000 - CLAIM_MARGIN_S) * 1000).toLocaleString()}.`,
     );
-    expect(note).toContain(`collected it by ${new Date((NOW + 10_000) * 1000).toLocaleString()}`);
+    expect(note).toContain(`From ${new Date((NOW + 10_000) * 1000).toLocaleString()} your maker`);
     expect(note).not.toContain(new Date((NOW + 7200 - CLAIM_MARGIN_S) * 1000).toLocaleString());
     expect(note).not.toContain(new Date((NOW + 7200) * 1000).toLocaleString());
   });
@@ -187,16 +187,15 @@ describe("SwapFlow empty-address taker claim UX", () => {
     // During the 180s hold: zero-gas note is shown and the status line does not
     // promise that the wallet will open automatically.
     const duringHoldNote = screen.getByTestId("claim-zero-gas-note");
-    expect(duringHoldNote.textContent).toContain("holds 0 Quanta for network fees");
+    expect(duringHoldNote.textContent).toContain("You hold 0 Quanta for fees.");
     // The note says what the page can know, names the collect-by time in local
     // time and keeps one plain risk sentence.
     const cutoffText = new Date((NOW + 7200 - CLAIM_MARGIN_S) * 1000).toLocaleString();
     const takeBackText = new Date((NOW + 7200) * 1000).toLocaleString();
-    const riskText = `If nobody has collected it by ${takeBackText}, your maker can take it back, and your maker has already received your payment.`;
-    expect(duringHoldNote.textContent).toContain("This page cannot check that yours does.");
-    expect(duringHoldNote.textContent).toContain(`collected by ${cutoffText}`);
+    const riskText = `From ${takeBackText} your maker can take the payout back, and it already has your payment.`;
+    expect(duringHoldNote.textContent).toContain("Your maker may collect for you.");
+    expect(duringHoldNote.textContent).toContain(`Collect by ${cutoffText}.`);
     expect(duringHoldNote.textContent).toContain(riskText);
-    expect(duringHoldNote.textContent).not.toContain("normally collects");
     const holdStatus = screen.getByTestId("swap-now").textContent;
     expect(holdStatus).toContain("the Collect button appears.");
     expect(holdStatus).not.toContain("wallet opens for it");
@@ -206,16 +205,16 @@ describe("SwapFlow empty-address taker claim UX", () => {
     expect(claimCalls).toHaveLength(0);
 
     const postHoldStatus = screen.getByTestId("swap-now").textContent;
-    expect(postHoldStatus).toContain("This page cannot check that yours does.");
-    expect(postHoldStatus).toContain(`collected by ${cutoffText}`);
+    expect(postHoldStatus).toContain("Your maker may collect for you.");
+    expect(postHoldStatus).toContain(`Collect by ${cutoffText}.`);
     expect(postHoldStatus).toContain(riskText);
 
     const postHoldNote = screen.getByTestId("claim-zero-gas-note");
-    expect(postHoldNote.textContent).toContain("switch to any funded");
-    expect(postHoldNote.textContent).toContain(`collected by ${cutoffText}`);
+    expect(postHoldNote.textContent).toContain("Not collected yet. Press Collect from a funded");
     expect(postHoldNote.textContent).toContain(
-      "If you switch accounts, the page shows its warning about a different wallet. That is expected for this one step.",
+      "The payout still goes to your address; the wallet warning is expected here.",
     );
+    expect(postHoldNote.textContent).toContain(`Collect by ${cutoffText}.`);
 
     // Switching to another funded QRL account clears the zero-gas warning and
     // allows clicking Collect (HTLCv3 pays the agreed taker address).
@@ -272,6 +271,6 @@ describe("SwapFlow human-maker sponsored claim button", () => {
 
     const button = screen.getByTestId("sponsor-taker-claim");
     expect(button.hasAttribute("disabled")).toBe(true);
-    expect(screen.getByText(/Connect a wallet on QRL/)).toBeTruthy();
+    expect(screen.getByText(/Connect a .*QRL.* wallet to send the taker's payout\./)).toBeTruthy();
   });
 });
