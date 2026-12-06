@@ -159,7 +159,8 @@ export async function runSwapRequest(
       return { kind: "busy", pending: error.message.includes(PENDING_TEXT) };
     }
     if (error instanceof OrderBookHttpError) {
-      if (error.status === 429) return { kind: "busy", pending: error.message.includes(PENDING_TEXT) };
+      if (error.status === 429)
+        return { kind: "busy", pending: error.message.includes(PENDING_TEXT) };
       if (error.status === 409) return { kind: "price-changed" };
       if (error.status === 400) return { kind: "refused" };
     }
