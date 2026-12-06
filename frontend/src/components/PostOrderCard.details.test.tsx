@@ -14,7 +14,7 @@ vi.mock("@/lib/htlc", async (importOriginal) => {
 
 const { PostOrderCard } = await import("./PostOrderCard");
 
-const card = (qrlWalletRdns: string) => (
+const card = (qrlWalletRdns: string, connected = true) => (
   <PostOrderCard
     ethAccount="0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
     qrlAccount={hexToQ(`0x${"ab".repeat(64)}`)}
@@ -27,7 +27,8 @@ const card = (qrlWalletRdns: string) => (
   />
 );
 
-const renderCard = (qrlWalletRdns = "com.qrlwallet.extension") => render(card(qrlWalletRdns));
+const renderCard = (qrlWalletRdns = "com.qrlwallet.extension", connected = true) =>
+  render(card(qrlWalletRdns, connected));
 
 beforeEach(() => {
   localStorage.clear();
@@ -140,6 +141,12 @@ describe("PostOrderCard fold follows the reader", () => {
     rerender(card("com.example.other"));
     expect(foldOf().open).toBe(false);
     rerender(card("com.qrlwallet.extension"));
+    expect(foldOf().open).toBe(false);
+  });
+
+  it("stays closed with no wallet connected, whatever the wallet id", () => {
+    renderCard("com.example.unsupported", false);
+    expect(screen.queryByRole("button", { name: "Use a compatible QRL wallet" })).toBeNull();
     expect(foldOf().open).toBe(false);
   });
 

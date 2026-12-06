@@ -327,11 +327,12 @@ export function PostOrderCard({
 
   const ready = Boolean(ethAccount && qrlAccount && Number(fromAmount) > 0 && Number(toAmount) > 0);
   const signingScheme = orderSigningSchemeForWallet(qrlWalletRdns);
-  // The fold under the button starts open while the QRL wallet cannot sign
-  // orders, because it names the wallets that can. The reader's own toggle
-  // wins afterwards; only a wallet that cannot sign opens it again.
-  const [postFoldOpen, setPostFoldOpen] = useState(signingScheme === null);
-  const cannotSign = signingScheme === null;
+  // The fold under the button starts open in the state where the button reads
+  // "Use a compatible QRL wallet" (both wallets connected, the QRL wallet
+  // cannot sign orders), because it names the wallets that can. The reader's
+  // own toggle wins afterwards; only that state opens it again.
+  const cannotSign = Boolean(ethAccount && qrlAccount) && signingScheme === null;
+  const [postFoldOpen, setPostFoldOpen] = useState(cannotSign);
   useEffect(() => {
     if (cannotSign) setPostFoldOpen(true);
   }, [cannotSign]);
