@@ -9,6 +9,7 @@ import {
   buildQuoteTerms,
   capsIssue,
   committedAssetUnits,
+  decideFillSelection,
   computeLiveMaxima,
   decideRequest,
   type LiveCounters,
@@ -175,13 +176,17 @@ const MUTATIONS: Record<
     ...b,
     facts: { ...b.facts, orderIdSeen: true },
   }),
-  "request-window": (b) => ({
+  malformed: (b) => ({
     ...b,
     request: { ...b.request, expiresAt: NOW + 31 },
   }),
-  "request-too-old": (b) => ({
+  "invalid-counters": (b) => ({
     ...b,
-    request: { ...b.request, issuedAt: NOW - 61, expiresAt: NOW - 31 },
+    counters: { ...b.counters, inflight: Number.NaN },
+  }),
+  "request-expired": (b) => ({
+    ...b,
+    request: { ...b.request, issuedAt: NOW - 31, expiresAt: NOW - 1 },
   }),
   "issued-at-skew": (b) => ({
     ...b,
@@ -274,7 +279,7 @@ const MUTATIONS: Record<
   }),
   "taker-in-flight": (b) => ({
     ...b,
-    inFlightAccounts: new Set([TAKER_ETH.toLowerCase()]),
+    inFlightAccounts: new Set([TAKER_Q.toLowerCase()]),
   }),
   "sponsor-off": (b) => ({
     ...b,
@@ -331,13 +336,22 @@ void describe("boundaries of the request checks", () => {
     };
   };
 
-  void it("holds the issuance window at 30 s either side and 60 s of age", () => {
+  void it("answers a request from 30 s ahead until it expires 30 s after issue", () => {
     assert.equal(reasonOf(at(NOW - 30)), "sign");
-    assert.equal(reasonOf(at(NOW - 31)), "issued-at-skew");
-    assert.equal(reasonOf(at(NOW - 60)), "issued-at-skew");
-    assert.equal(reasonOf(at(NOW - 61)), "request-too-old");
+    assert.equal(reasonOf(at(NOW - 31)), "request-expired");
+    assert.equal(reasonOf(at(NOW - 60)), "request-expired");
     assert.equal(reasonOf(at(NOW + 30)), "sign");
     assert.equal(reasonOf(at(NOW + 31)), "issued-at-skew");
+  });
+
+  void it("derives the order's expiry from the request's issuedAt, not from now", () => {
+    const d = decideRequest(at(NOW - 20));
+    assert.equal(d.decision, "sign");
+    assert.equal(d.order.issuedAt, NOW - 20);
+    assert.equal(d.order.expiresAt, NOW - 20 + 480);
+    const ahead = decideRequest(at(NOW + 10));
+    assert.equal(ahead.decision, "sign");
+    assert.equal(ahead.order.expiresAt, NOW + 10 + 480);
   });
 
   void it("accepts a quote expired 29 s ago and refuses one expired 30 s ago", () => {
@@ -385,27 +399,96 @@ void describe("hard caps", () => {
     assert.equal(reasonOf(withInflight(2)), "inflight-cap");
   });
 
-  void it("counts unanswered orders against the in-flight cap", () => {
+  void it("signs with one swap in flight and one unanswered order (caps 2 and 4)", () => {
     assert.equal(
       reasonOf({
         ...baseline(),
         counters: { ...counters(), inflight: 1, unanswered: 1 },
       }),
-      "inflight-cap",
+      "sign",
+    );
+    assert.equal(
+      reasonOf({
+        ...baseline(),
+        counters: { ...counters(), unanswered: 2 },
+      }),
+      "sign",
     );
   });
 
   void it("refuses a fifth unanswered order when the cap is 4", () => {
     const wide = (unanswered: number): RequestPolicyInput => ({
       ...baseline(),
-      limits: { ...limits(), maxInflight: 8 },
       counters: { ...counters(), unanswered },
     });
     assert.equal(reasonOf(wide(3)), "sign");
     assert.equal(reasonOf(wide(4)), "unanswered-cap");
   });
 
-  void it("keeps the two caps in one function", () => {
+  void it("fails closed on counters that are no non-negative safe integers", () => {
+    for (const bad of [
+      Number.NaN,
+      -1,
+      1.5,
+      Number.POSITIVE_INFINITY,
+      2 ** 60,
+    ]) {
+      for (const key of [
+        "inflight",
+        "unanswered",
+        "daySwaps",
+        "retainedRows",
+        "sponsoredLive",
+      ] as const) {
+        assert.equal(
+          reasonOf({ ...baseline(), counters: { ...counters(), [key]: bad } }),
+          "invalid-counters",
+        );
+      }
+    }
+    assert.equal(
+      reasonOf({
+        ...baseline(),
+        counters: { ...counters(), hourUsedAssetUnits: -1n },
+      }),
+      "invalid-counters",
+    );
+  });
+
+  void it("holds the amount bounds of the protocol on both sides", () => {
+    const b = baseline();
+    const tinyQrl = {
+      ...b,
+      request: { ...b.request, fromAmount: 10n ** 15n - 1n },
+    };
+    assert.equal(reasonOf(tinyQrl), "invalid-request");
+    assert.equal(
+      reasonOf({
+        ...b,
+        request: { ...b.request, fromAmount: 10n ** 15n },
+      }),
+      "sign",
+    );
+    const huge = buyingEth();
+    assert.equal(
+      reasonOf({
+        ...huge,
+        request: { ...huge.request, toAmount: 10n ** 24n + 1n },
+        requester: { payBalance: 10n ** 30n, payFeeBalance: 10n ** 30n },
+      }),
+      "invalid-request",
+    );
+    assert.equal(
+      reasonOf({
+        ...huge,
+        request: { ...huge.request, toAmount: 10n ** 24n },
+        requester: { payBalance: 10n ** 30n, payFeeBalance: 10n ** 30n },
+      }),
+      "sign",
+    );
+  });
+
+  void it("keeps the signing caps in one function", () => {
     assert.equal(
       capsIssue(
         { maxInflight: 2, maxUnanswered: 4 },
@@ -422,8 +505,8 @@ void describe("hard caps", () => {
     );
     assert.equal(
       capsIssue(
-        { maxInflight: 9, maxUnanswered: 4 },
-        { inflight: 0, unanswered: 4 },
+        { maxInflight: 2, maxUnanswered: 4 },
+        { inflight: 1, unanswered: 4 },
       ),
       "unanswered-cap",
     );
@@ -595,16 +678,24 @@ void describe("the requester", () => {
     );
   });
 
-  void it("matches taker accounts without regard to case, either account", () => {
+  void it("matches the taker's QRL account without regard to case and never the Ethereum account", () => {
     const b = baseline();
-    const mixed = { ...b.request, takerEthAccount: "0x" + "AB".repeat(20) };
+    const mixed = { ...b.request, takerQrlAccount: TAKER_Q.toUpperCase() };
     assert.equal(
       reasonOf({
         ...b,
         request: mixed,
-        cooldownAccounts: new Set([TAKER_ETH.toLowerCase()]),
+        cooldownAccounts: new Set([TAKER_Q.toLowerCase()]),
       }),
       "taker-cooldown",
+    );
+    assert.equal(
+      reasonOf({
+        ...b,
+        cooldownAccounts: new Set([TAKER_ETH.toLowerCase()]),
+        inFlightAccounts: new Set([TAKER_ETH.toLowerCase()]),
+      }),
+      "sign",
     );
     assert.equal(
       reasonOf({
@@ -825,8 +916,46 @@ void describe("the published maxima and the policy agree", () => {
 
 type RequestDecision2 = ReturnType<typeof decideRequest>;
 
+void describe("fill gate", () => {
+  const gate = (inflight: number, expiresAt: number, nowS = NOW) =>
+    decideFillSelection({
+      inflight,
+      maxInflight: 2,
+      orderExpiresAt: expiresAt,
+      nowS,
+    });
+
+  void it("selects while swaps in flight are under the cap", () => {
+    assert.deepEqual(gate(0, NOW + 480), { decision: "select" });
+    assert.deepEqual(gate(1, NOW + 480), { decision: "select" });
+    assert.deepEqual(gate(2, NOW + 480), {
+      decision: "decline",
+      reason: "inflight-cap",
+    });
+  });
+
+  void it("needs 300 s of order life left", () => {
+    assert.deepEqual(gate(0, NOW + 300), { decision: "select" });
+    assert.deepEqual(gate(0, NOW + 299), {
+      decision: "decline",
+      reason: "order-life-short",
+    });
+  });
+
+  void it("reports the in-flight cap first and declines a bad count", () => {
+    assert.deepEqual(gate(2, NOW + 10), {
+      decision: "decline",
+      reason: "inflight-cap",
+    });
+    assert.equal(gate(Number.NaN, NOW + 480).decision, "decline");
+    assert.equal(gate(-1, NOW + 480).decision, "decline");
+  });
+});
+
 void describe("idle capital", () => {
-  void it("never exceeds the per-order cap times the in-flight cap", () => {
+  void it("keeps swaps in flight and locked value under the caps over random sequences", () => {
+    let declinedCap = 0;
+    let declinedLife = 0;
     for (const maxInflight of [1, 2, 3, 4]) {
       const rng = makeRng(BigInt(maxInflight) * 7919n);
       const l: RequestLimits = {
@@ -841,6 +970,7 @@ void describe("idle capital", () => {
       const filled: OrderToSign[] = []; // swaps in flight
       let peak = 0n;
       let signed = 0;
+      let fills = 0;
       for (let step = 0; step < 3_000; step += 1) {
         const c: LiveCounters = {
           ...counters(),
@@ -875,28 +1005,46 @@ void describe("idle capital", () => {
           open.push(d.order);
           signed += 1;
         }
-        // A random event: an order fills, a swap finishes, an order expires.
+        // A random event: a proposal reaches the gate, a swap finishes, an
+        // order expires.
         const event = rng(4n);
-        if (event === 0n && open.length > 0) {
+        if (event <= 1n && open.length > 0) {
           const [o] = open.splice(Number(rng(BigInt(open.length))), 1);
-          if (o !== undefined) filled.push(o);
-        } else if (event === 1n && filled.length > 0) {
+          if (o !== undefined) {
+            const gateDecision = decideFillSelection({
+              inflight: filled.length,
+              maxInflight,
+              orderExpiresAt: o.expiresAt,
+              nowS: o.issuedAt + Number(rng(481n)),
+            });
+            if (gateDecision.decision === "select") {
+              filled.push(o);
+              fills += 1;
+            } else if (gateDecision.reason === "inflight-cap") {
+              declinedCap += 1;
+            } else {
+              declinedLife += 1;
+            }
+          }
+        } else if (event === 2n && filled.length > 0) {
           filled.splice(Number(rng(BigInt(filled.length))), 1);
-        } else if (event === 2n && open.length > 0) {
+        } else if (event === 3n && open.length > 0) {
           open.splice(Number(rng(BigInt(open.length))), 1);
         }
-        const idle = [...open, ...filled].reduce(
+        const locked = filled.reduce(
           (sum, o) => sum + committedAssetUnits(o),
           0n,
         );
-        if (idle > peak) peak = idle;
-        assert.ok(idle <= l.perOrderMaxAssetUnits * BigInt(maxInflight));
+        if (locked > peak) peak = locked;
+        assert.ok(filled.length <= maxInflight);
         assert.ok(open.length <= l.maxUnanswered);
-        assert.ok(filled.length + open.length <= maxInflight);
+        assert.ok(locked <= l.perOrderMaxAssetUnits * BigInt(maxInflight));
       }
       assert.ok(signed > 100);
+      assert.ok(fills > 50);
       assert.ok(peak > 0n);
     }
+    assert.ok(declinedCap > 0 && declinedLife > 0);
   });
 });
 

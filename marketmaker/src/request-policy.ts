@@ -10,7 +10,7 @@
 // for exactly the published maximum passes this policy in the same state and
 // one base unit more is refused.
 
-import { ASSETS, isAssetSymbol } from "./assets.js";
+import { ASSETS, isAssetSymbol, type AssetSymbol } from "./assets.js";
 import type { Direction } from "./policy.js";
 import {
   assetUnitsOf,
@@ -23,11 +23,22 @@ import {
   type QuoteTerms,
 } from "./request-quote.js";
 
-/** The request is valid for 30 s; the maker answers one up to 60 s old and
- *  accepts an `issuedAt` within 30 s of its own clock. */
+/** A request lives 30 s. By the maker's own clock it is refused when its
+ *  `issuedAt` lies more than 30 s ahead or when it has expired, so it is never
+ *  answered more than 30 s after it was issued. */
 export const REQUEST_LIFETIME_S = 30;
-export const REQUEST_MAX_AGE_S = 60;
 export const REQUEST_MAX_SKEW_S = 30;
+/** Order life a proposal must still have for the maker to select it. */
+export const MIN_ORDER_LIFE_AT_FILL_S = 300;
+
+/** Protocol amount bounds in base units, mirrored from the book's asset
+ *  table (server `assets.ts`): the QRL side and each asset's side. */
+export const QRL_AMOUNT_BOUNDS = { min: 10n ** 15n, max: 10n ** 24n } as const;
+const ASSET_MAX_BASE_UNITS: Record<AssetSymbol, bigint> = {
+  ETH: 10n ** 24n,
+  USDC: 10n ** 13n,
+  tUSDT: 10n ** 13n,
+};
 /** A quote still names a valid request for this long after it expired. */
 export const QUOTE_GRACE_S = 30;
 
@@ -66,8 +77,7 @@ export interface RequestFacts {
 
 /** Operator settings the policy reads. */
 export interface RequestLimits {
-  /** Cap on swaps in flight; also bounds in-flight plus unanswered orders
-   *  together (see `capsIssue`). */
+  /** Cap on swaps in flight, enforced at signing and again at fill time. */
   maxInflight: number;
   /** Cap on live made-to-size orders no taker has answered. */
   maxUnanswered: number;
@@ -89,9 +99,10 @@ export interface LiveCounters {
   inflight: number;
   /** Made-to-size orders signed and not yet filled, cancelled or expired. */
   unanswered: number;
-  /** Asset units signed in the rolling hour. */
+  /** Asset units of FILLED orders in the rolling hour. Unanswered orders use
+   *  no budget. */
   hourUsedAssetUnits: bigint;
-  /** Swaps counted against today's budget. */
+  /** Filled swaps counted against today's budget. */
   daySwaps: number;
   /** Retained rows now. */
   retainedRows: number;
@@ -135,8 +146,9 @@ export const REFUSAL_REASONS = [
   "invalid-request",
   "digest-mismatch",
   "order-id-seen",
-  "request-window",
-  "request-too-old",
+  "malformed",
+  "invalid-counters",
+  "request-expired",
   "issued-at-skew",
   "quote-unknown",
   "maker-mismatch",
@@ -195,9 +207,11 @@ export interface RequestPolicyInput {
   counters: LiveCounters;
   funds: MakerFunds;
   requester: RequesterBalances;
-  /** Lower-cased accounts (see `accountKey`) under cooldown. */
+  /** Lower-cased QRL accounts (see `accountKey`) under cooldown. Only the
+   *  QRL account is matched: it signs the proposal, while the Ethereum
+   *  account of a request is only named. */
   cooldownAccounts: ReadonlySet<string>;
-  /** Lower-cased accounts with a swap in flight with this maker. */
+  /** Lower-cased QRL accounts with a swap in flight with this maker. */
   inFlightAccounts: ReadonlySet<string>;
   sponsor: SponsorSettings;
 }
@@ -246,22 +260,53 @@ export function feeReserveIntact(funds: MakerFunds): boolean {
   );
 }
 
-/** The two hard caps of contract section 5, point 3, in one place so a
- *  change of reading is a change of this function only.
- *
- *  A filled order becomes a swap in flight, and an unanswered order can fill
- *  at any moment, so capital that may sit idle is the in-flight swaps plus
- *  the unanswered orders. The first cap bounds that sum, which keeps idle
- *  capital at most the per-order cap times `maxInflight`. The second cap
- *  bounds the unanswered orders alone. */
+const isCount = (n: number): boolean => Number.isSafeInteger(n) && n >= 0;
+
+/** Counters that are no non-negative safe integers refuse (fail closed). */
+export function countersValid(c: LiveCounters): boolean {
+  return (
+    isCount(c.inflight) &&
+    isCount(c.unanswered) &&
+    isCount(c.daySwaps) &&
+    isCount(c.retainedRows) &&
+    isCount(c.sponsoredLive) &&
+    c.hourUsedAssetUnits >= 0n
+  );
+}
+
+/** The two signing-time caps of contract section 5, point 3, each by
+ *  itself. The hard bound on swaps in flight sits at fill time
+ *  (`decideFillSelection`). */
 export function capsIssue(
   limits: Pick<RequestLimits, "maxInflight" | "maxUnanswered">,
   counters: Pick<LiveCounters, "inflight" | "unanswered">,
 ): "inflight-cap" | "unanswered-cap" | null {
-  if (counters.inflight + counters.unanswered >= limits.maxInflight)
-    return "inflight-cap";
+  if (counters.inflight >= limits.maxInflight) return "inflight-cap";
   if (counters.unanswered >= limits.maxUnanswered) return "unanswered-cap";
   return null;
+}
+
+export type FillDecision =
+  | { decision: "select" }
+  | { decision: "decline"; reason: "inflight-cap" | "order-life-short" };
+
+/** The fill gate: a proposal is selected only while swaps in flight are
+ *  under the cap and the order has at least 300 s of life left. Otherwise the
+ *  proposal is declined and the order cancelled. Funds move only after a
+ *  fill, so swaps in flight never exceed the cap and idle capital stays
+ *  within the per-order cap times the cap, whatever the unanswered count. A
+ *  count that is no non-negative safe integer declines. */
+export function decideFillSelection(args: {
+  inflight: number;
+  maxInflight: number;
+  orderExpiresAt: number;
+  nowS: number;
+}): FillDecision {
+  if (!isCount(args.inflight) || args.inflight >= args.maxInflight)
+    return { decision: "decline", reason: "inflight-cap" };
+  if (args.orderExpiresAt - args.nowS < MIN_ORDER_LIFE_AT_FILL_S)
+    return { decision: "decline", reason: "order-life-short" };
+  return { decision: "select" };
 }
 
 /** Everything that closes both sides at once, independent of the order. */
@@ -270,6 +315,7 @@ export function capacityIssue(
   counters: LiveCounters,
   funds: MakerFunds,
 ): RefusalReason | null {
+  if (!countersValid(counters)) return "invalid-counters";
   const caps = capsIssue(limits, counters);
   if (caps !== null) return caps;
   if (counters.daySwaps >= limits.dayMaxSwaps) return "day-budget";
@@ -426,10 +472,9 @@ export function decideRequest(x: RequestPolicyInput): RequestDecision {
   if (!x.facts.digestRecomputes) return refuse("digest-mismatch");
   if (x.facts.orderIdSeen) return refuse("order-id-seen");
   if (r.expiresAt !== r.issuedAt + REQUEST_LIFETIME_S)
-    return refuse("request-window");
-  if (nowS - r.issuedAt > REQUEST_MAX_AGE_S) return refuse("request-too-old");
-  if (Math.abs(nowS - r.issuedAt) > REQUEST_MAX_SKEW_S)
-    return refuse("issued-at-skew");
+    return refuse("malformed");
+  if (r.issuedAt > nowS + REQUEST_MAX_SKEW_S) return refuse("issued-at-skew");
+  if (nowS > r.expiresAt) return refuse("request-expired");
 
   // Point 2: the quote it names, and its fit and limits.
   const quote = x.quote;
@@ -446,7 +491,19 @@ export function decideRequest(x: RequestPolicyInput): RequestDecision {
   if (!fitsQuote(r, quote, info.decimals)) return refuse("outside-fit");
   if (!withinSizeLimits(r, quote)) return refuse("outside-limits");
 
+  // The protocol's amount bounds, on the QRL side and the asset side.
+  const qrlAmount = r.direction === "qrl->eth" ? r.fromAmount : r.toAmount;
+  const assetAmount = assetUnitsOf(r);
+  if (
+    qrlAmount < QRL_AMOUNT_BOUNDS.min ||
+    qrlAmount > QRL_AMOUNT_BOUNDS.max ||
+    assetAmount < info.minBaseUnits ||
+    assetAmount > ASSET_MAX_BASE_UNITS[r.asset]
+  )
+    return refuse("invalid-request");
+
   // Point 3: hard caps and budgets.
+  if (!countersValid(x.counters)) return refuse("invalid-counters");
   const caps = capsIssue(x.limits, x.counters);
   if (caps !== null) return refuse(caps);
   const units = assetUnitsOf(r);
@@ -476,14 +533,9 @@ export function decideRequest(x: RequestPolicyInput): RequestDecision {
   if (feeLeft <= 0n) return refuse("requester-fee-balance");
 
   // Point 6: cooldown and swaps in flight.
-  const accounts = [
-    accountKey(r.takerEthAccount),
-    accountKey(r.takerQrlAccount),
-  ];
-  if (accounts.some((a) => x.cooldownAccounts.has(a)))
-    return refuse("taker-cooldown");
-  if (accounts.some((a) => x.inFlightAccounts.has(a)))
-    return refuse("taker-in-flight");
+  const takerKey = accountKey(r.takerQrlAccount);
+  if (x.cooldownAccounts.has(takerKey)) return refuse("taker-cooldown");
+  if (x.inFlightAccounts.has(takerKey)) return refuse("taker-in-flight");
 
   // Point 7: a sponsored payout needs the switch, the quote's declaration
   // and a fee reserve that covers lock, collect and push.
