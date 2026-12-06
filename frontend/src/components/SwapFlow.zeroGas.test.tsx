@@ -193,7 +193,7 @@ describe("SwapFlow empty-address taker claim UX", () => {
     const cutoffText = new Date((NOW + 7200 - CLAIM_MARGIN_S) * 1000).toLocaleString();
     const takeBackText = new Date((NOW + 7200) * 1000).toLocaleString();
     const riskText = `From ${takeBackText} your maker can take the payout back, and it already has your payment.`;
-    expect(duringHoldNote.textContent).toContain("Your maker usually collects for you.");
+    expect(duringHoldNote.textContent).toContain("Your maker may collect for you.");
     expect(duringHoldNote.textContent).toContain(`Collect by ${cutoffText}.`);
     expect(duringHoldNote.textContent).toContain(riskText);
     const holdStatus = screen.getByTestId("swap-now").textContent;
@@ -205,7 +205,7 @@ describe("SwapFlow empty-address taker claim UX", () => {
     expect(claimCalls).toHaveLength(0);
 
     const postHoldStatus = screen.getByTestId("swap-now").textContent;
-    expect(postHoldStatus).toContain("Your maker usually collects for you.");
+    expect(postHoldStatus).toContain("Your maker may collect for you.");
     expect(postHoldStatus).toContain(`Collect by ${cutoffText}.`);
     expect(postHoldStatus).toContain(riskText);
 

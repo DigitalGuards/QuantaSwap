@@ -314,7 +314,7 @@ export function nowLine(input: NowLineInput): NowLineResult {
   if (runnable !== undefined) {
     if (runnableIdx === input.claimGasMissingStepIdx) {
       return make(
-        `Your maker usually collects for you. Or use a funded ${input.chainName[runnable.leg]} wallet in step ${runnableIdx + 1} below. ${claimDeadlineText(input.claimTimeoutS)}`,
+        `Your maker may collect for you. Or use a funded ${input.chainName[runnable.leg]} wallet in step ${runnableIdx + 1} below. ${claimDeadlineText(input.claimTimeoutS)}`,
         "wait",
       );
     }

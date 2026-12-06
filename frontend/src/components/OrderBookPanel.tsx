@@ -688,8 +688,10 @@ export function OrderBookPanel({
             {pendingMissingPayGas ? (
               <p data-testid="take-zero-pay-warning" className="text-xs text-amber-400">
                 {pendingPayLeg === "qrl"
-                  ? `You hold 0 ${QRL_LEG.display}, so you cannot take a bid. To buy ${QRL_LEG.display}, take an ask above.`
-                  : `You hold 0 ${ETH_LEG.display} on ${ETH_LEG.name}. Taking an ask needs ${ETH_LEG.display} to lock your side.`}
+                  ? `You hold 0 ${QRL_LEG.display}, so you cannot take a bid. To buy ${QRL_LEG.display}, take an ask.`
+                  : asset.address === null
+                    ? `You hold 0 ${ETH_LEG.display} on ${ETH_LEG.name}. Taking an ask needs ${ETH_LEG.display} to lock your side.`
+                    : `You hold 0 ${ETH_LEG.display} on ${ETH_LEG.name}. Taking an ask needs a little ${ETH_LEG.display} for the fee.`}
               </p>
             ) : pendingZeroReceiveGas ? (
               <p
@@ -697,8 +699,8 @@ export function OrderBookPanel({
                 className="text-xs leading-relaxed text-identity-accent"
               >
                 {pendingReceiveLeg === "qrl"
-                  ? `You hold 0 ${QRL_LEG.display} for fees. The maker usually sends your payout for you. If it does not, collect it from a funded account in time.`
-                  : `You hold 0 ${ETH_LEG.display} for fees. The maker usually sends your payout for you. If it does not, collect it from a funded account in time.`}
+                  ? `You hold 0 ${QRL_LEG.display} for fees. Makers usually send your payout for you. If yours does not, collect it from a funded account in time.`
+                  : `You hold 0 ${ETH_LEG.display} for fees. Makers usually send your payout for you. If yours does not, collect it from a funded account in time.`}
               </p>
             ) : null}
             <div className="flex flex-wrap gap-2">
@@ -824,8 +826,8 @@ export function OrderBookPanel({
           ) : qrlBalance === 0n && (ethBalance === null || ethBalance > 0n) ? (
             <p data-testid="book-empty-qrl-tip" className="text-xs text-identity-accent">
               {asset.address === null
-                ? `0 ${QRL_LEG.display} yet? Take an ask above. The maker usually pays the payout fee.`
-                : `0 ${QRL_LEG.display} yet? Take an ask above. You pay in ${pair} and need a little ${ETH_LEG.display} for the fee. The maker usually pays the payout fee.`}
+                ? `0 ${QRL_LEG.display} yet? Take an ask above. Makers usually pay the payout fee.`
+                : `0 ${QRL_LEG.display} yet? Take an ask above. You pay in ${pair} and need a little ${ETH_LEG.display} for the fee. Makers usually pay the payout fee.`}
             </p>
           ) : null}
           {takeDisabled ? (

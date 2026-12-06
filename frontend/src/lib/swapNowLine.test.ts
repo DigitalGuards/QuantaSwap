@@ -379,7 +379,7 @@ describe("nowLine", () => {
       }),
     );
     expect(result.line).toEqual({
-      text: `Your maker usually collects for you. Or use a funded Sepolia wallet in step 4 below. Collect by ${new Date((NOW + 5400 - 1800) * 1000).toLocaleString()}. From ${new Date((NOW + 5400) * 1000).toLocaleString()} your maker can take the payout back, and it already has your payment.`,
+      text: `Your maker may collect for you. Or use a funded Sepolia wallet in step 4 below. Collect by ${new Date((NOW + 5400 - 1800) * 1000).toLocaleString()}. From ${new Date((NOW + 5400) * 1000).toLocaleString()} your maker can take the payout back, and it already has your payment.`,
       tone: "wait",
     });
     expect(result.stalled).toBe(false);

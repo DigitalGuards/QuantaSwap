@@ -14,7 +14,7 @@ vi.mock("@/lib/htlc", async (importOriginal) => {
 
 const { PostOrderCard } = await import("./PostOrderCard");
 
-const renderCard = () =>
+const renderCard = (qrlWalletRdns = "com.qrlwallet.extension") =>
   render(
     <PostOrderCard
       ethAccount="0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
@@ -23,7 +23,7 @@ const renderCard = () =>
       ensureSepolia={vi.fn()}
       qrlRequest={vi.fn()}
       qrlTransport={null}
-      qrlWalletRdns="com.qrlwallet.extension"
+      qrlWalletRdns={qrlWalletRdns}
       onPosted={vi.fn()}
     />,
   );
@@ -62,6 +62,31 @@ describe("PostOrderCard folded explanations", () => {
     expect(document.querySelectorAll("details")).toHaveLength(2);
   });
 
+  it("leaves the checkbox alone when a summary is clicked", () => {
+    renderCard();
+    const lockNow = screen.getAllByRole("checkbox")[0];
+    if (lockNow === undefined) throw new Error("Lock now checkbox missing");
+    const before = lockNow instanceof HTMLInputElement ? lockNow.checked : null;
+    const summary = screen.getByText("How locking works");
+    fireEvent.click(summary);
+    fireEvent.click(screen.getByText("What happens when you post"));
+    expect(lockNow instanceof HTMLInputElement ? lockNow.checked : null).toBe(before);
+    expect(before).toBe(true);
+  });
+
+  it("keeps an opened fold open through typing and a direction switch", () => {
+    renderCard();
+    const fold = screen.getByTestId("post-happens-details");
+    if (!(fold instanceof HTMLDetailsElement)) throw new Error("not a details element");
+    fold.open = true;
+    const [from] = screen.getAllByRole("textbox");
+    if (from === undefined) throw new Error("amount input missing");
+    fireEvent.change(from, { target: { value: "1" } });
+    fireEvent.click(screen.getByRole("button", { name: "switch direction" }));
+    expect(screen.getByTestId("post-happens-details")).toBe(fold);
+    expect(fold.open).toBe(true);
+  });
+
   it("drops the lock explanation when Lock now is unticked, and words the post paragraph for it", () => {
     renderCard();
     const lockNow = screen.getAllByRole("checkbox")[0];
@@ -71,5 +96,19 @@ describe("PostOrderCard folded explanations", () => {
     expect(screen.getByTestId("post-happens-details").textContent).toContain(
       "Posting is free and locks nothing.",
     );
+  });
+});
+
+describe("PostOrderCard fold state by wallet", () => {
+  it("opens 'What happens when you post' while the QRL wallet cannot sign orders", () => {
+    renderCard("com.example.unsupported");
+    expect(screen.getByRole("button", { name: "Use a compatible QRL wallet" })).toBeTruthy();
+    expect(screen.getByTestId("post-happens-details").hasAttribute("open")).toBe(true);
+  });
+
+  it("keeps it closed with a wallet that can sign", () => {
+    renderCard();
+    expect(screen.queryByRole("button", { name: "Use a compatible QRL wallet" })).toBeNull();
+    expect(screen.getByTestId("post-happens-details").hasAttribute("open")).toBe(false);
   });
 });

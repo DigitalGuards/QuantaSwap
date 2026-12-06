@@ -1319,8 +1319,8 @@ export function SwapFlow({
                           className="rounded-md border border-amber-400/40 bg-amber-400/10 p-2.5 text-xs leading-relaxed text-amber-400"
                         >
                           {holdWin !== undefined
-                            ? `You hold 0 ${iCfg.display} for fees. Your maker usually collects for you. ${claimDeadlineText(claimLegTimeout)}`
-                            : `Not collected yet. Press Collect from a funded ${iCfg.name} account (the wallet warning is expected here), or add a little ${iCfg.display} to this address. ${claimDeadlineText(claimLegTimeout)}`}
+                            ? `You hold 0 ${iCfg.display} for fees. Your maker may collect for you. ${claimDeadlineText(claimLegTimeout)}`
+                            : `Not collected yet. Press Collect from a funded ${iCfg.name} account (the wallet warning is expected here), or add a little ${iCfg.display} to your connected address. ${claimDeadlineText(claimLegTimeout)}`}
                         </p>
                       ) : null}
                       {holdWin !== undefined &&

@@ -1132,7 +1132,11 @@ export function PostOrderCard({
             }}
           />
         ) : null}
-        <details data-testid="post-happens-details" className="text-xs text-muted-foreground">
+        <details
+          data-testid="post-happens-details"
+          open={signingScheme === null}
+          className="text-xs text-muted-foreground"
+        >
           <summary className="cursor-pointer">What happens when you post</summary>
           <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
             {prefund
