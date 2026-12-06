@@ -70,6 +70,14 @@ export interface QuoteTableOptions {
 /** Signed quotes by (signer, asset); the newest issuance wins. */
 export class QuoteTable {
   private readonly signers = new Map<string, SignerRecord>();
+  /**
+   * Highest issuance seen per (signer, asset), kept while any quote of the pair
+   * is retained plus 120 s, so a replaced quote cannot be replayed as current.
+   */
+  private readonly highest = new Map<
+    string,
+    { issuedAt: number; until: number }
+  >();
   private readonly reserved: ReadonlySet<string>;
   private readonly now: () => number;
 
@@ -79,6 +87,9 @@ export class QuoteTable {
   }
 
   private sweep(now: number): void {
+    for (const [key, seen] of this.highest) {
+      if (seen.until <= now) this.highest.delete(key);
+    }
     for (const [signer, record] of this.signers) {
       for (const [asset, stored] of record.assets) {
         if (stored.expiresAt <= now) record.assets.delete(asset);
@@ -108,17 +119,23 @@ export class QuoteTable {
     const signer = verified.quote.makerQrlAccount;
     const record = this.signers.get(signer);
     const current = record?.assets.get(verified.quote.asset);
-    if (current !== undefined) {
-      if (verified.auth.issuedAt < current.auth.issuedAt) {
-        throw new ApiError(409, "a newer quote is already stored");
-      }
-      if (verified.auth.issuedAt === current.auth.issuedAt) {
-        if (verified.quoteDigest === current.quoteDigest) return "unchanged";
-        throw new ApiError(
-          409,
-          "a different quote with this issuance is stored",
-        );
-      }
+    const seenKey = `${signer}|${verified.quote.asset}`;
+    if (
+      current !== undefined &&
+      verified.auth.issuedAt === current.auth.issuedAt &&
+      verified.quoteDigest === current.quoteDigest
+    ) {
+      return "unchanged";
+    }
+    const seen = this.highest.get(seenKey);
+    if (seen !== undefined && verified.auth.issuedAt <= seen.issuedAt) {
+      throw new ApiError(409, "a newer quote is already stored");
+    }
+    if (
+      current !== undefined &&
+      verified.auth.issuedAt <= current.auth.issuedAt
+    ) {
+      throw new ApiError(409, "a newer quote is already stored");
     }
     if (record === undefined) {
       let unreservedSigners = 0;
@@ -144,7 +161,6 @@ export class QuoteTable {
       assets: new Map<string, StoredQuote>(),
       superseded: new Map<string, SupersededQuote[]>(),
     };
-    target.source = source;
     if (current !== undefined) {
       const kept = target.superseded.get(verified.quote.asset) ?? [];
       kept.push({
@@ -162,6 +178,10 @@ export class QuoteTable {
       expiresAt: verified.auth.expiresAt,
     });
     this.signers.set(signer, target);
+    this.highest.set(seenKey, {
+      issuedAt: verified.auth.issuedAt,
+      until: Math.max(seen?.until ?? 0, verified.auth.expiresAt + 120),
+    });
     return "stored";
   }
 
@@ -233,6 +253,8 @@ export function requestMisfit(
   const scale = 10n ** BigInt(requireAsset(quote.asset).decimals);
   const from = BigInt(request.fromAmount);
   const to = BigInt(request.toAmount);
+  if (request.payout === "sponsored" && !quote.sponsoredPayout)
+    return "the quote does not sponsor payouts";
   if (from === 0n || to === 0n) return "amounts must be positive";
   // Protocol amount bounds on both sides, the QRL side included, as the book
   // applies them to orders. They run before the fit check.
@@ -277,6 +299,8 @@ interface StoredRequest extends PendingRequest {
 export interface RequestTableOptions {
   now: () => number;
   quotes: QuoteTable;
+  /** Sources whose request history is tracked; defaults to 10,000. */
+  maxTrackedSources?: number;
 }
 
 export interface RequestSubmitResult {
@@ -292,8 +316,10 @@ export class RequestTable {
   private readonly accepted = new Map<string, number[]>();
   private readonly now: () => number;
   private readonly quotes: QuoteTable;
+  private readonly maxTrackedSources: number;
 
   constructor(options: RequestTableOptions) {
+    this.maxTrackedSources = options.maxTrackedSources ?? MAX_TRACKED_SOURCES;
     this.now = options.now;
     this.quotes = options.quotes;
   }
@@ -308,6 +334,32 @@ export class RequestTable {
     const times = this.accepted.get(source);
     if (times === undefined) return 0;
     return times.filter((time) => time > now - window).length;
+  }
+
+  /**
+   * Makes room in the per-source history. Entries with no request in the last
+   * 24 hours go first. If that is not enough, the sources with the fewest
+   * recent requests go next, oldest first, down to 90% of the bound, so a
+   * source near its daily limit keeps its record.
+   */
+  private trimTracker(now: number): void {
+    const live: { source: string; times: number[] }[] = [];
+    for (const [source, times] of this.accepted) {
+      const recent = times.filter((time) => time > now - DAY_S);
+      if (recent.length === 0) this.accepted.delete(source);
+      else live.push({ source, times: recent });
+    }
+    const target = Math.floor(this.maxTrackedSources * 0.9);
+    if (this.accepted.size <= target) return;
+    live.sort(
+      (a, b) =>
+        a.times.length - b.times.length ||
+        (a.times.at(-1) ?? 0) - (b.times.at(-1) ?? 0),
+    );
+    for (const entry of live) {
+      if (this.accepted.size <= target) break;
+      this.accepted.delete(entry.source);
+    }
   }
 
   submit(raw: unknown, source: string): RequestSubmitResult {
@@ -358,7 +410,7 @@ export class RequestTable {
     }
 
     // Everything above refused without spending anything.
-    if (this.accepted.size >= MAX_TRACKED_SOURCES) this.accepted.clear();
+    if (this.accepted.size >= this.maxTrackedSources) this.trimTracker(now);
     const times = (this.accepted.get(source) ?? []).filter(
       (time) => time > now - DAY_S,
     );

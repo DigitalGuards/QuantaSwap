@@ -121,13 +121,19 @@ void describe("QuoteV2 in the maker kit", () => {
       [{ buyWeiPerUnit: "0", sellWeiPerUnit: "0" }, "both sides"],
       [{ asset: "QRL" }, "asset"],
       [{ minAssetUnits: "999999999999999" }, "minimum"],
-      [{ orderLifetimeS: 59 }, "orderLifetimeS"],
+      [{ orderLifetimeS: 179 }, "orderLifetimeS"],
       [{ sponsoredPayout: "true" }, "boolean"],
       [{ makerEthAccount: `0x${"A".repeat(40)}` }, "makerEthAccount"],
       [{ extra: 1 }, "extra"],
     ] as const) {
       refuses(() => normalizeQuoteBody({ ...body(), ...overrides }), part);
     }
+  });
+
+  void it("accepts the minimum order lifetime of 180 seconds", () => {
+    assert.doesNotThrow(() =>
+      normalizeQuoteBody(body({ orderLifetimeS: 180 })),
+    );
   });
 
   void it("accepts one closed side", () => {
@@ -220,10 +226,12 @@ void describe("SwapRequest in the maker kit", () => {
 
 void describe("the order a request stands for", () => {
   const quote = (): QuoteV2Body => body();
+  const envelope = vectors.quote.auth;
   const parsed = () =>
     parseSwapRequestV1({
       ...vectors.swapRequest.request,
       makerQrlAccount: signer.address,
+      quoteDigest: computeQuoteDigest(quote(), envelope),
     });
   const MAKER_TOKEN_COMMITMENT = capabilityCommitment(
     MAKER_CAPABILITY_DOMAIN,
@@ -236,6 +244,7 @@ void describe("the order a request stands for", () => {
     const { order, auth } = swapRequestOrder(
       request,
       quote(),
+      envelope,
       MAKER_TOKEN_COMMITMENT,
     );
     assert.deepEqual(order, {
@@ -271,12 +280,36 @@ void describe("the order a request stands for", () => {
     );
   });
 
+  void it("refuses a request that names another quote", () => {
+    refuses(
+      () =>
+        swapRequestOrder(
+          { ...parsed(), quoteDigest: `0x${"11".repeat(32)}` },
+          quote(),
+          envelope,
+          MAKER_TOKEN_COMMITMENT,
+        ),
+      "does not name",
+    );
+    refuses(
+      () =>
+        swapRequestOrder(
+          parsed(),
+          { ...quote(), buyWeiPerUnit: "1" },
+          envelope,
+          MAKER_TOKEN_COMMITMENT,
+        ),
+      "does not name",
+    );
+  });
+
   void it("refuses a request that does not belong to the quote", () => {
     refuses(
       () =>
         swapRequestOrder(
           { ...parsed(), makerQrlAccount: `Q${"7".repeat(128)}` },
           quote(),
+          envelope,
           MAKER_TOKEN_COMMITMENT,
         ),
       "maker",
@@ -286,6 +319,7 @@ void describe("the order a request stands for", () => {
         swapRequestOrder(
           { ...parsed(), asset: "USDC" },
           quote(),
+          envelope,
           MAKER_TOKEN_COMMITMENT,
         ),
       "asset",

@@ -129,7 +129,7 @@ describe("QuoteV2 in the page", () => {
       [{ asset: "QRL" }, /asset/],
       [{ asset: undefined }, /asset/],
       [{ minAssetUnits: "999999999999999" }, /minimum/],
-      [{ orderLifetimeS: 59 }, /orderLifetimeS/],
+      [{ orderLifetimeS: 179 }, /orderLifetimeS/],
       [{ sponsoredPayout: "true" }, /boolean/],
       [{ makerEthAccount: `0x${"A".repeat(40)}` }, /makerEthAccount/],
       [{ extra: 1 }, /extra/],
@@ -137,6 +137,10 @@ describe("QuoteV2 in the page", () => {
     for (const [overrides, pattern] of cases) {
       expect(() => normalizeQuoteBody({ ...quoteBody(), ...overrides })).toThrow(pattern);
     }
+  });
+
+  it("accepts the minimum order lifetime of 180 seconds", () => {
+    expect(() => normalizeQuoteBody(quoteBody({ orderLifetimeS: 180 }))).not.toThrow();
   });
 
   it("accepts one closed side", () => {
@@ -210,14 +214,19 @@ describe("SwapRequest in the page", () => {
 });
 
 describe("the order a request stands for", () => {
+  const envelope = vectors.quote.auth;
   const request = () =>
-    parseSwapRequestV1({ ...vectors.swapRequest.request, makerQrlAccount: key.account });
+    parseSwapRequestV1({
+      ...vectors.swapRequest.request,
+      makerQrlAccount: key.account,
+      quoteDigest: quoteDigest(quoteBody(), envelope),
+    });
   const makerCommitment = capabilityCommitment("maker", "ab".repeat(32));
 
   it("fills every field the contract table names", () => {
     const parsed = request();
     const ids = deriveSwapRequestIds(parsed);
-    const { order, auth } = swapRequestOrder(parsed, quoteBody(), makerCommitment);
+    const { order, auth } = swapRequestOrder(parsed, quoteBody(), envelope, makerCommitment);
     expect(order).toEqual({
       direction: parsed.direction,
       asset: parsed.asset,
@@ -238,16 +247,31 @@ describe("the order a request stands for", () => {
     expect(orderDigest(order, auth)).toMatch(/^0x[0-9a-f]{64}$/);
   });
 
+  it("refuses a request that names another quote", () => {
+    expect(() =>
+      swapRequestOrder(
+        { ...request(), quoteDigest: `0x${"11".repeat(32)}` },
+        quoteBody(),
+        envelope,
+        makerCommitment,
+      ),
+    ).toThrow(/does not name/);
+    expect(() =>
+      swapRequestOrder(request(), quoteBody({ buyWeiPerUnit: "1" }), envelope, makerCommitment),
+    ).toThrow(/does not name/);
+  });
+
   it("refuses a request that does not belong to the quote", () => {
     expect(() =>
       swapRequestOrder(
         { ...request(), makerQrlAccount: `Q${"7".repeat(128)}` },
         quoteBody(),
+        envelope,
         makerCommitment,
       ),
     ).toThrow(/maker/);
     expect(() =>
-      swapRequestOrder({ ...request(), asset: "USDC" }, quoteBody(), makerCommitment),
+      swapRequestOrder({ ...request(), asset: "USDC" }, quoteBody(), envelope, makerCommitment),
     ).toThrow(/asset/);
   });
 });

@@ -48,6 +48,8 @@ export interface FitCase {
   direction: "eth->qrl" | "qrl->eth";
   fromAmount: string;
   toAmount: string;
+  payout: "sponsored" | "self";
+  sponsoredPayout: boolean;
   fits: boolean;
 }
 
@@ -104,6 +106,11 @@ export function loadMadeToSizeVectors(): MadeToSizeVectors {
       const direction = row.direction;
       if (direction !== "eth->qrl" && direction !== "qrl->eth")
         throw new Error("fit case direction is invalid");
+      const payout = row.payout;
+      if (payout !== "sponsored" && payout !== "self")
+        throw new Error("fit case payout is invalid");
+      if (typeof q.sponsored !== "boolean")
+        throw new Error("fit case quote needs a sponsored flag");
       if (typeof row.fits !== "boolean")
         throw new Error("fit case needs a boolean");
       const asset = text(q.asset, "asset");
@@ -119,6 +126,8 @@ export function loadMadeToSizeVectors(): MadeToSizeVectors {
         direction,
         fromAmount: text(row.fromAmount, "fromAmount"),
         toAmount: text(row.toAmount, "toAmount"),
+        payout,
+        sponsoredPayout: q.sponsored,
         fits: row.fits,
       };
     }),

@@ -1176,7 +1176,8 @@ const QUOTE_V2_BODY_KEYS = [
 /** A quote issued this far ahead of the book's clock is refused. */
 const MAX_QUOTE_FUTURE_S = 30;
 /** Bounds on the life of an order made for a request, in seconds. */
-const MIN_MADE_TO_SIZE_ORDER_LIFETIME_S = 60;
+/** A request is up to 30 s old when the maker signs; the book wants 60 s of life left. */
+const MIN_MADE_TO_SIZE_ORDER_LIFETIME_S = 180;
 
 export const QUOTE_V2_FIELDS = ((): readonly {
   name: string;

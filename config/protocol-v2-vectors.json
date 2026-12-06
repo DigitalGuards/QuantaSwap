@@ -77,9 +77,11 @@
         "sell": "2020000000000000000000",
         "min": "1000000000000000",
         "maxBuy": "100000000000000000",
-        "maxSell": "50000000000000000"
+        "maxSell": "50000000000000000",
+        "sponsored": true
       },
       "direction": "qrl->eth",
+      "payout": "self",
       "fromAmount": "19800000000000000000",
       "toAmount": "10000000000000000",
       "fits": true
@@ -92,9 +94,11 @@
         "sell": "2020000000000000000000",
         "min": "1000000000000000",
         "maxBuy": "100000000000000000",
-        "maxSell": "50000000000000000"
+        "maxSell": "50000000000000000",
+        "sponsored": true
       },
       "direction": "qrl->eth",
+      "payout": "self",
       "fromAmount": "19800000000000000001",
       "toAmount": "10000000000000000",
       "fits": false
@@ -107,9 +111,11 @@
         "sell": "2020000000000000000000",
         "min": "1000000000000000",
         "maxBuy": "100000000000000000",
-        "maxSell": "50000000000000000"
+        "maxSell": "50000000000000000",
+        "sponsored": true
       },
       "direction": "qrl->eth",
+      "payout": "self",
       "fromAmount": "19799999999999999999",
       "toAmount": "10000000000000000",
       "fits": true
@@ -122,9 +128,11 @@
         "sell": "2020000000000000000000",
         "min": "1000000000000000",
         "maxBuy": "100000000000000000",
-        "maxSell": "50000000000000000"
+        "maxSell": "50000000000000000",
+        "sponsored": true
       },
       "direction": "qrl->eth",
+      "payout": "self",
       "fromAmount": "1980000000000000000",
       "toAmount": "1000000000000000",
       "fits": true
@@ -137,9 +145,11 @@
         "sell": "2020000000000000000000",
         "min": "1000000000000000",
         "maxBuy": "100000000000000000",
-        "maxSell": "50000000000000000"
+        "maxSell": "50000000000000000",
+        "sponsored": true
       },
       "direction": "qrl->eth",
+      "payout": "self",
       "fromAmount": "1979999999999998020",
       "toAmount": "999999999999999",
       "fits": false
@@ -152,9 +162,11 @@
         "sell": "2020000000000000000000",
         "min": "1000000000000000",
         "maxBuy": "100000000000000000",
-        "maxSell": "50000000000000000"
+        "maxSell": "50000000000000000",
+        "sponsored": true
       },
       "direction": "qrl->eth",
+      "payout": "self",
       "fromAmount": "198000000000000000000",
       "toAmount": "100000000000000000",
       "fits": true
@@ -167,9 +179,11 @@
         "sell": "2020000000000000000000",
         "min": "1000000000000000",
         "maxBuy": "100000000000000000",
-        "maxSell": "50000000000000000"
+        "maxSell": "50000000000000000",
+        "sponsored": true
       },
       "direction": "qrl->eth",
+      "payout": "self",
       "fromAmount": "198000000000000001980",
       "toAmount": "100000000000000001",
       "fits": false
@@ -182,9 +196,11 @@
         "sell": "2020000000000000000000",
         "min": "1000000000000000",
         "maxBuy": "100000000000000000",
-        "maxSell": "50000000000000000"
+        "maxSell": "50000000000000000",
+        "sponsored": true
       },
       "direction": "qrl->eth",
+      "payout": "self",
       "fromAmount": "1",
       "toAmount": "1000000000000000",
       "fits": false
@@ -197,9 +213,11 @@
         "sell": "2020000000000000000000",
         "min": "1000000000000000",
         "maxBuy": "100000000000000000",
-        "maxSell": "50000000000000000"
+        "maxSell": "50000000000000000",
+        "sponsored": true
       },
       "direction": "eth->qrl",
+      "payout": "self",
       "fromAmount": "10000000000000000",
       "toAmount": "20200000000000000000",
       "fits": true
@@ -212,9 +230,11 @@
         "sell": "2020000000000000000000",
         "min": "1000000000000000",
         "maxBuy": "100000000000000000",
-        "maxSell": "50000000000000000"
+        "maxSell": "50000000000000000",
+        "sponsored": true
       },
       "direction": "eth->qrl",
+      "payout": "self",
       "fromAmount": "10000000000000000",
       "toAmount": "20199999999999999999",
       "fits": false
@@ -227,9 +247,11 @@
         "sell": "2020000000000000000000",
         "min": "1000000000000000",
         "maxBuy": "100000000000000000",
-        "maxSell": "50000000000000000"
+        "maxSell": "50000000000000000",
+        "sponsored": true
       },
       "direction": "eth->qrl",
+      "payout": "self",
       "fromAmount": "10000000000000000",
       "toAmount": "20200000000000000001",
       "fits": true
@@ -242,9 +264,11 @@
         "sell": "2020000000000000000000",
         "min": "1000000000000000",
         "maxBuy": "100000000000000000",
-        "maxSell": "50000000000000000"
+        "maxSell": "50000000000000000",
+        "sponsored": true
       },
       "direction": "eth->qrl",
+      "payout": "self",
       "fromAmount": "50000000000000000",
       "toAmount": "101000000000000000000",
       "fits": true
@@ -257,9 +281,11 @@
         "sell": "2020000000000000000000",
         "min": "1000000000000000",
         "maxBuy": "100000000000000000",
-        "maxSell": "50000000000000000"
+        "maxSell": "50000000000000000",
+        "sponsored": true
       },
       "direction": "eth->qrl",
+      "payout": "self",
       "fromAmount": "50000000000000001",
       "toAmount": "101000000000000002020",
       "fits": false
@@ -272,9 +298,11 @@
         "sell": "2020000000000000000000",
         "min": "1000000000000000",
         "maxBuy": "100000000000000000",
-        "maxSell": "50000000000000000"
+        "maxSell": "50000000000000000",
+        "sponsored": true
       },
       "direction": "eth->qrl",
+      "payout": "self",
       "fromAmount": "999999999999999",
       "toAmount": "2019999999999997980",
       "fits": false
@@ -287,9 +315,11 @@
         "sell": "26000000000000000000",
         "min": "1000000",
         "maxBuy": "200000000",
-        "maxSell": "200000000"
+        "maxSell": "200000000",
+        "sponsored": true
       },
       "direction": "qrl->eth",
+      "payout": "self",
       "fromAmount": "25000000000000000000",
       "toAmount": "1000000",
       "fits": true
@@ -302,9 +332,11 @@
         "sell": "26000000000000000000",
         "min": "1000000",
         "maxBuy": "200000000",
-        "maxSell": "200000000"
+        "maxSell": "200000000",
+        "sponsored": true
       },
       "direction": "qrl->eth",
+      "payout": "self",
       "fromAmount": "37500000000000000000",
       "toAmount": "1500000",
       "fits": true
@@ -317,9 +349,11 @@
         "sell": "26000000000000000000",
         "min": "1000000",
         "maxBuy": "200000000",
-        "maxSell": "200000000"
+        "maxSell": "200000000",
+        "sponsored": true
       },
       "direction": "qrl->eth",
+      "payout": "self",
       "fromAmount": "37500000000000000001",
       "toAmount": "1500000",
       "fits": false
@@ -332,9 +366,11 @@
         "sell": "26000000000000000000",
         "min": "1000000",
         "maxBuy": "200000000",
-        "maxSell": "200000000"
+        "maxSell": "200000000",
+        "sponsored": true
       },
       "direction": "eth->qrl",
+      "payout": "self",
       "fromAmount": "2000000",
       "toAmount": "52000000000000000000",
       "fits": true
@@ -347,9 +383,11 @@
         "sell": "26000000000000000000",
         "min": "1000000",
         "maxBuy": "200000000",
-        "maxSell": "200000000"
+        "maxSell": "200000000",
+        "sponsored": true
       },
       "direction": "eth->qrl",
+      "payout": "self",
       "fromAmount": "2000000",
       "toAmount": "51999999999999999999",
       "fits": false
@@ -362,9 +400,11 @@
         "sell": "0",
         "min": "1000000",
         "maxBuy": "200000000",
-        "maxSell": "200000000"
+        "maxSell": "200000000",
+        "sponsored": true
       },
       "direction": "eth->qrl",
+      "payout": "self",
       "fromAmount": "2000000",
       "toAmount": "52000000000000000000",
       "fits": false
@@ -377,11 +417,98 @@
         "sell": "2020000000000000000000",
         "min": "1000000000000000",
         "maxBuy": "100000000000000000",
-        "maxSell": "50000000000000000"
+        "maxSell": "50000000000000000",
+        "sponsored": true
       },
       "direction": "eth->qrl",
+      "payout": "self",
       "fromAmount": "0",
       "toAmount": "1",
+      "fits": false
+    },
+    {
+      "name": "sponsored payout against a sponsoring quote",
+      "quote": {
+        "asset": "ETH",
+        "buy": "1980000000000000000000",
+        "sell": "2020000000000000000000",
+        "min": "1000000000000000",
+        "maxBuy": "100000000000000000",
+        "maxSell": "50000000000000000",
+        "sponsored": true
+      },
+      "direction": "eth->qrl",
+      "payout": "sponsored",
+      "fromAmount": "10000000000000000",
+      "toAmount": "20200000000000000000",
+      "fits": true
+    },
+    {
+      "name": "sponsored payout against a quote that does not sponsor",
+      "quote": {
+        "asset": "ETH",
+        "buy": "1980000000000000000000",
+        "sell": "2020000000000000000000",
+        "min": "1000000000000000",
+        "maxBuy": "100000000000000000",
+        "maxSell": "50000000000000000",
+        "sponsored": false
+      },
+      "direction": "eth->qrl",
+      "payout": "sponsored",
+      "fromAmount": "10000000000000000",
+      "toAmount": "20200000000000000000",
+      "fits": false
+    },
+    {
+      "name": "self payout against a quote that does not sponsor",
+      "quote": {
+        "asset": "ETH",
+        "buy": "1980000000000000000000",
+        "sell": "2020000000000000000000",
+        "min": "1000000000000000",
+        "maxBuy": "100000000000000000",
+        "maxSell": "50000000000000000",
+        "sponsored": false
+      },
+      "direction": "eth->qrl",
+      "payout": "self",
+      "fromAmount": "10000000000000000",
+      "toAmount": "20200000000000000000",
+      "fits": true
+    },
+    {
+      "name": "QRL under the protocol minimum",
+      "quote": {
+        "asset": "ETH",
+        "buy": "1980000000000000000000",
+        "sell": "2020000000000000000000",
+        "min": "1000000000000000",
+        "maxBuy": "100000000000000000",
+        "maxSell": "50000000000000000",
+        "sponsored": true
+      },
+      "direction": "eth->qrl",
+      "payout": "self",
+      "fromAmount": "10000000000000000",
+      "toAmount": "999999999999999",
+      "fits": false
+    },
+    {
+      "name": "QRL over the protocol maximum",
+      "quote": {
+        "asset": "ETH",
+        "buy": "1980000000000000000000",
+        "sell": "2020000000000000000000",
+        "min": "1000000000000000",
+        "maxBuy": "100000000000000000",
+        "maxSell": "50000000000000000",
+        "sponsored": true
+      },
+      "direction": "eth->qrl",
+      "payout": "self",
+      "fromAmount": "10000000000000000",
+      "toAmount": "1000000000000000000000001",
       "fits": false
     }
   ]

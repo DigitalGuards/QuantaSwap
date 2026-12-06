@@ -1308,7 +1308,8 @@ export type MakerOrderAuthV2 = MakerOrderAuthV1;
 
 /** A quote issued this far ahead of the verifier's clock is refused. */
 const MAX_QUOTE_FUTURE_S = 30;
-const MIN_MADE_TO_SIZE_ORDER_LIFETIME_S = 60;
+/** A request is up to 30 s old when the maker signs; the book wants 60 s of life left. */
+const MIN_MADE_TO_SIZE_ORDER_LIFETIME_S = 180;
 const QUOTE_V2_BODY_KEYS = [
   "makerEthAccount",
   "makerQrlAccount",
@@ -1713,8 +1714,11 @@ export type MadeToSizeOrderAuth = Pick<
 export function swapRequestOrder(
   request: SwapRequestV1,
   quote: QuoteV2Body,
+  envelope: QuoteV2Envelope,
   makerTokenCommitment: string,
 ): { order: CanonicalOrderV1Body; auth: MadeToSizeOrderAuth } {
+  if (computeQuoteDigest(quote, envelope) !== request.quoteDigest)
+    throw new Error("request does not name this quote");
   if (request.makerQrlAccount !== quote.makerQrlAccount)
     throw new Error("request maker differs from the quote maker");
   if (request.asset !== quote.asset)

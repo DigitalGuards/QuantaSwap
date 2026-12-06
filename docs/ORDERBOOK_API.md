@@ -1147,7 +1147,7 @@ A quote is a body plus the standard proof envelope (`auth`, as for
 | `minAssetUnits`     | string  | Smallest order, in the asset's base units                                                                     |
 | `maxBuyAssetUnits`  | string  | Largest order right now when the user gives the asset, in base units. A live limit                            |
 | `maxSellAssetUnits` | string  | Largest order right now when the user receives the asset, in base units. A live limit                         |
-| `orderLifetimeS`    | integer | Life of a made-to-size order in seconds, 60 to 172800                                                         |
+| `orderLifetimeS`    | integer | Life of a made-to-size order in seconds, 180 to 172800                                                        |
 | `sponsoredPayout`   | boolean | The maker sends the taker's payout and pays that fee                                                          |
 
 `auth.issuedAt`, `auth.expiresAt` and `auth.nonce` complete the signed message
@@ -1234,7 +1234,8 @@ bound still applies to them, so a deployment with a house maker lists it in
 `ORDERBOOK_QUOTE_RESERVED` and gives it a source of its own. The body cap is
 the signed-protocol cap of 32 KiB. The route is mutation-class for rate limits
 and uses the taker admission lane, so a flood of takers can delay a quote but
-a quote lives for 90 s and a maker republishes every tick.
+a quote lives at most 120 s (the reference maker uses 90 s) and a maker
+republishes every tick.
 
 Errors: `400` (validation), `401` (bad proof), `409`, `413`, `415`, `429`,
 `503`.
@@ -1260,7 +1261,8 @@ more than 30 s gets a request refused.
 unless the fields are well formed (`400`), `issuedAt` is within 30 s of the
 book's clock (`400`), a live quote of `makerQrlAccount` with that `quoteDigest`
 exists (`409`), and the amounts lie inside the protocol amount bounds on both sides, the QRL
-side included, then pass the fit check and the size limits of that quote
+side included, and a `"sponsored"` payout is refused when the quote says `sponsoredPayout`
+is false, then pass the fit check and the size limits of that quote
 (`400`). An identical request that is still pending answers `200` with the
 same identifiers and spends no slot.
 

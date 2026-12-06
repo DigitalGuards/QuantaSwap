@@ -189,6 +189,11 @@ void describe("QuoteV2", () => {
     }
   });
 
+  void it("accepts the minimum order lifetime of 180 seconds", () => {
+    const { quote, auth } = signed({ orderLifetimeS: 180 });
+    assert.doesNotThrow(() => verifyQuoteV2(quote, auth, { now: NOW }));
+  });
+
   void it("accepts a quote with one closed side and refuses both closed", () => {
     for (const open of [{ buyWeiPerUnit: "0" }, { sellWeiPerUnit: "0" }]) {
       const { quote, auth } = signed(open);
@@ -264,7 +269,7 @@ void describe("QuoteV2", () => {
       { buyWeiPerUnit: "05" },
       { sellWeiPerUnit: "-1" },
       { orderLifetimeS: "480" },
-      { orderLifetimeS: 59 },
+      { orderLifetimeS: 179 },
       { orderLifetimeS: 48 * 3600 + 1 },
       { sponsoredPayout: "true" },
     ]) {

@@ -61,6 +61,7 @@ function refusedWith(run: () => unknown, status: number): void {
 function quoteBodyOf(
   fit: Pick<
     FitCase,
+    | "sponsoredPayout"
     | "asset"
     | "buyWeiPerUnit"
     | "sellWeiPerUnit"
@@ -79,12 +80,15 @@ function quoteBodyOf(
     maxBuyAssetUnits: fit.maxBuyAssetUnits,
     maxSellAssetUnits: fit.maxSellAssetUnits,
     orderLifetimeS: 480,
-    sponsoredPayout: true,
+    sponsoredPayout: fit.sponsoredPayout,
   };
 }
 
 function requestBodyOf(
-  fit: Pick<FitCase, "asset" | "direction" | "fromAmount" | "toAmount">,
+  fit: Pick<
+    FitCase,
+    "asset" | "direction" | "fromAmount" | "toAmount" | "payout"
+  >,
 ): SwapRequestV1 {
   return {
     v: 1,
@@ -96,7 +100,7 @@ function requestBodyOf(
     toAmount: fit.toAmount,
     takerEthAccount: `0x${"2".repeat(40)}`,
     takerQrlAccount: `Q${"3".repeat(128)}`,
-    payout: "self",
+    payout: fit.payout,
     issuedAt: T0,
     expiresAt: T0 + 30,
     nonce: `0x${"47".repeat(32)}`,
@@ -299,6 +303,42 @@ void describe("QuoteTable", () => {
     refusedWith(
       () => table.submit(...submitArgs(quoteFor(testKey(73), T0)), "same"),
       429,
+    );
+  });
+
+  void it("keeps a signer with the source that first stored it", () => {
+    const clock = new Clock(T0);
+    const table = new QuoteTable({ now: clock.now });
+    const [k1, k2, k3, k4] = [30, 31, 32, 33].map((seed) => testKey(seed));
+    assert.ok(k1 && k2 && k3 && k4);
+    table.submit(...submitArgs(quoteFor(k1, T0)), "Q");
+    table.submit(...submitArgs(quoteFor(k2, T0)), "Q");
+    clock.seconds = T0 + 1;
+    table.submit(...submitArgs(quoteFor(k1, T0 + 1)), "P");
+    table.submit(...submitArgs(quoteFor(k2, T0 + 1)), "P");
+    refusedWith(
+      () => table.submit(...submitArgs(quoteFor(k3, T0 + 1)), "Q"),
+      429,
+    );
+    // Source P holds no signer, so it can still add two of its own.
+    table.submit(...submitArgs(quoteFor(k3, T0 + 1)), "P");
+    table.submit(...submitArgs(quoteFor(k4, T0 + 1)), "P");
+  });
+
+  void it("refuses a replay of a replaced quote after its replacement expired", () => {
+    const clock = new Clock(100);
+    const table = new QuoteTable({ now: clock.now });
+    const a = quoteFor(key, 100, {}, 120);
+    table.submit(...submitArgs(a), "m");
+    clock.seconds = 110;
+    table.submit(...submitArgs(quoteFor(key, 110, {}, 20)), "m");
+    clock.seconds = 131;
+    assert.equal(table.list().length, 0);
+    refusedWith(() => table.submit(...submitArgs(a), "m"), 409);
+    // Newer issuance is accepted again.
+    assert.equal(
+      table.submit(...submitArgs(quoteFor(key, 131, {}, 90)), "m"),
+      "stored",
     );
   });
 
@@ -620,6 +660,57 @@ void describe("RequestTable", () => {
     const later = refreshQuote(quotes, clock.seconds);
     assert.doesNotThrow(() =>
       requests.submit(requestFor(later, clock.seconds), "a"),
+    );
+  });
+
+  void it("refuses a sponsored payout against a quote that does not sponsor", () => {
+    const clock = new Clock(T0);
+    const quotes = new QuoteTable({ now: clock.now });
+    quotes.submit(
+      ...submitArgs(quoteFor(key, T0, { sponsoredPayout: false }, 120)),
+      "m",
+    );
+    const requests = new RequestTable({ now: clock.now, quotes });
+    const digest = quotes.list()[0]?.quoteDigest ?? "";
+    refusedWith(
+      () =>
+        requests.submit(requestFor(digest, T0, { payout: "sponsored" }), "a"),
+      400,
+    );
+    assert.doesNotThrow(() =>
+      requests.submit(requestFor(digest, T0, { payout: "self" }), "b"),
+    );
+  });
+
+  void it("keeps a source at its daily limit refused after many other sources", () => {
+    const { clock, quotes } = setup();
+    const bounded = new RequestTable({
+      now: clock.now,
+      quotes,
+      maxTrackedSources: 10,
+    });
+    for (let index = 0; index < 20; index += 1) {
+      clock.seconds = T0 + index * 601;
+      bounded.submit(
+        requestFor(refreshQuote(quotes, clock.seconds), clock.seconds),
+        "a",
+      );
+    }
+    for (let index = 0; index < 40; index += 1) {
+      clock.seconds += 31;
+      bounded.submit(
+        requestFor(refreshQuote(quotes, clock.seconds), clock.seconds),
+        `other${String(index)}`,
+      );
+    }
+    clock.seconds += 31;
+    refusedWith(
+      () =>
+        bounded.submit(
+          requestFor(refreshQuote(quotes, clock.seconds), clock.seconds),
+          "a",
+        ),
+      429,
     );
   });
 

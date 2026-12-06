@@ -1475,7 +1475,8 @@ export type ProtocolAuthV2 = ProtocolAuthV1;
 
 /** A quote issued this far ahead of the verifier's clock is refused. */
 const MAX_QUOTE_FUTURE_S = 30;
-const MIN_MADE_TO_SIZE_ORDER_LIFETIME_S = 60;
+/** A request is up to 30 s old when the maker signs; the book wants 60 s of life left. */
+const MIN_MADE_TO_SIZE_ORDER_LIFETIME_S = 180;
 const QUOTE_V2_BODY_KEYS = [
   "makerEthAccount",
   "makerQrlAccount",
@@ -1652,7 +1653,7 @@ export function quoteDigest(body: QuoteV2Body, envelope: QuoteV2Envelope): strin
 export function verifyQuoteV2(
   rawQuote: unknown,
   rawAuth: unknown,
-  options: { now?: number; allowExpired?: boolean } = {},
+  options: { now: number; allowExpired?: boolean },
 ): VerifiedQuoteV2 {
   const quote = normalizeQuoteBody(rawQuote);
   const input = exactRecord(rawAuth, "auth", [
@@ -1682,7 +1683,9 @@ export function verifyQuoteV2(
     publicKey: exactText(pick(input, "publicKey"), "auth.publicKey", PUBLIC_KEY_RE),
     descriptor: exactText(pick(input, "descriptor"), "auth.descriptor", DESCRIPTOR_RE),
   };
-  const now = options.now ?? Math.floor(Date.now() / 1000);
+  // The clock comes from the caller: a time taken from the maker or the book,
+  // never the device clock, which may be off by more than the allowed skew.
+  const now = options.now;
   if (auth.expiresAt <= auth.issuedAt) throw new Error("quote expiry must follow issuance");
   if (auth.expiresAt - auth.issuedAt > QUOTE_V2_MAX_LIFETIME_S)
     throw new Error("quote lifetime exceeds 120 seconds");
@@ -1817,8 +1820,11 @@ export type MadeToSizeOrderAuth = Pick<
 export function swapRequestOrder(
   request: SwapRequestV1,
   quote: QuoteV2Body,
+  envelope: QuoteV2Envelope,
   makerTokenCommitment: string,
 ): { order: CreateOrderBody; auth: MadeToSizeOrderAuth } {
+  if (quoteDigest(quote, envelope) !== request.quoteDigest)
+    throw new Error("request does not name this quote");
   if (request.makerQrlAccount !== quote.makerQrlAccount)
     throw new Error("request maker differs from the quote maker");
   if (request.asset !== quote.asset) throw new Error("request asset differs from the quote asset");
