@@ -491,16 +491,16 @@ describe("the Swap press", () => {
       Promise.resolve({ requestDigest: `0x${"00".repeat(32)}`, orderId: "0".repeat(64) });
     await run(
       () => Promise.reject(new TypeError("down")),
-      "The order book did not answer. Nothing was signed and nothing moved.",
+      "The order book could not take the request. Nothing was signed and nothing moved.",
     );
     await run(
       () => Promise.reject(new OrderBookHttpError("bad", 400)),
-      "The request was refused. Nothing was signed and nothing moved.",
+      "The order book could not take the request. Nothing was signed and nothing moved.",
     );
     await run(
       () =>
         Promise.reject(new OrderBookHttpError("this source already has a pending request", 429)),
-      "A request of yours is still waiting. Try again in half a minute.",
+      "A request from this network is still waiting. Try again in half a minute.",
     );
     await run(
       () => Promise.reject(new OrderBookBusyError("slow", 125)),
@@ -562,7 +562,7 @@ describe("the Swap press", () => {
     expect(postSwapRequest).toHaveBeenCalledTimes(1);
   });
 
-  it("a price change with no newer quote says the maker did not answer", async () => {
+  it("a price change with no newer quote says the maker is offline", async () => {
     mount([signer]);
     await flush(0);
     type("swap-pay", "0.01");
@@ -571,9 +571,7 @@ describe("the Swap press", () => {
       fireEvent.click(swapButton());
       await vi.advanceTimersByTimeAsync(0);
     });
-    expect(
-      screen.getByText("House did not answer. Nothing was signed and nothing moved."),
-    ).toBeTruthy();
+    expect(screen.getByText("House is offline.")).toBeTruthy();
   });
 });
 

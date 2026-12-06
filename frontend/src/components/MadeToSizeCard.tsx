@@ -210,7 +210,7 @@ function MadeToSizeCard({
       case "price-changed": {
         const next = quoteFor(quotesRef.current, signer.id, sent.asset);
         if (next === null || next.verified.quoteDigest === sentQuote.verified.quoteDigest) {
-          return noAnswer;
+          return { kind: "text", text: `${label} is offline.` };
         }
         setTyped("pay");
         setText(
@@ -229,18 +229,14 @@ function MadeToSizeCard({
         return {
           kind: "text",
           text: outcome.pending
-            ? "A request of yours is still waiting. Try again in half a minute."
+            ? "A request from this network is still waiting. Try again in half a minute."
             : "Too many requests from this network. Try again later.",
         };
       case "book-down":
-        return {
-          kind: "text",
-          text: "The order book did not answer. Nothing was signed and nothing moved.",
-        };
       case "refused":
         return {
           kind: "text",
-          text: "The request was refused. Nothing was signed and nothing moved.",
+          text: "The order book could not take the request. Nothing was signed and nothing moved.",
         };
       case "mismatch":
       case "order":
