@@ -20,5 +20,369 @@
     "intentDigest": "0x2273209b1254140f94cac8f4f47e2eed7276b894c05122a7818fba6842e2e6f8",
     "fillDigest": "0x1902ea73384c00f95ba3e373fdd3199925f758bd73fb7cf79dcdcc407004607a",
     "cancelDigest": "0xa78d77cc128303c1f26cee568d97a0d0d1a2f788265eb9d9fa9cca4904b304f0"
-  }
+  },
+  "quote": {
+    "body": {
+      "makerEthAccount": "0x1111111111111111111111111111111111111111",
+      "makerQrlAccount": "Q22222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222",
+      "asset": "ETH",
+      "buyWeiPerUnit": "1980000000000000000000",
+      "sellWeiPerUnit": "2020000000000000000000",
+      "minAssetUnits": "1000000000000000",
+      "maxBuyAssetUnits": "100000000000000000",
+      "maxSellAssetUnits": "50000000000000000",
+      "orderLifetimeS": 480,
+      "sponsoredPayout": true
+    },
+    "auth": {
+      "issuedAt": 1800000000,
+      "expiresAt": 1800000090,
+      "nonce": "0x4646464646464646464646464646464646464646464646464646464646464646"
+    },
+    "expected": {
+      "quoteDigest": "0x834df781af17a0c58e3ec3b4fe539761660bb5948f7980c2d13afe1f54544013"
+    }
+  },
+  "swapRequest": {
+    "request": {
+      "v": 1,
+      "makerQrlAccount": "Q22222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222",
+      "quoteDigest": "0x834df781af17a0c58e3ec3b4fe539761660bb5948f7980c2d13afe1f54544013",
+      "direction": "eth->qrl",
+      "asset": "ETH",
+      "fromAmount": "10000000000000000",
+      "toAmount": "20200000000000000000",
+      "takerEthAccount": "0x2222222222222222222222222222222222222222",
+      "takerQrlAccount": "Q33333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333",
+      "payout": "sponsored",
+      "issuedAt": 1800000010,
+      "expiresAt": 1800000040,
+      "nonce": "0x4747474747474747474747474747474747474747474747474747474747474747"
+    },
+    "expected": {
+      "canonical": "[1,\"Q22222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222\",\"0x834df781af17a0c58e3ec3b4fe539761660bb5948f7980c2d13afe1f54544013\",\"eth->qrl\",\"ETH\",\"10000000000000000\",\"20200000000000000000\",\"0x2222222222222222222222222222222222222222\",\"Q33333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333\",\"sponsored\",1800000010,1800000040,\"0x4747474747474747474747474747474747474747474747474747474747474747\"]",
+      "requestDigest": "0xadad1e53a115f1facde4a53f2116eab757efe00f2c93ac98279f3548478fc68e",
+      "orderNonce": "0x8f656c26c2c89d529f46423f6a547adb824a4409dcab0a9e67abdaa9ac428d50",
+      "shareToken": "37bcc41edef1fcf5ccd446ddcdeade6f63e52c93ec1d9820811982ebd2b031b7",
+      "shareTokenCommitment": "0x4ede359452cb04a57e7ef4a357998902f7cb94e455e87c945f2587ac0bece0fd",
+      "orderId": "18db4c3411076dc25c91b3ee6ea27368bd54a0d30782caac9fdd88e40cb55b77"
+    }
+  },
+  "fitCases": [
+    {
+      "name": "user gives ETH, exact price",
+      "quote": {
+        "asset": "ETH",
+        "buy": "1980000000000000000000",
+        "sell": "2020000000000000000000",
+        "min": "1000000000000000",
+        "maxBuy": "100000000000000000",
+        "maxSell": "50000000000000000"
+      },
+      "direction": "qrl->eth",
+      "fromAmount": "19800000000000000000",
+      "toAmount": "10000000000000000",
+      "fits": true
+    },
+    {
+      "name": "user gives ETH, one wei of QRL too many",
+      "quote": {
+        "asset": "ETH",
+        "buy": "1980000000000000000000",
+        "sell": "2020000000000000000000",
+        "min": "1000000000000000",
+        "maxBuy": "100000000000000000",
+        "maxSell": "50000000000000000"
+      },
+      "direction": "qrl->eth",
+      "fromAmount": "19800000000000000001",
+      "toAmount": "10000000000000000",
+      "fits": false
+    },
+    {
+      "name": "user gives ETH, less QRL than the price",
+      "quote": {
+        "asset": "ETH",
+        "buy": "1980000000000000000000",
+        "sell": "2020000000000000000000",
+        "min": "1000000000000000",
+        "maxBuy": "100000000000000000",
+        "maxSell": "50000000000000000"
+      },
+      "direction": "qrl->eth",
+      "fromAmount": "19799999999999999999",
+      "toAmount": "10000000000000000",
+      "fits": true
+    },
+    {
+      "name": "user gives ETH, at the minimum",
+      "quote": {
+        "asset": "ETH",
+        "buy": "1980000000000000000000",
+        "sell": "2020000000000000000000",
+        "min": "1000000000000000",
+        "maxBuy": "100000000000000000",
+        "maxSell": "50000000000000000"
+      },
+      "direction": "qrl->eth",
+      "fromAmount": "1980000000000000000",
+      "toAmount": "1000000000000000",
+      "fits": true
+    },
+    {
+      "name": "user gives ETH, below the minimum",
+      "quote": {
+        "asset": "ETH",
+        "buy": "1980000000000000000000",
+        "sell": "2020000000000000000000",
+        "min": "1000000000000000",
+        "maxBuy": "100000000000000000",
+        "maxSell": "50000000000000000"
+      },
+      "direction": "qrl->eth",
+      "fromAmount": "1979999999999998020",
+      "toAmount": "999999999999999",
+      "fits": false
+    },
+    {
+      "name": "user gives ETH, at the live maximum",
+      "quote": {
+        "asset": "ETH",
+        "buy": "1980000000000000000000",
+        "sell": "2020000000000000000000",
+        "min": "1000000000000000",
+        "maxBuy": "100000000000000000",
+        "maxSell": "50000000000000000"
+      },
+      "direction": "qrl->eth",
+      "fromAmount": "198000000000000000000",
+      "toAmount": "100000000000000000",
+      "fits": true
+    },
+    {
+      "name": "user gives ETH, above the live maximum",
+      "quote": {
+        "asset": "ETH",
+        "buy": "1980000000000000000000",
+        "sell": "2020000000000000000000",
+        "min": "1000000000000000",
+        "maxBuy": "100000000000000000",
+        "maxSell": "50000000000000000"
+      },
+      "direction": "qrl->eth",
+      "fromAmount": "198000000000000001980",
+      "toAmount": "100000000000000001",
+      "fits": false
+    },
+    {
+      "name": "user gives ETH, buying side closed",
+      "quote": {
+        "asset": "ETH",
+        "buy": "0",
+        "sell": "2020000000000000000000",
+        "min": "1000000000000000",
+        "maxBuy": "100000000000000000",
+        "maxSell": "50000000000000000"
+      },
+      "direction": "qrl->eth",
+      "fromAmount": "1",
+      "toAmount": "1000000000000000",
+      "fits": false
+    },
+    {
+      "name": "user gives QRL, exact price",
+      "quote": {
+        "asset": "ETH",
+        "buy": "1980000000000000000000",
+        "sell": "2020000000000000000000",
+        "min": "1000000000000000",
+        "maxBuy": "100000000000000000",
+        "maxSell": "50000000000000000"
+      },
+      "direction": "eth->qrl",
+      "fromAmount": "10000000000000000",
+      "toAmount": "20200000000000000000",
+      "fits": true
+    },
+    {
+      "name": "user gives QRL, one wei of QRL short",
+      "quote": {
+        "asset": "ETH",
+        "buy": "1980000000000000000000",
+        "sell": "2020000000000000000000",
+        "min": "1000000000000000",
+        "maxBuy": "100000000000000000",
+        "maxSell": "50000000000000000"
+      },
+      "direction": "eth->qrl",
+      "fromAmount": "10000000000000000",
+      "toAmount": "20199999999999999999",
+      "fits": false
+    },
+    {
+      "name": "user gives QRL, more QRL than the price",
+      "quote": {
+        "asset": "ETH",
+        "buy": "1980000000000000000000",
+        "sell": "2020000000000000000000",
+        "min": "1000000000000000",
+        "maxBuy": "100000000000000000",
+        "maxSell": "50000000000000000"
+      },
+      "direction": "eth->qrl",
+      "fromAmount": "10000000000000000",
+      "toAmount": "20200000000000000001",
+      "fits": true
+    },
+    {
+      "name": "user gives QRL, at the live maximum",
+      "quote": {
+        "asset": "ETH",
+        "buy": "1980000000000000000000",
+        "sell": "2020000000000000000000",
+        "min": "1000000000000000",
+        "maxBuy": "100000000000000000",
+        "maxSell": "50000000000000000"
+      },
+      "direction": "eth->qrl",
+      "fromAmount": "50000000000000000",
+      "toAmount": "101000000000000000000",
+      "fits": true
+    },
+    {
+      "name": "user gives QRL, above the live maximum",
+      "quote": {
+        "asset": "ETH",
+        "buy": "1980000000000000000000",
+        "sell": "2020000000000000000000",
+        "min": "1000000000000000",
+        "maxBuy": "100000000000000000",
+        "maxSell": "50000000000000000"
+      },
+      "direction": "eth->qrl",
+      "fromAmount": "50000000000000001",
+      "toAmount": "101000000000000002020",
+      "fits": false
+    },
+    {
+      "name": "user gives QRL, below the minimum",
+      "quote": {
+        "asset": "ETH",
+        "buy": "1980000000000000000000",
+        "sell": "2020000000000000000000",
+        "min": "1000000000000000",
+        "maxBuy": "100000000000000000",
+        "maxSell": "50000000000000000"
+      },
+      "direction": "eth->qrl",
+      "fromAmount": "999999999999999",
+      "toAmount": "2019999999999997980",
+      "fits": false
+    },
+    {
+      "name": "user gives USDC, exact price",
+      "quote": {
+        "asset": "USDC",
+        "buy": "25000000000000000000",
+        "sell": "26000000000000000000",
+        "min": "1000000",
+        "maxBuy": "200000000",
+        "maxSell": "200000000"
+      },
+      "direction": "qrl->eth",
+      "fromAmount": "25000000000000000000",
+      "toAmount": "1000000",
+      "fits": true
+    },
+    {
+      "name": "user gives USDC, fractional price edge",
+      "quote": {
+        "asset": "USDC",
+        "buy": "25000000000000000000",
+        "sell": "26000000000000000000",
+        "min": "1000000",
+        "maxBuy": "200000000",
+        "maxSell": "200000000"
+      },
+      "direction": "qrl->eth",
+      "fromAmount": "37500000000000000000",
+      "toAmount": "1500000",
+      "fits": true
+    },
+    {
+      "name": "user gives USDC, one wei over",
+      "quote": {
+        "asset": "USDC",
+        "buy": "25000000000000000000",
+        "sell": "26000000000000000000",
+        "min": "1000000",
+        "maxBuy": "200000000",
+        "maxSell": "200000000"
+      },
+      "direction": "qrl->eth",
+      "fromAmount": "37500000000000000001",
+      "toAmount": "1500000",
+      "fits": false
+    },
+    {
+      "name": "user gives QRL for USDC, exact price",
+      "quote": {
+        "asset": "USDC",
+        "buy": "25000000000000000000",
+        "sell": "26000000000000000000",
+        "min": "1000000",
+        "maxBuy": "200000000",
+        "maxSell": "200000000"
+      },
+      "direction": "eth->qrl",
+      "fromAmount": "2000000",
+      "toAmount": "52000000000000000000",
+      "fits": true
+    },
+    {
+      "name": "user gives QRL for USDC, one wei short",
+      "quote": {
+        "asset": "USDC",
+        "buy": "25000000000000000000",
+        "sell": "26000000000000000000",
+        "min": "1000000",
+        "maxBuy": "200000000",
+        "maxSell": "200000000"
+      },
+      "direction": "eth->qrl",
+      "fromAmount": "2000000",
+      "toAmount": "51999999999999999999",
+      "fits": false
+    },
+    {
+      "name": "user gives QRL for USDC, selling side closed",
+      "quote": {
+        "asset": "USDC",
+        "buy": "25000000000000000000",
+        "sell": "0",
+        "min": "1000000",
+        "maxBuy": "200000000",
+        "maxSell": "200000000"
+      },
+      "direction": "eth->qrl",
+      "fromAmount": "2000000",
+      "toAmount": "52000000000000000000",
+      "fits": false
+    },
+    {
+      "name": "zero asset amount",
+      "quote": {
+        "asset": "ETH",
+        "buy": "1980000000000000000000",
+        "sell": "2020000000000000000000",
+        "min": "1000000000000000",
+        "maxBuy": "100000000000000000",
+        "maxSell": "50000000000000000"
+      },
+      "direction": "eth->qrl",
+      "fromAmount": "0",
+      "toAmount": "1",
+      "fits": false
+    }
+  ]
 }

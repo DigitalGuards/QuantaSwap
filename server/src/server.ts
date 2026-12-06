@@ -42,11 +42,13 @@ import {
 } from "./admission.js";
 import { ApiError, OrderStore, OrderStorePersistenceError } from "./store.js";
 import { verifyOrderV1 } from "./order-signing.js";
+import { QuoteTable, RequestTable } from "./quotes.js";
 import { BoundedSseWriter } from "./stream.js";
 
 const config = readConfig();
 const MAX_BODY_BYTES = 4096;
 const MAX_SIGNED_BODY_BYTES = 32 * 1024;
+const QRL_ACCOUNT_RE = /^Q[0-9a-f]{128}$/;
 let shuttingDown = false;
 
 // Naive per-IP rate limit, resets every minute. Enough to blunt scripted
@@ -634,6 +636,33 @@ const peerSyncTimer =
 peerSyncTimer?.unref();
 if (config.federationPeers.length > 0)
   setImmediate(() => void peerSync.syncAll());
+// Made-to-size quotes and requests live in memory only. They never reach the
+// orders file, the federation feed or /api/status.
+const bookClockS = (): number => Math.floor(Date.now() / 1000);
+const quoteTable = new QuoteTable({
+  now: bookClockS,
+  reserved: config.quoteReservedAccounts,
+});
+const requestTable = new RequestTable({ now: bookClockS, quotes: quoteTable });
+
+function bodyMember(body: Record<string, unknown>, key: string): unknown {
+  return body[key];
+}
+
+function requireExactKeys(
+  body: Record<string, unknown>,
+  keys: readonly string[],
+): void {
+  const actual = Object.keys(body).sort();
+  const expected = [...keys].sort();
+  if (
+    actual.length !== expected.length ||
+    actual.some((key, index) => key !== expected[index])
+  ) {
+    throw new ApiError(400, "request body has unexpected fields");
+  }
+}
+
 const ORDER_ID_RE = /^(?:[0-9a-f]{16}|[0-9a-f]{64})$/;
 /** Methods that can change durable state. */
 const MUTATION_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
@@ -853,6 +882,7 @@ function corsMode(method: string, path: string): CorsMode {
     (path === "/api/health" ||
       path === "/api/status" ||
       path === "/api/orders" ||
+      path === "/api/quotes" ||
       path === "/api/orders/stream" ||
       path === "/api/federation/v2/events")
     ? "public-read"
@@ -1085,6 +1115,45 @@ async function dispatch(
   }
   if (method === "GET" && path === "/api/orders") {
     sendJson(res, 200, { orders: store.listOpen() });
+    return;
+  }
+  if (method === "GET" && path === "/api/quotes") {
+    sendJson(res, 200, { quotes: quoteTable.list() });
+    return;
+  }
+  if (method === "POST" && path === "/api/quotes") {
+    const body = await readJsonBody(req, res, ip, lane, MAX_SIGNED_BODY_BYTES);
+    await withMutationSlot(res, ip, lane, async () => {
+      requireExactKeys(body, ["quote", "auth"]);
+      const result = quoteTable.submit(
+        bodyMember(body, "quote"),
+        bodyMember(body, "auth"),
+        ip,
+      );
+      sendJson(res, result === "stored" ? 201 : 200, { result });
+      await Promise.resolve();
+    });
+    return;
+  }
+  if (method === "GET" && path === "/api/requests") {
+    const maker = url.searchParams.get("maker");
+    if (maker === null || !QRL_ACCOUNT_RE.test(maker)) {
+      throw new ApiError(400, "maker must be a lower-case 64-byte QRL account");
+    }
+    sendJson(res, 200, { requests: requestTable.pendingFor(maker) });
+    return;
+  }
+  if (method === "POST" && path === "/api/requests") {
+    const body = await readJsonBody(req, res, ip, lane);
+    await withMutationSlot(res, ip, lane, async () => {
+      requireExactKeys(body, ["request"]);
+      const result = requestTable.submit(bodyMember(body, "request"), ip);
+      sendJson(res, result.duplicate ? 200 : 201, {
+        requestDigest: result.requestDigest,
+        orderId: result.orderId,
+      });
+      await Promise.resolve();
+    });
     return;
   }
   if (method === "POST" && path === "/api/orders") {

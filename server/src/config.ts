@@ -17,6 +17,8 @@ export interface ServerConfig {
   federationSyncMs: number;
   federationRequestTimeoutMs: number;
   corsOrigins: string[];
+  /** Signer accounts whose made-to-size quotes bypass the table bound. */
+  quoteReservedAccounts: string[];
   presenceTtlS: number;
   proxyTrust: ProxyTrust;
   requestTimeoutMs: number;
@@ -219,6 +221,19 @@ function federationReadToken(env: NodeJS.ProcessEnv): string | null {
   return raw;
 }
 
+function quoteReservedAccounts(env: NodeJS.ProcessEnv): string[] {
+  const accounts = csvEnv(env, "ORDERBOOK_QUOTE_RESERVED");
+  if (accounts.length > 16)
+    throw new Error("ORDERBOOK_QUOTE_RESERVED lists at most 16 accounts");
+  for (const account of accounts) {
+    if (!/^Q[0-9a-f]{128}$/.test(account))
+      throw new Error(
+        "ORDERBOOK_QUOTE_RESERVED entries must be lower-case 64-byte QRL accounts",
+      );
+  }
+  return accounts;
+}
+
 function corsOrigins(env: NodeJS.ProcessEnv): string[] {
   return csvEnv(env, "ORDERBOOK_CORS_ORIGINS").map((raw) => {
     let url: URL;
@@ -395,6 +410,7 @@ export function readConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
       120_000,
     ),
     corsOrigins: corsOrigins(env),
+    quoteReservedAccounts: quoteReservedAccounts(env),
     presenceTtlS: integerEnv(env, "PRESENCE_TTL_S", 90, 1, 3600),
     proxyTrust: rawProxyTrust,
     requestTimeoutMs: integerEnv(

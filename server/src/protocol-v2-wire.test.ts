@@ -282,3 +282,46 @@ it("authenticates exact V2 bytes and all 64 signer bytes under the message conte
     secretKey.fill(0);
   }
 });
+
+void it("keeps the three copies of the wire file byte-identical", () => {
+  const server = readFileSync(
+    new URL(
+      "./protocol-v2-wire.ts",
+      import.meta.url.replace("/dist/", "/src/"),
+    ),
+  );
+  for (const relative of [
+    "../../frontend/src/lib/protocol-v2-wire.ts",
+    "../../marketmaker/src/protocol-v2-wire.ts",
+  ]) {
+    const other = readFileSync(
+      new URL(relative, import.meta.url.replace("/dist/", "/src/")),
+    );
+    assert.equal(Buffer.compare(server, other), 0, relative);
+  }
+});
+
+void it("lists QuoteV2 in the order the contract fixes", () => {
+  assert.deepEqual(
+    (PROTOCOL_V2_FIELDS.QuoteV2 ?? []).map((field) => field.name),
+    [
+      "makerEthAccount",
+      "makerQrlAccount",
+      "asset",
+      "buyWeiPerUnit",
+      "sellWeiPerUnit",
+      "minAssetUnits",
+      "maxBuyAssetUnits",
+      "maxSellAssetUnits",
+      "orderLifetimeS",
+      "sponsoredPayout",
+      "issuedAt",
+      "expiresAt",
+      "nonce",
+      "ethChainId",
+      "ethHtlc",
+      "qrlChainId",
+      "qrlHtlc",
+    ],
+  );
+});

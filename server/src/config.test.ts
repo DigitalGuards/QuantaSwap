@@ -376,4 +376,21 @@ describe("order-book runtime configuration", () => {
     });
     assert.deepEqual(config.federationPeerTokens, [token]);
   });
+
+  void it("reads the reserved quote accounts and refuses malformed ones", () => {
+    const account = `Q${"a".repeat(128)}`;
+    assert.deepEqual(readConfig({}).quoteReservedAccounts, []);
+    assert.deepEqual(
+      readConfig({ ORDERBOOK_QUOTE_RESERVED: account }).quoteReservedAccounts,
+      [account],
+    );
+    for (const bad of ["Q12", `Q${"A".repeat(128)}`, `${account},${account}`]) {
+      assert.throws(() => readConfig({ ORDERBOOK_QUOTE_RESERVED: bad }));
+    }
+    const many = Array.from(
+      { length: 17 },
+      (_, index) => `Q${index.toString(16).padStart(128, "0")}`,
+    ).join(",");
+    assert.throws(() => readConfig({ ORDERBOOK_QUOTE_RESERVED: many }));
+  });
 });

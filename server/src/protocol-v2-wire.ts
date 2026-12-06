@@ -99,7 +99,52 @@ export const PROTOCOL_V2_FIELDS: Record<string, readonly WireField[]> = {
     { name: "qrlChainId", type: "uint256" },
     { name: "qrlHtlc", type: "string" },
   ],
+  QuoteV2: [
+    { name: "makerEthAccount", type: "string" },
+    { name: "makerQrlAccount", type: "string" },
+    { name: "asset", type: "string" },
+    { name: "buyWeiPerUnit", type: "uint256" },
+    { name: "sellWeiPerUnit", type: "uint256" },
+    { name: "minAssetUnits", type: "uint256" },
+    { name: "maxBuyAssetUnits", type: "uint256" },
+    { name: "maxSellAssetUnits", type: "uint256" },
+    { name: "orderLifetimeS", type: "uint64" },
+    { name: "sponsoredPayout", type: "bool" },
+    { name: "issuedAt", type: "uint64" },
+    { name: "expiresAt", type: "uint64" },
+    { name: "nonce", type: "bytes32" },
+    { name: "ethChainId", type: "uint256" },
+    { name: "ethHtlc", type: "string" },
+    { name: "qrlChainId", type: "uint256" },
+    { name: "qrlHtlc", type: "string" },
+  ],
 };
+
+// Made-to-size swaps. A QuoteV2 is signed like an order. A SwapRequest is
+// unsigned: its fields are hashed in this order and its identifiers derive from
+// that hash, so the book, the maker and the page agree on one order id.
+export const QUOTE_V2_MAX_LIFETIME_S = 120;
+export const SWAP_REQUEST_LIFETIME_S = 30;
+export const SWAP_REQUEST_FIELDS = [
+  "v",
+  "makerQrlAccount",
+  "quoteDigest",
+  "direction",
+  "asset",
+  "fromAmount",
+  "toAmount",
+  "takerEthAccount",
+  "takerQrlAccount",
+  "payout",
+  "issuedAt",
+  "expiresAt",
+  "nonce",
+] as const;
+export const SWAP_REQUEST_DIGEST_PREFIX = "QuantaSwap SwapRequest v1\n";
+export const SWAP_REQUEST_ORDER_NONCE_PREFIX =
+  "QuantaSwap SwapRequest order nonce v1\n";
+export const SWAP_REQUEST_SHARE_TOKEN_PREFIX =
+  "QuantaSwap SwapRequest share token v1\n";
 
 const DOMAIN_KEYS = [
   "name",

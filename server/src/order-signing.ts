@@ -4,6 +4,13 @@ import {
   ORDER_V2_DEPLOYMENT,
   protocolMessageBytes,
   assertV2Deployment,
+  PROTOCOL_V2_FIELDS,
+  QUOTE_V2_MAX_LIFETIME_S,
+  SWAP_REQUEST_DIGEST_PREFIX,
+  SWAP_REQUEST_FIELDS,
+  SWAP_REQUEST_LIFETIME_S,
+  SWAP_REQUEST_ORDER_NONCE_PREFIX,
+  SWAP_REQUEST_SHARE_TOKEN_PREFIX,
 } from "./protocol-v2-wire.js";
 // Portable maker authorization for OrderV1. The order book reconstructs the
 // payload from the submitted economic terms and verifies the ML-DSA-87 proof;
@@ -17,7 +24,7 @@ import {
   type TypedDataPayload,
 } from "@qrlwallet/connect";
 import { getBytes } from "ethers";
-import { isKnownAsset } from "./assets.js";
+import { isKnownAsset, requireAsset, type AssetSymbol } from "./assets.js";
 import { ApiError } from "./errors.js";
 
 /** Source compatibility name; the wire domain is exclusively V2. */
@@ -1144,5 +1151,316 @@ export function verifyCancelV1(
     cancel,
     auth,
     terms,
+  };
+}
+
+// --- Made-to-size swaps: QuoteV2 and SwapRequest -----------------------------
+
+/** Reads a member by a computed key, which the dot-notation rule leaves alone. */
+function pick(record: Record<string, unknown>, key: string): unknown {
+  return record[key];
+}
+
+const QUOTE_V2_BODY_KEYS = [
+  "makerEthAccount",
+  "makerQrlAccount",
+  "asset",
+  "buyWeiPerUnit",
+  "sellWeiPerUnit",
+  "minAssetUnits",
+  "maxBuyAssetUnits",
+  "maxSellAssetUnits",
+  "orderLifetimeS",
+  "sponsoredPayout",
+] as const;
+/** A quote issued this far ahead of the book's clock is refused. */
+const MAX_QUOTE_FUTURE_S = 30;
+/** Bounds on the life of an order made for a request, in seconds. */
+const MIN_MADE_TO_SIZE_ORDER_LIFETIME_S = 60;
+
+export const QUOTE_V2_FIELDS = ((): readonly {
+  name: string;
+  type: string;
+}[] => {
+  const fields = PROTOCOL_V2_FIELDS.QuoteV2;
+  if (fields === undefined) throw new Error("QuoteV2 schema is missing");
+  return fields;
+})();
+
+/** The part of a quote that the maker chooses; the proof envelope is separate. */
+export interface QuoteV2Body {
+  makerEthAccount: string;
+  makerQrlAccount: string;
+  asset: AssetSymbol;
+  buyWeiPerUnit: string;
+  sellWeiPerUnit: string;
+  minAssetUnits: string;
+  maxBuyAssetUnits: string;
+  maxSellAssetUnits: string;
+  orderLifetimeS: number;
+  sponsoredPayout: boolean;
+}
+
+export interface QuoteV2Terms extends ProtocolDeploymentTerms {
+  makerEthAccount: string;
+  makerQrlAccount: string;
+  asset: string;
+  buyWeiPerUnit: string;
+  sellWeiPerUnit: string;
+  minAssetUnits: string;
+  maxBuyAssetUnits: string;
+  maxSellAssetUnits: string;
+  orderLifetimeS: string;
+  sponsoredPayout: boolean;
+  issuedAt: string;
+  expiresAt: string;
+  nonce: string;
+}
+
+export interface VerifiedQuoteV2 {
+  quoteDigest: string;
+  quote: QuoteV2Body;
+  auth: ProtocolAuthV1;
+  terms: QuoteV2Terms;
+}
+
+function canonicalQuoteBody(raw: unknown): QuoteV2Body {
+  const input = exactObject(raw, "quote", QUOTE_V2_BODY_KEYS);
+  const asset = pick(input, "asset");
+  if (typeof asset !== "string" || !isKnownAsset(asset))
+    invalid("quote.asset is invalid");
+  const amountField = (name: (typeof QUOTE_V2_BODY_KEYS)[number]): string =>
+    exactString(input[name], `quote.${name}`, AMOUNT_RE);
+  const buyWeiPerUnit = amountField("buyWeiPerUnit");
+  const sellWeiPerUnit = amountField("sellWeiPerUnit");
+  const minAssetUnits = amountField("minAssetUnits");
+  const maxBuyAssetUnits = amountField("maxBuyAssetUnits");
+  const maxSellAssetUnits = amountField("maxSellAssetUnits");
+  const buy = BigInt(buyWeiPerUnit);
+  const sell = BigInt(sellWeiPerUnit);
+  if (buy === 0n && sell === 0n) invalid("quote closes both sides");
+  if (buy !== 0n && sell !== 0n && buy >= sell)
+    invalid("quote buy price must be below its sell price");
+  if (BigInt(minAssetUnits) < requireAsset(asset).minBaseUnits)
+    invalid("quote.minAssetUnits is below the asset minimum");
+  const orderLifetimeS = exactInteger(
+    pick(input, "orderLifetimeS"),
+    "quote.orderLifetimeS",
+  );
+  if (
+    orderLifetimeS < MIN_MADE_TO_SIZE_ORDER_LIFETIME_S ||
+    orderLifetimeS > MAX_ORDER_LIFETIME_S
+  )
+    invalid("quote.orderLifetimeS is out of range");
+  const sponsoredPayout = pick(input, "sponsoredPayout");
+  if (typeof sponsoredPayout !== "boolean")
+    invalid("quote.sponsoredPayout must be a boolean");
+  return {
+    makerEthAccount: exactString(
+      pick(input, "makerEthAccount"),
+      "quote.makerEthAccount",
+      ETH_ADDR_RE,
+    ),
+    makerQrlAccount: exactString(
+      pick(input, "makerQrlAccount"),
+      "quote.makerQrlAccount",
+      QRL_ADDR_RE,
+    ),
+    asset,
+    buyWeiPerUnit,
+    sellWeiPerUnit,
+    minAssetUnits,
+    maxBuyAssetUnits,
+    maxSellAssetUnits,
+    orderLifetimeS,
+    sponsoredPayout,
+  };
+}
+
+function quoteTerms(
+  quote: QuoteV2Body,
+  auth: Pick<ProtocolAuthV1, "issuedAt" | "expiresAt" | "nonce">,
+): QuoteV2Terms {
+  return {
+    makerEthAccount: `eip155:${ORDER_V1_DEPLOYMENT.ethChainId}:${quote.makerEthAccount}`,
+    makerQrlAccount: quote.makerQrlAccount,
+    asset: quote.asset,
+    buyWeiPerUnit: quote.buyWeiPerUnit,
+    sellWeiPerUnit: quote.sellWeiPerUnit,
+    minAssetUnits: quote.minAssetUnits,
+    maxBuyAssetUnits: quote.maxBuyAssetUnits,
+    maxSellAssetUnits: quote.maxSellAssetUnits,
+    orderLifetimeS: String(quote.orderLifetimeS),
+    sponsoredPayout: quote.sponsoredPayout,
+    issuedAt: String(auth.issuedAt),
+    expiresAt: String(auth.expiresAt),
+    nonce: auth.nonce,
+    ...ORDER_V1_DEPLOYMENT,
+  };
+}
+
+export function buildQuoteV2Payload(
+  terms: QuoteV2Terms,
+  scheme: OrderSigningScheme,
+): TypedDataPayload {
+  return buildPayload("QuoteV2", QUOTE_V2_FIELDS, terms, scheme);
+}
+
+export function quoteDigest(terms: QuoteV2Terms): string {
+  return semanticDigest("QuoteV2", QUOTE_V2_FIELDS, terms);
+}
+
+/** Terms of a quote body and its envelope, as the maker signs them. */
+export function quoteV2Terms(
+  rawQuote: unknown,
+  auth: Pick<ProtocolAuthV1, "issuedAt" | "expiresAt" | "nonce">,
+): QuoteV2Terms {
+  return quoteTerms(canonicalQuoteBody(rawQuote), auth);
+}
+
+export function verifyQuoteV2(
+  rawQuote: unknown,
+  rawAuth: unknown,
+  options: ProtocolVerificationOptions = {},
+): VerifiedQuoteV2 {
+  const quote = canonicalQuoteBody(rawQuote);
+  const auth = parseAuth(rawAuth, "auth", true);
+  const now = options.now ?? Math.floor(Date.now() / 1000);
+  if (auth.expiresAt <= auth.issuedAt)
+    invalid("quote expiry must follow issuance");
+  if (auth.expiresAt - auth.issuedAt > QUOTE_V2_MAX_LIFETIME_S)
+    invalid("quote lifetime exceeds 120 seconds");
+  if (auth.issuedAt > now + MAX_QUOTE_FUTURE_S)
+    invalid("quote issuance is in the future");
+  if (!options.allowExpired && auth.expiresAt <= now)
+    invalid("quote is expired");
+  const terms = quoteTerms(quote, auth);
+  if (
+    !verifyProof(
+      quote.makerQrlAccount,
+      auth,
+      buildQuoteV2Payload(terms, auth.scheme),
+    )
+  ) {
+    throw new ApiError(401, "quote signature is invalid");
+  }
+  return { quoteDigest: quoteDigest(terms), quote, auth, terms };
+}
+
+export interface SwapRequestV1 {
+  v: 1;
+  makerQrlAccount: string;
+  quoteDigest: string;
+  direction: "eth->qrl" | "qrl->eth";
+  asset: AssetSymbol;
+  fromAmount: string;
+  toAmount: string;
+  takerEthAccount: string;
+  takerQrlAccount: string;
+  payout: "sponsored" | "self";
+  issuedAt: number;
+  expiresAt: number;
+  nonce: string;
+}
+
+export interface SwapRequestIds {
+  requestDigest: string;
+  orderNonce: string;
+  shareToken: string;
+  orderId: string;
+}
+
+/** Strict parse of an unsigned swap request; every field is required. */
+export function parseSwapRequestV1(raw: unknown): SwapRequestV1 {
+  const input = exactObject(raw, "request", SWAP_REQUEST_FIELDS);
+  if (pick(input, "v") !== 1) invalid("request.v must be 1");
+  const direction = pick(input, "direction");
+  if (direction !== "eth->qrl" && direction !== "qrl->eth")
+    invalid("request.direction is invalid");
+  const asset = pick(input, "asset");
+  if (typeof asset !== "string" || !isKnownAsset(asset))
+    invalid("request.asset is invalid");
+  const payout = pick(input, "payout");
+  if (payout !== "sponsored" && payout !== "self")
+    invalid("request.payout is invalid");
+  const issuedAt = exactInteger(pick(input, "issuedAt"), "request.issuedAt");
+  const expiresAt = exactInteger(pick(input, "expiresAt"), "request.expiresAt");
+  if (expiresAt !== issuedAt + SWAP_REQUEST_LIFETIME_S)
+    invalid("request must expire 30 seconds after issuance");
+  return {
+    v: 1,
+    makerQrlAccount: exactString(
+      pick(input, "makerQrlAccount"),
+      "request.makerQrlAccount",
+      QRL_ADDR_RE,
+    ),
+    quoteDigest: exactString(
+      pick(input, "quoteDigest"),
+      "request.quoteDigest",
+      BYTES32_RE,
+    ),
+    direction,
+    asset,
+    fromAmount: exactString(
+      pick(input, "fromAmount"),
+      "request.fromAmount",
+      AMOUNT_RE,
+    ),
+    toAmount: exactString(
+      pick(input, "toAmount"),
+      "request.toAmount",
+      AMOUNT_RE,
+    ),
+    takerEthAccount: exactString(
+      pick(input, "takerEthAccount"),
+      "request.takerEthAccount",
+      ETH_ADDR_RE,
+    ),
+    takerQrlAccount: exactString(
+      pick(input, "takerQrlAccount"),
+      "request.takerQrlAccount",
+      QRL_ADDR_RE,
+    ),
+    payout,
+    issuedAt,
+    expiresAt,
+    nonce: exactString(pick(input, "nonce"), "request.nonce", BYTES32_RE),
+  };
+}
+
+function utf8Sha256Hex(text: string): string {
+  return Buffer.from(sha256(new TextEncoder().encode(text))).toString("hex");
+}
+
+/** The canonical array the request digest covers: the values in field order. */
+export function swapRequestCanonical(request: SwapRequestV1): string {
+  return JSON.stringify(SWAP_REQUEST_FIELDS.map((key) => request[key]));
+}
+
+export function computeSwapRequestDigest(request: SwapRequestV1): string {
+  return `0x${utf8Sha256Hex(
+    SWAP_REQUEST_DIGEST_PREFIX + swapRequestCanonical(request),
+  )}`;
+}
+
+export function deriveSwapRequestOrderNonce(requestDigest: string): string {
+  const digest = exactString(requestDigest, "requestDigest", BYTES32_RE);
+  return `0x${utf8Sha256Hex(SWAP_REQUEST_ORDER_NONCE_PREFIX + digest)}`;
+}
+
+/** Raw capability form: 64 lower-case hex characters without a prefix. */
+export function deriveSwapRequestShareToken(requestDigest: string): string {
+  const digest = exactString(requestDigest, "requestDigest", BYTES32_RE);
+  return utf8Sha256Hex(SWAP_REQUEST_SHARE_TOKEN_PREFIX + digest);
+}
+
+export function deriveSwapRequestIds(request: SwapRequestV1): SwapRequestIds {
+  const requestDigest = computeSwapRequestDigest(request);
+  const orderNonce = deriveSwapRequestOrderNonce(requestDigest);
+  return {
+    requestDigest,
+    orderNonce,
+    shareToken: deriveSwapRequestShareToken(requestDigest),
+    orderId: deriveOrderV1Id(request.makerQrlAccount, orderNonce),
   };
 }

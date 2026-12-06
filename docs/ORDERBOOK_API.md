@@ -1120,6 +1120,149 @@ verified on-chain claim or refund state instead of abandoning recovery.
 Errors: `404`, `403 invalid taker token` or release preimage, `409` unknown
 signed intent/fill reference.
 
+## Made-to-size quotes and requests
+
+A maker in request mode publishes a signed price quote every few seconds. A
+page that trusts that maker's signer turns one typed amount into a request, and
+the maker answers with a private order that carries exactly those terms. The
+book holds quotes and requests in memory only. Neither reaches the orders file,
+the federation feed, `/status` or any peer. A restart empties both tables, and
+a maker republishes within one tick.
+
+An older book answers `404` on these four paths. A page then shows no swap
+card and a maker logs the answer and idles.
+
+### QuoteV2
+
+A quote is a body plus the standard proof envelope (`auth`, as for
+`POST /orders/signed`). The body has these fields, in this order:
+
+| Field               | Type    | Meaning                                                                                                       |
+| ------------------- | ------- | ------------------------------------------------------------------------------------------------------------- |
+| `makerEthAccount`   | string  | The maker's Ethereum account, bare lower-case `0x` form (the signed message spells it `eip155:<chain>:0x...`) |
+| `makerQrlAccount`   | string  | The maker's 64-byte Q account; the signer                                                                     |
+| `asset`             | string  | `ETH`, `USDC` or `tUSDT`                                                                                      |
+| `buyWeiPerUnit`     | string  | QRL wei the maker pays per whole asset unit when the user gives the asset. `"0"` closes this side             |
+| `sellWeiPerUnit`    | string  | QRL wei the maker asks per whole asset unit when the user gives QRL. `"0"` closes this side                   |
+| `minAssetUnits`     | string  | Smallest order, in the asset's base units                                                                     |
+| `maxBuyAssetUnits`  | string  | Largest order right now when the user gives the asset, in base units. A live limit                            |
+| `maxSellAssetUnits` | string  | Largest order right now when the user receives the asset, in base units. A live limit                         |
+| `orderLifetimeS`    | integer | Life of a made-to-size order in seconds, 60 to 172800                                                         |
+| `sponsoredPayout`   | boolean | The maker sends the taker's payout and pays that fee                                                          |
+
+`auth.issuedAt`, `auth.expiresAt` and `auth.nonce` complete the signed message
+(`issuedAt`, `expiresAt`, `nonce`), followed by the four deployment fields the
+book fills in. The signed type is `QuoteV2`. The book verifies a quote exactly
+as it verifies an order proof, and also requires:
+
+- the signature binds to `makerQrlAccount`;
+- `asset` is known, and at least one price is nonzero;
+- when both prices are nonzero, `buyWeiPerUnit < sellWeiPerUnit`;
+- `minAssetUnits` is at least the asset's protocol minimum;
+- `issuedAt < expiresAt <= issuedAt + 120`, `expiresAt` is in the future and
+  `issuedAt` is at most 30 s ahead of the book's clock;
+- unknown fields are refused.
+
+`quoteDigest` is the semantic digest of the signed message, computed as for an
+order digest.
+
+### Price arithmetic
+
+`d` is the asset's decimals. All values are integers and rounding favours the
+maker. There is no tolerance in basis points.
+
+| The user                      | `direction` | `fromAmount` | `toAmount`  | Fit check                                        | Size limits                                        |
+| ----------------------------- | ----------- | ------------ | ----------- | ------------------------------------------------ | -------------------------------------------------- |
+| gives the asset, receives QRL | `qrl->eth`  | QRL wei      | asset units | `fromAmount * 10^d <= toAmount * buyWeiPerUnit`  | `minAssetUnits <= toAmount <= maxBuyAssetUnits`    |
+| gives QRL, receives the asset | `eth->qrl`  | asset units  | QRL wei     | `toAmount * 10^d >= fromAmount * sellWeiPerUnit` | `minAssetUnits <= fromAmount <= maxSellAssetUnits` |
+
+A closed side fits nothing. The shared vector file `config/protocol-v2-vectors.json`
+carries fit cases (`fitCases`) that the book's tests and the maker's tests both
+read.
+
+### SwapRequest
+
+An unsigned JSON object of at most 4096 bytes, with these fields in this order:
+`v` (the number 1), `makerQrlAccount`, `quoteDigest`, `direction`, `asset`,
+`fromAmount`, `toAmount`, `takerEthAccount` (bare lower-case `0x`),
+`takerQrlAccount`, `payout` (`"sponsored"` or `"self"`), `issuedAt`,
+`expiresAt` (`issuedAt + 30`) and `nonce` (bytes32). Unknown fields are refused.
+
+Identifiers (sha256 over UTF-8 bytes; `canonical` is `JSON.stringify` of the
+array of the thirteen values in the order above, with `v`, `issuedAt` and
+`expiresAt` as JSON integers and everything else as strings):
+
+- `requestDigest = "0x" + hex(sha256("QuantaSwap SwapRequest v1\n" + canonical))`
+- `orderNonce = "0x" + hex(sha256("QuantaSwap SwapRequest order nonce v1\n" + requestDigest))`
+- `shareToken = hex(sha256("QuantaSwap SwapRequest share token v1\n" + requestDigest))`, 64 characters without a prefix
+- `orderId` is the OrderV2 id rule over (`makerQrlAccount`, `orderNonce`)
+
+The order the maker signs for a request: `direction`, `asset`, `fromAmount` and
+`toAmount` from the request; the maker accounts from the quote; `visibility`
+`private` with `allowedTakerEth` and `allowedTakerQrl` set to the request's
+taker accounts; no prelock; `issuedAt` equal to the request's `issuedAt`;
+`expiresAt` equal to that plus the quote's `orderLifetimeS`; `nonce` equal to
+`orderNonce`; `shareTokenCommitment` equal to the commitment of `shareToken`;
+`makerTokenCommitment` chosen by the maker.
+
+For these orders the share token is a public locator. Whoever saw the request
+during its 30 seconds can derive it and read the order's terms. The control is
+the signed taker restriction, which the book and the maker enforce. This is the
+one exception to the rule that a share token is a capability.
+
+### `POST /quotes`: publish a quote (maker)
+
+```jsonc
+{ "quote": {/* the ten body fields */}, "auth": {/* ProtocolAuth */} }
+```
+
+→ `201 {"result": "stored"}`, or `200 {"result": "unchanged"}` when the same
+quote is already held. The newest `issuedAt` wins per (signer, asset). A quote
+with an older `issuedAt` than the stored one, or a different quote with the same
+`issuedAt`, answers `409`. A quote is dropped at its `expiresAt`.
+
+Bounds: the table holds 16 signer accounts (`503` beyond that) and one source
+may hold 2 of them (`429`). A signer already in the table can always update and
+add assets. `ORDERBOOK_QUOTE_RESERVED` (comma-separated lower-case Q accounts, at
+most 16) names signers whose quotes bypass the 16-signer bound. The body cap is
+the signed-protocol cap of 32 KiB. The route is mutation-class for rate limits
+and uses the taker admission lane, so a flood of takers can delay a quote but
+a quote lives for 90 s and a maker republishes every tick.
+
+Errors: `400` (validation), `401` (bad proof), `409`, `413`, `415`, `429`,
+`503`.
+
+### `GET /quotes`: read live quotes
+
+→ `200 {"quotes": [{"quote": ..., "auth": ..., "quoteDigest": "0x..."}]}`,
+unexpired quotes only, with the same public CORS as `GET /orders`. A page
+trusts a quote only when its own proof check passes and the signer is on the
+page's list; the book's answer is a transport.
+
+### `POST /requests`: submit a swap request (taker)
+
+```jsonc
+{ "request": {/* the thirteen request fields */} }
+```
+
+→ `201 {"requestDigest": "0x...", "orderId": "<64 hex>"}`. The book refuses
+unless the fields are well formed (`400`), `issuedAt` is within 30 s of the
+book's clock (`400`), a live quote of `makerQrlAccount` with that `quoteDigest`
+exists (`409`), and the amounts pass the fit check and the size limits of that
+quote (`400`). An identical request that is still pending answers `200` with the
+same identifiers and spends no slot.
+
+Per source: 1 pending request, 6 per 10 minutes and 20 per 24 hours (`429`).
+The table holds 32 pending requests (`503`). A refused request spends nothing
+from any of these budgets. Each request is dropped at its `expiresAt`. The body
+cap is 4096 bytes. CORS follows the other mutating routes (a configured origin).
+
+### `GET /requests?maker=Q...`: pending requests for one maker
+
+→ `200 {"requests": [{"request": ..., "requestDigest": "0x..."}]}`, oldest
+first. The maker polls it every 3 seconds. The answer is public by design: a
+request carries no secret beyond what its order will show.
+
 ## Error status summary
 
 | Status | Meaning                                                                |
