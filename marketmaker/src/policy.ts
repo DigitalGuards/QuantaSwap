@@ -104,6 +104,8 @@ export interface ManagedRequestV1 {
   sponsored: boolean;
   /** The order's size in the asset's base units, for the budgets. */
   assetUnits: string;
+  /** When this maker first saw the taker's release of the take. */
+  releaseSeenAt?: number;
 }
 
 export interface ManagedOrder {

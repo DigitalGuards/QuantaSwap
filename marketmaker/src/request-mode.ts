@@ -107,6 +107,7 @@ export class RequestMaker {
   private readonly published = new Map<string, PublishedEntry>();
   private readonly seen = new Map<string, number>();
   private readonly refusals: string[] = [];
+  private readonly readFailureReported = new Set<string>();
   private routeMissingUntil = 0;
   private lastQuoteAt: number | null = null;
   private noQuote = new Set<AssetSymbol>();
@@ -232,8 +233,9 @@ export class RequestMaker {
         sponsoredPayout: cfg.sponsorClaims,
       });
       const expiresAt = now + QUOTE_LIFETIME_S;
-      const signed = signer.signQuoteV2(body, { issuedAt: now, expiresAt });
+      let signed;
       try {
+        signed = signer.signQuoteV2(body, { issuedAt: now, expiresAt });
         await book.postQuote(signed);
       } catch (err) {
         if (err instanceof OrderBookRouteMissingError) {
@@ -247,7 +249,10 @@ export class RequestMaker {
           log(`quote for ${asset} was not accepted by the book`);
           continue;
         }
-        throw err;
+        // Any other answer (a refusal of this quote, a malformed response)
+        // costs this asset its quote for now and the other assets nothing.
+        this.logQuoteError(asset, now, err);
+        continue;
       }
       const envelope: QuoteV2Envelope = {
         issuedAt: now,
@@ -274,6 +279,18 @@ export class RequestMaker {
       });
       this.lastQuoteAt = now;
     }
+  }
+
+  private readonly quoteErrorLoggedAt = new Map<AssetSymbol, number>();
+
+  /** One line per asset per ten minutes. */
+  private logQuoteError(asset: AssetSymbol, now: number, err: unknown): void {
+    const last = this.quoteErrorLoggedAt.get(asset);
+    if (last !== undefined && now - last < ROUTE_RETRY_S) return;
+    this.quoteErrorLoggedAt.set(asset, now);
+    this.d.log(
+      `quote for ${asset} failed: ${err instanceof Error ? err.message : "unknown error"}`,
+    );
   }
 
   private pruneQuotes(now: number): void {
@@ -448,8 +465,16 @@ export class RequestMaker {
         decision.reason === "requester-read-failed"
       ) {
         // A failed read means no order now; the next poll reads again until
-        // the request expires.
-        this.recordRefusal(decision.reason);
+        // the request expires. It is reported once per request.
+        if (!this.readFailureReported.has(digest)) {
+          this.readFailureReported.add(digest);
+          while (this.readFailureReported.size > MAX_SEEN_REQUESTS) {
+            const oldest = this.readFailureReported.values().next().value;
+            if (oldest === undefined) break;
+            this.readFailureReported.delete(oldest);
+          }
+          this.recordRefusal(decision.reason);
+        }
         return;
       }
     }
@@ -558,8 +583,11 @@ export class RequestMaker {
 
   /** The request mode's share of one engine tick. */
   async step(): Promise<void> {
-    await this.publishQuotes();
-    this.markHealth();
+    try {
+      await this.publishQuotes();
+    } finally {
+      this.markHealth();
+    }
   }
 
   markHealth(): void {

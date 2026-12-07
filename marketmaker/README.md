@@ -517,7 +517,13 @@ Safety properties:
   one log line per ten minutes while the maker idles.
 
 Request orders are not repriced: their terms are the request's. Every setting is
-documented in `.env.example`.
+documented in `.env.example`, among them the per-asset limits for ETH, USDC and
+tUSDT (`MM_REQUEST_<ASSET>_MIN`, `_MAX`, `_HOUR_BUDGET`, `_FLOOR`; tUSDT shares
+the USDC defaults but has no price feed, so it cannot be listed in `MM_ASSETS`
+and its settings have no effect). Request settings take positive whole numbers.
+The fill gate also declines a proposal from an account that already has a swap
+in flight with this maker, and the cooldown for a release counts only a release
+seen before the fill's response window ended.
 
 ## Operator independence
 

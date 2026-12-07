@@ -1504,8 +1504,9 @@ function parseRequestInfo(
 ): ManagedRequestV1 | undefined {
   if (raw === undefined || raw === null) return undefined;
   const info = proofObject(raw, field);
+  const { releaseSeenAt, ...fixed } = info;
   exactProofKeys(
-    info,
+    fixed,
     [
       "version",
       "requestDigest",
@@ -1516,6 +1517,14 @@ function parseRequestInfo(
     ],
     field,
   );
+  if (
+    releaseSeenAt !== undefined &&
+    (typeof releaseSeenAt !== "number" ||
+      !Number.isSafeInteger(releaseSeenAt) ||
+      releaseSeenAt < 0)
+  ) {
+    throw new Error(`${field}.releaseSeenAt is malformed`);
+  }
   if (info.version !== 1) throw new Error(`${field}.version is malformed`);
   if (typeof info.sponsored !== "boolean") {
     throw new Error(`${field}.sponsored is malformed`);
@@ -1539,6 +1548,7 @@ function parseRequestInfo(
     ),
     sponsored: info.sponsored,
     assetUnits: proofString(info.assetUnits, AMOUNT_RE, `${field}.assetUnits`),
+    ...(releaseSeenAt === undefined ? {} : { releaseSeenAt }),
   };
 }
 
@@ -1892,7 +1902,13 @@ export class StateFile {
       envelope.mode === "request" ? "request" : "ladder";
     if (
       fileMode !== this.mode &&
-      !(envelope.orders.length === 0 && fileMode === "ladder")
+      !(
+        fileMode === "ladder" &&
+        envelope.orders.length === 0 &&
+        (!isArray(envelope.admissions) || envelope.admissions.length === 0) &&
+        (!isArray(envelope.strandedCredits) ||
+          envelope.strandedCredits.length === 0)
+      )
     ) {
       throw recoveryError(
         this.file,

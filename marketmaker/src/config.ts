@@ -2,7 +2,8 @@
 // knob has a testnet-sized default. Amounts are base-unit bigints (wei
 // for the native coins, token units for ERC-20 assets).
 
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { resolve } from "node:path";
 import { protocolV2Config } from "./protocol-v2-config.js";
 import { DEFAULT_ORDER_LIFETIME_S } from "./admission.js";
 import { DEFAULT_LOG_CHUNK_BLOCKS } from "./htlc.js";
@@ -13,6 +14,7 @@ import {
   type AssetSymbol,
 } from "./assets.js";
 import { MIN_FALLBACK_INTERVAL_S } from "./price.js";
+import type { StateMode } from "./state.js";
 
 /** Per-asset limits of the request mode, in the asset's base units. */
 export interface RequestAssetLimits {
@@ -160,6 +162,20 @@ export function env(name: string, fallback: string): string {
   return v === undefined || v === "" ? fallback : v;
 }
 
+/** The state file mode of a process: the settings decide which kind it is. */
+export function stateModeFor(cfg: Pick<Config, "requestMode">): StateMode {
+  return cfg.requestMode === null ? "ladder" : "request";
+}
+
+/** A request setting: a positive whole number. A fraction that would floor to
+ *  a smaller value refuses instead of loading as something else. */
+function envWhole(name: string, fallback: number): number {
+  const v = Number(env(name, String(fallback)));
+  if (!Number.isSafeInteger(v) || v <= 0)
+    throw new Error(`${name} must be a positive whole number`);
+  return v;
+}
+
 export function envInt(name: string, fallback: number): number {
   const v = Number(env(name, String(fallback)));
   if (!Number.isFinite(v) || v <= 0)
@@ -266,8 +282,8 @@ function envPositiveWei(name: string, fallback: bigint): bigint {
 
 /** A positive integer setting with an upper bound the state file's logs
  *  depend on. */
-function envIntAtMost(name: string, fallback: number, max: number): number {
-  const value = envInt(name, fallback);
+function envWholeAtMost(name: string, fallback: number, max: number): number {
+  const value = envWhole(name, fallback);
   if (value > max) throw new Error(`${name} must be at most ${max}`);
   return value;
 }
@@ -279,11 +295,11 @@ export function loadRequestModeConfig(
   assets: AssetSymbol[],
 ): RequestModeConfig | null {
   if (!envBool("MM_REQUEST_MODE", false)) return null;
-  const spread = envInt("MM_REQUEST_SPREAD_BPS", 100);
+  const spread = envWhole("MM_REQUEST_SPREAD_BPS", 100);
   if (spread < 1 || spread > 9999) {
     throw new Error("MM_REQUEST_SPREAD_BPS must be between 1 and 9999");
   }
-  const orderLifetimeS = envInt("MM_REQUEST_ORDER_LIFETIME_S", 480);
+  const orderLifetimeS = envWhole("MM_REQUEST_ORDER_LIFETIME_S", 480);
   if (orderLifetimeS < 360 || orderLifetimeS > 1800) {
     throw new Error("MM_REQUEST_ORDER_LIFETIME_S must be between 360 and 1800");
   }
@@ -318,13 +334,13 @@ export function loadRequestModeConfig(
   }
   return {
     assetLimits,
-    maxInflight: envInt("MM_REQUEST_MAX_INFLIGHT", 2),
-    maxUnanswered: envInt("MM_REQUEST_MAX_UNANSWERED", 4),
-    dayMaxSwaps: envIntAtMost("MM_REQUEST_DAY_MAX_SWAPS", 40, 1000),
+    maxInflight: envWhole("MM_REQUEST_MAX_INFLIGHT", 2),
+    maxUnanswered: envWhole("MM_REQUEST_MAX_UNANSWERED", 4),
+    dayMaxSwaps: envWholeAtMost("MM_REQUEST_DAY_MAX_SWAPS", 40, 1000),
     spreadBps: BigInt(spread),
-    maxMidAgeS: envInt("MM_REQUEST_MAX_MID_AGE_S", 600),
+    maxMidAgeS: envWhole("MM_REQUEST_MAX_MID_AGE_S", 600),
     orderLifetimeS,
-    cooldownS: envInt("MM_REQUEST_COOLDOWN_S", 24 * 3600),
+    cooldownS: envWhole("MM_REQUEST_COOLDOWN_S", 24 * 3600),
     qrlFloorWei: envWei("MM_REQUEST_QRL_FLOOR_WEI", 5n * 10n ** 18n),
     sponsorFeeQrlWei: envPositiveWei(
       "MM_REQUEST_SPONSOR_FEE_QRL_WEI",
@@ -334,7 +350,7 @@ export function loadRequestModeConfig(
       "MM_REQUEST_SPONSOR_FEE_ETH_WEI",
       10n ** 16n,
     ),
-    maxRetainedRows: envInt("MM_REQUEST_MAX_RETAINED_ROWS", 40),
+    maxRetainedRows: envWhole("MM_REQUEST_MAX_RETAINED_ROWS", 40),
   };
 }
 
@@ -391,6 +407,14 @@ function loadAssetPolicies(
   return policies;
 }
 
+/** Two spellings of one file: resolved, and through symbolic links where the
+ *  file exists. */
+function samePath(a: string, b: string): boolean {
+  const real = (p: string): string =>
+    existsSync(p) ? realpathSync(p) : resolve(p);
+  return resolve(a) === resolve(b) || real(a) === real(b);
+}
+
 export function loadConfig(): Config {
   const assets = parseAssets(env("MM_ASSETS", "ETH"));
   const ordersPerDirection = envInt("MM_ORDERS_PER_DIRECTION", 2);
@@ -431,7 +455,11 @@ export function loadConfig(): Config {
   if (requestMode !== null && stateFile === "") {
     throw new Error("MM_STATE_FILE is required when MM_REQUEST_MODE is true");
   }
-  if (requestMode !== null && stateFile === ladderStateFile) {
+  if (
+    requestMode !== null &&
+    stateFile !== "" &&
+    samePath(stateFile, ladderStateFile)
+  ) {
     throw new Error(
       "MM_STATE_FILE must not be the ladder maker's default state file",
     );

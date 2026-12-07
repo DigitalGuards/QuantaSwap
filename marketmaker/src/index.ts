@@ -10,7 +10,7 @@
 
 import type { Server } from "node:http";
 import { assetInfo } from "./assets.js";
-import { loadConfig, type Config } from "./config.js";
+import { loadConfig, stateModeFor, type Config } from "./config.js";
 import { EthLeg, QrlLeg } from "./chains.js";
 import {
   assertPortableDeployment,
@@ -67,7 +67,7 @@ try {
     () => {
       stateLease.assertOwned();
     },
-    cfg.requestMode === null ? "ladder" : "request",
+    stateModeFor(cfg),
   );
 } catch (error) {
   stateLease.close();

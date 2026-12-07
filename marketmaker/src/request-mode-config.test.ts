@@ -3,7 +3,7 @@
 import { strict as assert } from "node:assert";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { describe, it } from "node:test";
 import {
   configWith,
@@ -11,6 +11,7 @@ import {
   MAKER_SEED,
   TAKER_SEED,
 } from "./maker-test-harness.js";
+import { stateModeFor } from "./config.js";
 import { OrderBookClient } from "./orderbook.js";
 import {
   ProtocolSigner,
@@ -75,6 +76,9 @@ void describe("request mode settings", () => {
       ["MM_REQUEST_MAX_UNANSWERED", "abc"],
       ["MM_REQUEST_DAY_MAX_SWAPS", "NaN"],
       ["MM_REQUEST_DAY_MAX_SWAPS", "1001"],
+      ["MM_REQUEST_MAX_INFLIGHT", "0.5"],
+      ["MM_REQUEST_MAX_INFLIGHT", "1.5"],
+      ["MM_REQUEST_MAX_UNANSWERED", "2.5"],
       ["MM_REQUEST_ETH_MAX", "0"],
       ["MM_REQUEST_ETH_MIN", "0"],
       ["MM_REQUEST_ETH_HOUR_BUDGET", "0"],
@@ -116,6 +120,20 @@ void describe("request mode settings", () => {
       /MM_STATE_FILE is required/,
     );
     const ladderDefault = configWith({}).stateFile;
+    // Another spelling of the same file is the same file.
+    assert.throws(
+      () =>
+        configWith({
+          MM_REQUEST_MODE: "true",
+          MM_STATE_FILE: join(
+            dirname(ladderDefault),
+            "..",
+            "data",
+            basename(ladderDefault),
+          ),
+        }),
+      /ladder maker's default state file/,
+    );
     assert.throws(
       () =>
         configWith({ MM_REQUEST_MODE: "true", MM_STATE_FILE: ladderDefault }),
@@ -187,6 +205,66 @@ void describe("a state file belongs to one kind of maker", () => {
       () => new StateFile(file, DEPLOYMENT, undefined, undefined, "request"),
       /belongs to a ladder maker/,
     );
+  });
+
+  void it("the credits tool opens a request maker's file in the mode its settings give", () => {
+    const cfg = configWith({
+      MM_REQUEST_MODE: "true",
+      MM_STATE_FILE: join(dir, "credits.json"),
+    });
+    assert.equal(stateModeFor(cfg), "request");
+    assert.equal(stateModeFor(configWith({})), "ladder");
+    const file = join(dir, "credits.json");
+    new StateFile(
+      file,
+      DEPLOYMENT,
+      undefined,
+      undefined,
+      "request",
+    ).addCooldown(`q${"1".repeat(128)}`, NOW + 100);
+    // With the mode the tool passes, the file opens; in the ladder mode it
+    // would be refused.
+    new StateFile(file, DEPLOYMENT, undefined, undefined, stateModeFor(cfg));
+    assert.throws(
+      () => new StateFile(file, DEPLOYMENT, undefined, undefined, "ladder"),
+      /belongs to a request maker/,
+    );
+  });
+
+  void it("a ladder file with no orders but admissions or parked credits is not taken over", () => {
+    for (const extra of [
+      { admissions: [{ id: "a".repeat(64), retainUntil: NOW + 9_999_999 }] },
+      {
+        admissions: [],
+        strandedCredits: [
+          {
+            orderId: "a".repeat(64),
+            leg: "eth",
+            token: `0x${"0".repeat(40)}`,
+            account: `0x${"1".repeat(40)}`,
+            hashlock: `0x${"2".repeat(64)}`,
+            amount: "1",
+            parkedAt: NOW,
+            owner: "maker",
+          },
+        ],
+      },
+    ]) {
+      const file = join(dir, `ladder-extra-${String(Math.random())}.json`);
+      writeFileSync(
+        file,
+        JSON.stringify({
+          version: 2,
+          deployment: DEPLOYMENT,
+          orders: [],
+          ...extra,
+        }),
+      );
+      assert.throws(
+        () => new StateFile(file, DEPLOYMENT, undefined, undefined, "request"),
+        /belongs to a ladder maker/,
+      );
+    }
   });
 
   void it("an empty ladder file is taken over by a request maker", () => {

@@ -62,7 +62,12 @@ import {
   type ProtocolSigner,
 } from "./protocol-signing.js";
 import { decideFillSelection } from "./request-policy.js";
-import { countInFlight, daySwapCount, hourUsedUnits } from "./request-state.js";
+import {
+  countInFlight,
+  daySwapCount,
+  hourUsedUnits,
+  inFlightAccounts,
+} from "./request-state.js";
 import {
   StateFilePoisonedError,
   StateLeaseLostError,
@@ -432,6 +437,17 @@ export function createMakerEngine(deps: EngineDeps): MakerEngine {
       bookError = error;
     }
     if (view !== null) persistAuthenticatedFillObservation(managed, view);
+    // The moment this maker first saw the taker's release: a cooldown for a
+    // walk-away counts only a release seen before the fill's response window
+    // ended.
+    if (
+      managed.request !== undefined &&
+      managed.request.releaseSeenAt === undefined &&
+      (view?.released === true || protocol?.releaseObserved === true)
+    ) {
+      managed.request.releaseSeenAt = nowS();
+      state.upsert(managed);
+    }
 
     const hashlock = managed.hashlock;
     // Payout credits are read alongside chain state: the deferred half of a
@@ -702,6 +718,17 @@ export function createMakerEngine(deps: EngineDeps): MakerEngine {
             hourBudgetAssetUnits: limits.hourBudget,
             dayMaxSwaps: cfg.requestMode.dayMaxSwaps,
           });
+          // One account holds one swap at a time: another order of this
+          // maker already in flight for this taker declines the selection.
+          const takerHasSwap = inFlightAccounts(
+            state.all().filter((o) => o.id !== managed.id),
+          ).has(selectedNow.intent.takerQrlAccount.toLowerCase());
+          if (takerHasSwap) {
+            log(
+              `order ${short(managed.id)} proposal declined (taker-in-flight); order cancelled`,
+            );
+            return cancelManaged(managed);
+          }
           if (gate.decision === "decline") {
             log(
               `order ${short(managed.id)} proposal declined (${gate.reason}); order cancelled`,
@@ -805,8 +832,12 @@ export function createMakerEngine(deps: EngineDeps): MakerEngine {
     const sponsorMarginS = Math.ceil(cfg.txTimeoutMs / 1000) + 60;
     // The taker's own release. A response window that ran out with no lock
     // of ours and no release is this maker's miss and writes no cooldown.
+    const releaseSeenAt = managed.request?.releaseSeenAt;
+    const responseEndsAt = protocol?.fillProof?.auth.expiresAt;
     const walkedAway =
-      Boolean(view?.released) || protocol?.releaseObserved === true;
+      releaseSeenAt !== undefined &&
+      responseEndsAt !== undefined &&
+      releaseSeenAt < responseEndsAt;
     const decision = decide({
       bookStatus: lifecycleBookStatus,
       released: Boolean(view?.released) || fillResponseExpired,
@@ -1490,7 +1521,21 @@ export function createMakerEngine(deps: EngineDeps): MakerEngine {
         }
       }
       if (cfg.requestMode === null) await refill(views);
-      else await deps.requestStep?.();
+      else {
+        try {
+          await deps.requestStep?.();
+        } catch (err) {
+          if (
+            err instanceof StateFilePoisonedError ||
+            err instanceof StateLeaseLostError
+          ) {
+            throw err;
+          }
+          // The request step failing must not skip the credit recheck below.
+          errorCount += 1;
+          log("request step error:", err instanceof Error ? err.message : err);
+        }
+      }
       await recheckStrandedCredits();
     } catch (err) {
       errorCount += 1;

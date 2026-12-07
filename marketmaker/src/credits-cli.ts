@@ -12,7 +12,7 @@
 
 import { pathToFileURL } from "node:url";
 import { EthLeg } from "./chains.js";
-import { loadConfig } from "./config.js";
+import { loadConfig, stateModeFor } from "./config.js";
 import { makeDeploymentIdentity } from "./deployment.js";
 import { ProtocolSigner } from "./protocol-signing.js";
 import { StateFile, StateProcessLease, type StrandedCredit } from "./state.js";
@@ -73,7 +73,13 @@ export async function main(argv: readonly string[]): Promise<number> {
     qrlAccount: signer.address.toLowerCase(),
   });
   try {
-    const state = new StateFile(cfg.stateFile, deployment);
+    const state = new StateFile(
+      cfg.stateFile,
+      deployment,
+      undefined,
+      undefined,
+      stateModeFor(cfg),
+    );
     for (const warning of state.warnings)
       console.error(`state warning: ${warning}`);
 

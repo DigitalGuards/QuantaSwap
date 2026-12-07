@@ -258,6 +258,33 @@ void describe("request mode: each refusal reaches the log with nothing signed", 
     }
   });
 
+  void it("requester-read-failed is reported once per request however often it is polled", async () => {
+    const h = await requestHarness();
+    try {
+      const request = requestFor(h, {
+        direction: "qrl->eth",
+        assetUnits: ETH_01,
+      });
+      h.balances.failAll = true;
+      h.book.addRequest(request);
+      for (let i = 0; i < 10; i += 1) await h.requestMaker?.poll();
+      assert.equal(
+        h.logs.filter((l) => l === "request refused: requester-read-failed")
+          .length,
+        1,
+      );
+      assert.deepEqual(h.health.snapshot().requestMode?.lastRefusals, [
+        "requester-read-failed",
+      ]);
+      // The retry goes on: when the read works the order is signed.
+      h.balances.failAll = false;
+      await h.requestMaker?.poll();
+      assert.equal(h.book.orders.size, 1);
+    } finally {
+      await h.close();
+    }
+  });
+
   void it("sponsor-off: a sponsored payout while sponsoring is switched off", async () => {
     const h = await requestHarness({ env: { MM_SPONSOR_CLAIMS: "false" } });
     try {
@@ -641,6 +668,90 @@ void describe("request mode: proposals", () => {
   });
 });
 
+void describe("request mode: one taker, one swap", () => {
+  void it("a second order for an account that has a swap in flight is declined at the fill gate and cancelled", async () => {
+    const h = await requestHarness();
+    try {
+      // Signing allows both: the first order is unanswered, not in flight.
+      const first = await answer(
+        h,
+        requestFor(h, { direction: "qrl->eth", assetUnits: ETH_001 }),
+      );
+      const second = await answer(
+        h,
+        requestFor(h, { direction: "qrl->eth", assetUnits: ETH_001 }),
+      );
+      propose(h, first, "taker");
+      propose(h, second, "taker");
+      await h.engine.tick();
+      assert.equal(h.book.orders.get(first)?.status, "locking");
+      assert.equal(h.book.orders.get(second)?.status, "cancelled");
+      assert.ok(
+        h.logs.some((l) => l.includes("proposal declined (taker-in-flight)")),
+      );
+      h.advance(2);
+      await h.engine.tick();
+      assert.equal(
+        h.makerSenders.qrl.sent.filter((s) => s.value > 0n).length,
+        1,
+        "one lock at most",
+      );
+    } finally {
+      await h.close();
+    }
+  });
+});
+
+void describe("request mode: a failing quote post and a failing step", () => {
+  void it("a plain error on one asset's quote leaves the other asset quoted and health marked", async () => {
+    const h = await makerHarness({
+      mode: "request",
+      assets: ["ETH", "USDC"],
+      usdFeed: true,
+    });
+    try {
+      h.book.rejectQuoteFor = "ETH";
+      await h.engine.tick();
+      assert.deepEqual(
+        h.book.quotes.map((q) => q.quote.asset),
+        ["USDC"],
+      );
+      assert.notEqual(
+        h.health.snapshot().requestMode?.lastQuoteAgeS ?? null,
+        null,
+      );
+      assert.equal(
+        h.logs.filter((l) => l.startsWith("quote for ETH failed")).length,
+        1,
+      );
+      await h.engine.tick();
+      assert.equal(
+        h.logs.filter((l) => l.startsWith("quote for ETH failed")).length,
+        1,
+        "logged once per interval",
+      );
+    } finally {
+      await h.close();
+    }
+  });
+
+  void it("an error of the request step does not stop the tick", async () => {
+    const h = await requestHarness();
+    try {
+      const maker = h.requestMaker;
+      assert.ok(maker !== undefined);
+      maker.step = () => Promise.reject(new Error("step broke"));
+      await h.engine.tick();
+      assert.ok(
+        h.logs.some((l) => l.includes("request step error: step broke")),
+      );
+      assert.equal(h.health.snapshot().lastTickErrorCount, 1);
+    } finally {
+      await h.close();
+    }
+  });
+});
+
 void describe("request mode: one fill proof per order", () => {
   void it("a second selection for an order that already holds a fill proof signs nothing", async () => {
     const h = await requestHarness();
@@ -980,6 +1091,26 @@ void describe("request mode: the cooldown", () => {
         h.state.all().some((o) => o.id === orderId),
         false,
         "the record is gone",
+      );
+      assert.equal(h.state.cooldownAccounts(h.now).size, 0);
+    } finally {
+      await h.close();
+    }
+  });
+
+  void it("is not written for a release first seen after the fill's response window ended", async () => {
+    const h = await requestHarness();
+    try {
+      const orderId = await toFill(
+        h,
+        requestFor(h, { direction: "qrl->eth", assetUnits: ETH_001 }),
+      );
+      h.advance(400);
+      h.book.release(orderId);
+      await h.engine.tick();
+      assert.equal(
+        h.state.all().some((o) => o.id === orderId),
+        false,
       );
       assert.equal(h.state.cooldownAccounts(h.now).size, 0);
     } finally {

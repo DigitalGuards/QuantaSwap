@@ -153,6 +153,8 @@ export class FakeMakerBook extends OrderBookClient {
   failCreate = false;
   /** Fail the publication of a fill as an unreachable book does. */
   failFill = false;
+  /** Answer the quote of this asset with a plain error (a 400). */
+  rejectQuoteFor: string | null = null;
   /** Reject every quote with 409. */
   conflictOnQuote = false;
   /** Drop requests whose life is over, as the real book does. */
@@ -305,6 +307,9 @@ export class FakeMakerBook extends OrderBookClient {
           throw new OrderBookConflictError("older quote");
         }
         if (!isQuoteBody(body)) throw new Error("malformed quote body");
+        if (body.quote.asset === this.rejectQuoteFor) {
+          throw new Error("order book request failed (HTTP 400)");
+        }
         this.quotes.push(body);
         return { result: "stored" };
       }
@@ -503,6 +508,8 @@ export interface Balances {
   native: Map<string, bigint>;
   token: Map<string, bigint>;
   failNext: boolean;
+  /** Every balance read of the requester fails while this is set. */
+  failAll: boolean;
 }
 
 export interface MakerHarness {
@@ -590,9 +597,11 @@ export async function makerHarness(
     native: new Map(),
     token: new Map(),
     failNext: false,
+    failAll: false,
   };
   const reader: BalanceReader = {
     native: (leg, account) => {
+      if (balances.failAll) return Promise.reject(new Error("rpc down"));
       if (balances.failNext) {
         balances.failNext = false;
         return Promise.reject(new Error("rpc down"));
