@@ -672,7 +672,7 @@ void describe("request mode: one taker, one swap", () => {
   void it("a second order for an account that has a swap in flight is declined at the fill gate and cancelled", async () => {
     const h = await requestHarness();
     try {
-      // Signing allows both: the first order is unanswered, not in flight.
+      // Signing allows both: the first order is unanswered and so holds no slot.
       const first = await answer(
         h,
         requestFor(h, { direction: "qrl->eth", assetUnits: ETH_001 }),

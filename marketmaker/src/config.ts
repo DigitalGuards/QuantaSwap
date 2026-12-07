@@ -168,7 +168,7 @@ export function stateModeFor(cfg: Pick<Config, "requestMode">): StateMode {
 }
 
 /** A request setting: a positive whole number. A fraction that would floor to
- *  a smaller value refuses instead of loading as something else. */
+ *  a smaller value is refused. */
 function envWhole(name: string, fallback: number): number {
   const v = Number(env(name, String(fallback)));
   if (!Number.isSafeInteger(v) || v <= 0)
