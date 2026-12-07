@@ -227,7 +227,7 @@ void describe("request mode: a book without the routes", () => {
 });
 
 void describe("request mode: state on disk", () => {
-  void it("keeps the proof, both tokens and the marker, and nothing else about the taker", async () => {
+  void it("keeps the proof, both tokens and the marker, and no detail about the taker", async () => {
     const h = await requestHarness();
     try {
       const request = requestFor(h, {

@@ -52,6 +52,7 @@ import {
   type BookStatus,
   type Direction,
   type ManagedOrder,
+  type ManagedProtocolV1,
 } from "./policy.js";
 import {
   allowedTakerOf,
@@ -132,6 +133,10 @@ export function createMakerEngine(deps: EngineDeps): MakerEngine {
   // Read through functions so a check made earlier in a long async body is
   // not narrowed away: the flags change while an await is pending.
   const leaseIsLost = (): boolean => control.leaseLost;
+  // The fill-proof check is repeated after awaits on purpose: it is the last
+  // read before a FillV1 is signed, so it reads the field through a function.
+  const fillProofMissing = (p: ManagedProtocolV1): boolean =>
+    p.fillProof === undefined;
   const isHalted = (): boolean => control.leaseLost || control.stopping;
 
   const initiatorLeg = (d: Direction): LegKey =>
@@ -634,7 +639,11 @@ export function createMakerEngine(deps: EngineDeps): MakerEngine {
       protocol.fillProof === undefined
     ) {
       let selected = protocol.selectedIntent;
-      if (selected !== undefined && selected.auth.expiresAt <= nowS()) {
+      if (
+        selected !== undefined &&
+        fillProofMissing(protocol) &&
+        selected.auth.expiresAt <= nowS()
+      ) {
         delete protocol.selectedIntent;
         managed.preimage = null;
         managed.hashlock = null;
@@ -715,66 +724,68 @@ export function createMakerEngine(deps: EngineDeps): MakerEngine {
         selected = selectedNow;
       }
 
-      const issuedAt = nowS();
-      if (issuedAt >= selected.auth.expiresAt) return view;
-      const responseWindowS = Math.min(
-        FILL_RESPONSE_TARGET_S,
-        cfg.responderWindowS - 601,
-      );
-      if (responseWindowS < 60) {
-        throw new Error("responder window is too short for a portable fill");
-      }
-      const respondBy = Math.min(
-        issuedAt + responseWindowS,
-        protocol.orderAuth.expiresAt,
-      );
-      if (respondBy - issuedAt < 60) {
-        const cancelled = await cancelManaged(managed);
-        state.delete(managed.id);
-        log(
-          `order ${short(managed.id)} cancelled before fill: signed order expiry is too near`,
+      if (fillProofMissing(protocol)) {
+        const issuedAt = nowS();
+        if (issuedAt >= selected.auth.expiresAt) return view;
+        const responseWindowS = Math.min(
+          FILL_RESPONSE_TARGET_S,
+          cfg.responderWindowS - 601,
         );
-        return cancelled;
-      }
-      if (
-        managed.hashlock === null ||
-        managed.initiatorTimeout === null ||
-        managed.responderTimeout === null
-      ) {
-        throw new Error(
-          `order ${short(managed.id)} lost its persisted fill terms`,
+        if (responseWindowS < 60) {
+          throw new Error("responder window is too short for a portable fill");
+        }
+        const respondBy = Math.min(
+          issuedAt + responseWindowS,
+          protocol.orderAuth.expiresAt,
         );
-      }
-      protocol.fillProof = protocolSigner.signFillV1(
-        {
-          orderDigest: protocol.orderDigest,
-          intentDigest: selected.intentDigest,
-          takerEthAccount: selected.intent.takerEthAccount,
-          takerQrlAccount: selected.intent.takerQrlAccount,
-          releaseCommitment: selected.intent.releaseCommitment,
-          hashlock: managed.hashlock,
-          initiatorTimeout: managed.initiatorTimeout,
-          responderTimeout: managed.responderTimeout,
-        },
-        {
-          order: { order: protocol.order, auth: protocol.orderAuth },
-          selectedIntent: selected,
-          issuedAt,
-          respondBy,
-          ...(managed.request === undefined ? {} : { restricted: true }),
-        },
-      );
-      if (managed.request === undefined) {
-        state.upsert(managed);
-      } else {
-        // The fill spends the hour and day budgets, so the log entry and
-        // the proof reach disk in one write.
-        state.upsertFilled(managed, {
-          orderId: managed.id,
-          asset: managed.asset,
-          at: issuedAt,
-          assetUnits: managed.request.assetUnits,
-        });
+        if (respondBy - issuedAt < 60) {
+          const cancelled = await cancelManaged(managed);
+          state.delete(managed.id);
+          log(
+            `order ${short(managed.id)} cancelled before fill: signed order expiry is too near`,
+          );
+          return cancelled;
+        }
+        if (
+          managed.hashlock === null ||
+          managed.initiatorTimeout === null ||
+          managed.responderTimeout === null
+        ) {
+          throw new Error(
+            `order ${short(managed.id)} lost its persisted fill terms`,
+          );
+        }
+        protocol.fillProof = protocolSigner.signFillV1(
+          {
+            orderDigest: protocol.orderDigest,
+            intentDigest: selected.intentDigest,
+            takerEthAccount: selected.intent.takerEthAccount,
+            takerQrlAccount: selected.intent.takerQrlAccount,
+            releaseCommitment: selected.intent.releaseCommitment,
+            hashlock: managed.hashlock,
+            initiatorTimeout: managed.initiatorTimeout,
+            responderTimeout: managed.responderTimeout,
+          },
+          {
+            order: { order: protocol.order, auth: protocol.orderAuth },
+            selectedIntent: selected,
+            issuedAt,
+            respondBy,
+            ...(managed.request === undefined ? {} : { restricted: true }),
+          },
+        );
+        if (managed.request === undefined) {
+          state.upsert(managed);
+        } else {
+          // The fill spends the hour and day budgets, so the log entry and
+          // the proof reach disk in one write.
+          state.upsertFilled(managed, {
+            orderId: managed.id,
+            asset: managed.asset,
+            at: issuedAt,
+            assetUnits: managed.request.assetUnits,
+          });
+        }
       }
       const filled = await publishFill(managed);
       log(

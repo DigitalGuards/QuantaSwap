@@ -17,7 +17,12 @@ import type { OrderbookMirror } from "../config";
 import type { Direction } from "./activeSwap";
 import type { EthAssetSymbol } from "./assetRegistry";
 import type { CreateOrderBody, MakerOrderAuthV1, OrderView } from "./orderbook";
-import type { SignedCancelV1, SignedFillIntentV1, SignedFillV1 } from "./orderSigning";
+import type {
+  SignedCancelV1,
+  SignedFillIntentV1,
+  SignedFillV1,
+  SwapRequestV1,
+} from "./orderSigning";
 import { verifyOrderCapabilities } from "./orderSigning";
 
 export class OrderGoneError extends Error {}
@@ -35,6 +40,17 @@ export class OrderBookBusyError extends Error {
   ) {
     super(message);
     this.name = "OrderBookBusyError";
+  }
+}
+
+/** A refusal with its HTTP status, for callers that tell a 400 from a 409. */
+export class OrderBookHttpError extends Error {
+  constructor(
+    message: string,
+    readonly status: number,
+  ) {
+    super(message);
+    this.name = "OrderBookHttpError";
   }
 }
 
@@ -103,6 +119,7 @@ const ETH_ADDR_RE = /^0x[0-9a-f]{40}$/;
 const QRL_ADDR_RE = /^Q[0-9a-f]{128}$/;
 const AMOUNT_RE = /^(?:0|[1-9][0-9]{0,29})$/;
 const BYTES32_RE = /^0x[0-9a-f]{64}$/;
+const ORDER_ID_HEX_RE = /^[0-9a-f]{64}$/;
 
 const defaultEventSource = (url: string): EventSourcePort => {
   const source = new EventSource(url);
@@ -254,6 +271,16 @@ function isTakenEnvelope(value: unknown): value is { order: OrderView; takerToke
   return isRecord(value) && isString(value.takerToken) && isOrderEnvelope(value);
 }
 
+function isRequestAccepted(value: unknown): value is { requestDigest: string; orderId: string } {
+  return (
+    isRecord(value) &&
+    typeof value.requestDigest === "string" &&
+    BYTES32_RE.test(value.requestDigest) &&
+    typeof value.orderId === "string" &&
+    ORDER_ID_HEX_RE.test(value.orderId)
+  );
+}
+
 function isIntentEnvelope(value: unknown): value is { intent: FillIntentView } {
   return isRecord(value) && isFillIntentView(value.intent);
 }
@@ -366,7 +393,10 @@ export class OrderbookClient {
       );
     }
     if (!response.ok) {
-      throw new Error(error ?? `order book request failed (HTTP ${response.status})`);
+      throw new OrderBookHttpError(
+        error ?? `order book request failed (HTTP ${response.status})`,
+        response.status,
+      );
     }
     if (!guard(payload)) throw new InvalidInputError("order book returned an invalid response");
     return payload;
@@ -375,6 +405,19 @@ export class OrderbookClient {
   async list(): Promise<OrderView[]> {
     const payload = await this.api(isRecord, "GET", "/orders");
     return parseOrderList(payload.orders);
+  }
+
+  /** The raw list of `GET /quotes`. A book without the route answers 404, which
+   *  surfaces as OrderGoneError. Each entry is verified by the caller. */
+  async quotes(): Promise<unknown[]> {
+    const payload = await this.api(isRecord, "GET", "/quotes");
+    if (!isArray(payload.quotes)) throw new InvalidInputError("order book returned no quote list");
+    return payload.quotes;
+  }
+
+  /** `POST /requests`: the unsigned request of a made-to-size swap. */
+  async submitRequest(request: SwapRequestV1): Promise<{ requestDigest: string; orderId: string }> {
+    return this.api(isRequestAccepted, "POST", "/requests", { request });
   }
 
   async get(id: string, shareToken?: string): Promise<OrderView> {

@@ -641,6 +641,48 @@ void describe("request mode: proposals", () => {
   });
 });
 
+void describe("request mode: one fill proof per order", () => {
+  void it("a second selection for an order that already holds a fill proof signs nothing", async () => {
+    const h = await requestHarness();
+    try {
+      let signed = 0;
+      const sign = h.maker.signFillV1.bind(h.maker);
+      h.maker.signFillV1 = (...args) => {
+        signed += 1;
+        return sign(...args);
+      };
+      const orderId = await answer(
+        h,
+        requestFor(h, { direction: "qrl->eth", assetUnits: ETH_001 }),
+      );
+      propose(h, orderId, "taker");
+      // The fill is signed and stored, but the book never receives it.
+      h.book.failFill = true;
+      await h.engine.tick();
+      assert.equal(signed, 1);
+      const proof = h.state.all().find((o) => o.id === orderId)
+        ?.protocol?.fillProof;
+      assert.ok(proof !== undefined);
+      assert.equal(h.book.orders.get(orderId)?.status, "open");
+      // Another proposal for the same order shows up while the row is open.
+      propose(h, orderId, "taker");
+      h.book.failFill = false;
+      await h.engine.tick();
+      assert.equal(signed, 1, "no second FillV1 was signed");
+      assert.deepEqual(
+        h.state.all().find((o) => o.id === orderId)?.protocol?.fillProof,
+        proof,
+      );
+      assert.equal(
+        h.book.orders.get(orderId)?.fill?.auth.signature,
+        proof.auth.signature,
+      );
+    } finally {
+      await h.close();
+    }
+  });
+});
+
 void describe("request mode: the fill gate cancels a declined proposal", () => {
   async function twoOrders(
     h: MakerHarness,

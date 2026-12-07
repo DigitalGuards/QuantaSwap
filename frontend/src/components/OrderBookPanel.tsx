@@ -40,21 +40,14 @@ import {
   refreshOrderBook,
   releaseOrder,
   routeSignedOrder,
-  submitFillIntent,
   summarizeMirrorAvailability,
   type MirrorBookResult,
   takeOrder,
   type OrderView,
 } from "@/lib/orderbook";
 import { shortAddr } from "@/lib/htlc";
-import {
-  intentDigest,
-  orderSigningSchemeForWallet,
-  signFillIntentV1,
-  verifyOrderV1Auth,
-} from "@/lib/orderSigning";
-import { generateSecret } from "@/lib/secrets";
-import { buildSignedTakerSwap, sameSignedIntent } from "@/components/signedOrderFlow";
+import { orderSigningSchemeForWallet, verifyOrderV1Auth } from "@/lib/orderSigning";
+import { takeSignedOrder } from "@/components/signedOrderFlow";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/UI/Card";
 import { ChainAddressPair } from "@/components/AddressFingerprint";
 import { Button } from "@/components/UI/Button";
@@ -289,37 +282,18 @@ export function OrderBookPanel({
       let recovery: ActiveSwap | null = null;
       void (async () => {
         const routedOrder = routeSignedOrder(order);
-        if (signingScheme === null || routedOrder.orderDigest === undefined) {
-          throw new Error(
-            "Portable V2 orders require message signing. Use MyQRLWallet Extension or the MyQRLWallet web wallet.",
-          );
-        }
-        const releaseSecret = (await generateSecret()).preimage;
-        const signed = await signFillIntentV1({
-          body: {
-            orderDigest: routedOrder.orderDigest,
-            ...taker,
-          },
-          order: routedOrder,
-          releaseSecret,
-          walletRdns: qrlWalletRdns,
-          request: qrlRequest,
-        });
-        const digest = intentDigest(signed.intent, signed.auth);
-        recovery = buildSignedTakerSwap({
+        return takeSignedOrder({
           order: routedOrder,
           asset: pair,
-          accounts: taker,
-          signedIntent: signed,
-          intentDigestHex: digest,
-          releaseSecret,
+          taker,
+          signingScheme,
+          walletRdns: qrlWalletRdns,
+          request: qrlRequest,
+          onRecovery: (swap) => {
+            recovery = swap;
+            saveActiveSwap(swap);
+          },
         });
-        saveActiveSwap(recovery);
-        const submitted = await submitFillIntent(routedOrder.id, signed, routedOrder.bookId);
-        if (submitted.intentDigest !== digest || !sameSignedIntent(submitted, signed)) {
-          throw new Error("The order book did not keep your signed request.");
-        }
-        return recovery;
       })()
         .then((swap) => onTaken(swap))
         .catch((err: unknown) => {

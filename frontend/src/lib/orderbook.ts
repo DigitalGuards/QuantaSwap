@@ -21,6 +21,7 @@ import type {
   SignedCancelV1,
   SignedFillIntentV1,
   SignedFillV1,
+  SwapRequestV1,
 } from "./orderSigning";
 import { assertPortableOrderV1CanSign } from "./qip55";
 
@@ -476,8 +477,31 @@ export const getOrder = async (
   id: string,
   shareToken?: string,
   bookId = PRIMARY_ORDERBOOK_ID,
+  /** Seconds since the epoch for the proof's validity window; the device clock
+   *  when absent. A made-to-size order passes its maker's clock. */
+  now?: number,
 ): Promise<OrderView> =>
-  authenticateDirectOrder(await federatedOrderBook.client(bookId).get(id, shareToken), bookId);
+  authenticateDirectOrder(await federatedOrderBook.client(bookId).get(id, shareToken), bookId, now);
+
+/** The primary book's answer for one private order, as received: the network
+ *  call only. The caller authenticates it with `authenticateOrder`. */
+export const fetchOrderRaw = async (id: string, shareToken: string): Promise<OrderView> =>
+  federatedOrderBook.client(PRIMARY_ORDERBOOK_ID).get(id, shareToken);
+
+/** Checks the maker's proof of a received order at `now` (seconds) and routes
+ *  it to the primary book. Throws when the proof does not hold. */
+export const authenticateOrder = (order: OrderView, now: number): OrderView =>
+  authenticateDirectOrder(order, PRIMARY_ORDERBOOK_ID, now);
+
+/** Raw quotes of the primary book, for the Swap card. */
+export const listQuotes = async (): Promise<unknown[]> =>
+  federatedOrderBook.client(PRIMARY_ORDERBOOK_ID).quotes();
+
+/** Posts the unsigned request of a made-to-size swap to the primary book. */
+export const postSwapRequest = async (
+  request: SwapRequestV1,
+): Promise<{ requestDigest: string; orderId: string }> =>
+  federatedOrderBook.client(PRIMARY_ORDERBOOK_ID).submitRequest(request);
 
 /** Legacy/local-liquidity compatibility path. Interactive makers use
  *  createSignedOrder so their listing can be authenticated by mirrors. */

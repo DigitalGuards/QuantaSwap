@@ -151,6 +151,8 @@ export class FakeMakerBook extends OrderBookClient {
   /** Fail the creation of an order as an unreachable book does, leaving every
    *  other route working. */
   failCreate = false;
+  /** Fail the publication of a fill as an unreachable book does. */
+  failFill = false;
   /** Reject every quote with 409. */
   conflictOnQuote = false;
   /** Drop requests whose life is over, as the real book does. */
@@ -345,6 +347,9 @@ export class FakeMakerBook extends OrderBookClient {
       return { order: this.view(row) };
     }
     if (method === "POST" && action === "fill") {
+      if (this.failFill) {
+        throw new OrderBookUnavailableError("order book is down");
+      }
       const row = this.find(id, headers, true);
       if (!isFillBody(body)) throw new Error("malformed fill body");
       const fill = body;
@@ -458,7 +463,7 @@ export interface MakerHarnessOptions {
   usdFeed?: boolean;
   /** Age of the upstream prices of that feed, in seconds. */
   usdFeedAgeS?: number;
-  /** A client for the engine and the request maker to use in place of the
+  /** A client the engine and the request maker use where the tests use the
    *  in-memory book, for a run against a real order book process. */
   engineBook?: OrderBookClient;
   /** Start of the harness clock; the wall clock for a run against a real

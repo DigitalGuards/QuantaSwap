@@ -27,7 +27,7 @@ export function isInFlight(order: ManagedOrder): boolean {
   );
 }
 
-/** Signed, no proposal selected, not cancelled, not expired. */
+/** Signed, with no proposal selected, no cancel, and unexpired. */
 export function isUnanswered(order: ManagedOrder, nowS: number): boolean {
   const protocol = order.protocol;
   return (

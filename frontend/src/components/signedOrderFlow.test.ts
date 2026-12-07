@@ -1,11 +1,30 @@
 import { describe, expect, it, vi } from "vitest";
+import { computeMessageDigest } from "@qrlwallet/connect";
+import { getBytes, hexlify } from "ethers";
 import type { OrderView } from "@/lib/orderbook";
+import { intentDigest, verifyQuoteV2, type SignedFillIntentV1 } from "@/lib/orderSigning";
+import { planSwap } from "@/lib/madeToSizePricing";
+import {
+  signMessageForTest,
+  signedMadeToSizeOrder,
+  signedQuote,
+  testKey,
+} from "@/lib/madeToSizeTestKit";
+import { buildSwapRequest } from "@/lib/swapRequestFlow";
+import { deriveSwapRequestIds } from "@/lib/orderSigning";
 import type { FillIntentView } from "@/lib/orderbookClient";
 import {
   selectEarliestFillIntent,
+  takeSignedOrder,
   verifyTakerFill,
   withOrderSelectionLock,
 } from "./signedOrderFlow";
+
+const submitFillIntent = vi.hoisted(() => vi.fn());
+vi.mock("@/lib/orderbook", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/orderbook")>();
+  return { ...actual, submitFillIntent };
+});
 
 const order = {
   id: "11".repeat(32),
@@ -88,5 +107,86 @@ describe("signed order UI flow", () => {
       /Web Locks are unavailable/,
     );
     expect(callback).not.toHaveBeenCalled();
+  });
+});
+
+describe("takeSignedOrder", () => {
+  const NOW = 1_800_000_000;
+  const maker = testKey(7);
+  const taker = testKey(11);
+  const ETH = `0x${"2".repeat(40)}`;
+  const entry = signedQuote({ key: maker, issuedAt: NOW });
+  const quote = verifyQuoteV2(entry.quote, entry.auth, { now: NOW });
+  const planned = planSwap({
+    quote: quote.quote,
+    quoteDigest: quote.quoteDigest,
+    give: "asset",
+    typed: "pay",
+    typedUnits: 10n ** 16n,
+  });
+  if (!planned.ok) throw new Error("expected a plan");
+  const request = buildSwapRequest({
+    plan: planned.plan,
+    quote,
+    taker: { takerEthAccount: ETH, takerQrlAccount: taker.account },
+    payout: "self",
+    issuedAt: NOW + 5,
+    nonce: `0x${"47".repeat(32)}`,
+  });
+  const madeOrder = signedMadeToSizeOrder({ key: maker, request, entry });
+  const shareToken = deriveSwapRequestIds(request).shareToken;
+
+  const wallet = (args: { method: string; params?: unknown[] }) => {
+    const hexMessage = args.params?.[1];
+    if (typeof hexMessage !== "string") throw new Error("message must be hex text");
+    const message = getBytes(hexMessage);
+    return Promise.resolve({
+      signer: taker.account,
+      digest: hexlify(computeMessageDigest(message)),
+      schemeVersion: "QRL-SIGN-MSG-v1",
+      ...signMessageForTest(taker, message),
+    });
+  };
+
+  const run = async (token: string | undefined) => {
+    const events: string[] = [];
+    submitFillIntent.mockReset();
+    submitFillIntent.mockImplementation((_id: string, signed: SignedFillIntentV1) => {
+      events.push("submit");
+      return Promise.resolve({
+        ...signed,
+        intentDigest: intentDigest(signed.intent, signed.auth),
+        receivedAt: NOW,
+      });
+    });
+    const records: { shareToken?: string | null }[] = [];
+    await takeSignedOrder({
+      order: madeOrder,
+      asset: "ETH",
+      taker: { takerEthAccount: ETH, takerQrlAccount: taker.account },
+      signingScheme: "qrl-sign-message-v2",
+      walletRdns: "com.qrlwallet.extension",
+      request: wallet,
+      ...(token === undefined ? {} : { shareToken: token }),
+      now: NOW + 6,
+      onRecovery: (record) => {
+        events.push("recovery");
+        records.push(record);
+      },
+    });
+    return { events, record: records[0] };
+  };
+
+  it("hands the share token to the submit and keeps it in the record, saved before the submit", async () => {
+    const { events, record } = await run(shareToken);
+    expect(events).toEqual(["recovery", "submit"]);
+    expect(record?.shareToken).toBe(shareToken);
+    expect(submitFillIntent.mock.calls[0]?.[3]).toBe(shareToken);
+  });
+
+  it("without a token the submit gets none and the record holds null", async () => {
+    const { record } = await run(undefined);
+    expect(record?.shareToken).toBeNull();
+    expect(submitFillIntent.mock.calls[0]?.[3]).toBeUndefined();
   });
 });
