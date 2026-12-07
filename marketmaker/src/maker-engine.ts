@@ -387,9 +387,9 @@ export function createMakerEngine(deps: EngineDeps): MakerEngine {
   /** A taker whose signed proposal was filled and who never locked their
    *  leg waits out a cooldown before a new request is answered. Two ends
    *  count: this maker locked and the taker's window to lock has closed, or
-   *  this maker never locked because the taker walked away (a release) or let
-   *  the fill's response window run out. An order this maker never locked for
-   *  any other reason says nothing about the taker. */
+   *  this maker never locked because the taker released the take. A response
+   *  window that ran out with no lock of ours and no release is our miss and
+   *  says nothing about the taker. */
   function noteTakerNeverLocked(
     managed: ManagedOrder,
     rState: LegState | null,
@@ -792,11 +792,10 @@ export function createMakerEngine(deps: EngineDeps): MakerEngine {
       protocol?.fillProof !== undefined &&
       nowS() >= protocol.fillProof.auth.expiresAt;
     const sponsorMarginS = Math.ceil(cfg.txTimeoutMs / 1000) + 60;
-    // The taker released the take or let the fill's response window run out.
+    // The taker's own release. A response window that ran out with no lock
+    // of ours and no release is this maker's miss and writes no cooldown.
     const walkedAway =
-      Boolean(view?.released) ||
-      fillResponseExpired ||
-      protocol?.releaseObserved === true;
+      Boolean(view?.released) || protocol?.releaseObserved === true;
     const decision = decide({
       bookStatus: lifecycleBookStatus,
       released: Boolean(view?.released) || fillResponseExpired,

@@ -503,9 +503,9 @@ Safety properties:
   marker even if `MM_SPONSOR_CLAIMS` changes later.
 - **Cooldown.** A taker whose proposal was filled and who never locked their
   leg is refused for `MM_REQUEST_COOLDOWN_S`: either the maker locked and the
-  taker's window passed, or the taker walked away (a release, or the fill's
-  response window ran out) before the maker locked. The list is persisted and
-  bounded.
+  taker's window passed, or the taker released the take before the maker
+  locked. A fill whose response window ran out with no lock of the maker and no
+  release writes no cooldown. The list is persisted and bounded.
 - **Budgets survive restarts.** Each fill is recorded in the same write as its
   proof, and the log outlives the order.
 - **Own key and state.** Run it with its own key pair and wallet. A state file

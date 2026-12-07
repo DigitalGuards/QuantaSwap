@@ -920,6 +920,31 @@ void describe("request mode: the cooldown", () => {
     }
   });
 
+  void it("is not written when the maker was away past the fill's response window and the taker never released", async () => {
+    const h = await requestHarness();
+    try {
+      const orderId = await toFill(
+        h,
+        requestFor(h, { direction: "qrl->eth", assetUnits: ETH_001 }),
+      );
+      h.advance(400);
+      await h.engine.tick();
+      assert.equal(
+        h.makerSenders.qrl.sent.filter((s) => s.value > 0n).length,
+        0,
+        "no lock was sent",
+      );
+      assert.equal(
+        h.state.all().some((o) => o.id === orderId),
+        false,
+        "the record is gone",
+      );
+      assert.equal(h.state.cooldownAccounts(h.now).size, 0);
+    } finally {
+      await h.close();
+    }
+  });
+
   void it("is not written when the book simply lost the order before any lock", async () => {
     const h = await requestHarness();
     try {
