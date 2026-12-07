@@ -51,6 +51,7 @@ import {
   type BookStatus,
   type Direction,
   type ManagedOrder,
+  type ManagedProtocolV1,
 } from "./policy.js";
 import {
   computeOrderDigest,
@@ -124,6 +125,10 @@ export function createMakerEngine(deps: EngineDeps): MakerEngine {
   // Read through functions so a check made earlier in a long async body is
   // not narrowed away: the flags change while an await is pending.
   const leaseIsLost = (): boolean => control.leaseLost;
+  // The fill-proof check is repeated after awaits on purpose: it is the last
+  // read before a FillV1 is signed, so it reads the field through a function.
+  const fillProofMissing = (p: ManagedProtocolV1): boolean =>
+    p.fillProof === undefined;
   const isHalted = (): boolean => control.leaseLost || control.stopping;
 
   const initiatorLeg = (d: Direction): LegKey =>
@@ -596,7 +601,7 @@ export function createMakerEngine(deps: EngineDeps): MakerEngine {
       let selected = protocol.selectedIntent;
       if (
         selected !== undefined &&
-        protocol.fillProof === undefined &&
+        fillProofMissing(protocol) &&
         selected.auth.expiresAt <= nowS()
       ) {
         delete protocol.selectedIntent;
@@ -644,7 +649,7 @@ export function createMakerEngine(deps: EngineDeps): MakerEngine {
         selected = selectedNow;
       }
 
-      if (protocol.fillProof === undefined) {
+      if (fillProofMissing(protocol)) {
         const issuedAt = nowS();
         if (issuedAt >= selected.auth.expiresAt) return view;
         const responseWindowS = Math.min(

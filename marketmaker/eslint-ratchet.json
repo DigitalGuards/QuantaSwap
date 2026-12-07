@@ -157,11 +157,6 @@
       "count": 2
     },
     {
-      "file": "src/maker-engine.ts",
-      "rule": "@typescript-eslint/no-unnecessary-condition",
-      "count": 2
-    },
-    {
       "file": "src/orderbook.test.ts",
       "rule": "@typescript-eslint/array-type",
       "count": 3
