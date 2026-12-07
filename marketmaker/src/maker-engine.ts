@@ -594,7 +594,11 @@ export function createMakerEngine(deps: EngineDeps): MakerEngine {
       protocol.fillProof === undefined
     ) {
       let selected = protocol.selectedIntent;
-      if (selected !== undefined && selected.auth.expiresAt <= nowS()) {
+      if (
+        selected !== undefined &&
+        protocol.fillProof === undefined &&
+        selected.auth.expiresAt <= nowS()
+      ) {
         delete protocol.selectedIntent;
         managed.preimage = null;
         managed.hashlock = null;
@@ -640,55 +644,57 @@ export function createMakerEngine(deps: EngineDeps): MakerEngine {
         selected = selectedNow;
       }
 
-      const issuedAt = nowS();
-      if (issuedAt >= selected.auth.expiresAt) return view;
-      const responseWindowS = Math.min(
-        FILL_RESPONSE_TARGET_S,
-        cfg.responderWindowS - 601,
-      );
-      if (responseWindowS < 60) {
-        throw new Error("responder window is too short for a portable fill");
-      }
-      const respondBy = Math.min(
-        issuedAt + responseWindowS,
-        protocol.orderAuth.expiresAt,
-      );
-      if (respondBy - issuedAt < 60) {
-        const cancelled = await cancelManaged(managed);
-        state.delete(managed.id);
-        log(
-          `order ${short(managed.id)} cancelled before fill: signed order expiry is too near`,
+      if (protocol.fillProof === undefined) {
+        const issuedAt = nowS();
+        if (issuedAt >= selected.auth.expiresAt) return view;
+        const responseWindowS = Math.min(
+          FILL_RESPONSE_TARGET_S,
+          cfg.responderWindowS - 601,
         );
-        return cancelled;
-      }
-      if (
-        managed.hashlock === null ||
-        managed.initiatorTimeout === null ||
-        managed.responderTimeout === null
-      ) {
-        throw new Error(
-          `order ${short(managed.id)} lost its persisted fill terms`,
+        if (responseWindowS < 60) {
+          throw new Error("responder window is too short for a portable fill");
+        }
+        const respondBy = Math.min(
+          issuedAt + responseWindowS,
+          protocol.orderAuth.expiresAt,
         );
+        if (respondBy - issuedAt < 60) {
+          const cancelled = await cancelManaged(managed);
+          state.delete(managed.id);
+          log(
+            `order ${short(managed.id)} cancelled before fill: signed order expiry is too near`,
+          );
+          return cancelled;
+        }
+        if (
+          managed.hashlock === null ||
+          managed.initiatorTimeout === null ||
+          managed.responderTimeout === null
+        ) {
+          throw new Error(
+            `order ${short(managed.id)} lost its persisted fill terms`,
+          );
+        }
+        protocol.fillProof = protocolSigner.signFillV1(
+          {
+            orderDigest: protocol.orderDigest,
+            intentDigest: selected.intentDigest,
+            takerEthAccount: selected.intent.takerEthAccount,
+            takerQrlAccount: selected.intent.takerQrlAccount,
+            releaseCommitment: selected.intent.releaseCommitment,
+            hashlock: managed.hashlock,
+            initiatorTimeout: managed.initiatorTimeout,
+            responderTimeout: managed.responderTimeout,
+          },
+          {
+            order: { order: protocol.order, auth: protocol.orderAuth },
+            selectedIntent: selected,
+            issuedAt,
+            respondBy,
+          },
+        );
+        state.upsert(managed);
       }
-      protocol.fillProof = protocolSigner.signFillV1(
-        {
-          orderDigest: protocol.orderDigest,
-          intentDigest: selected.intentDigest,
-          takerEthAccount: selected.intent.takerEthAccount,
-          takerQrlAccount: selected.intent.takerQrlAccount,
-          releaseCommitment: selected.intent.releaseCommitment,
-          hashlock: managed.hashlock,
-          initiatorTimeout: managed.initiatorTimeout,
-          responderTimeout: managed.responderTimeout,
-        },
-        {
-          order: { order: protocol.order, auth: protocol.orderAuth },
-          selectedIntent: selected,
-          issuedAt,
-          respondBy,
-        },
-      );
-      state.upsert(managed);
       const filled = await publishFill(managed);
       log(
         `order ${short(managed.id)} selected the earliest valid signed intent`,
