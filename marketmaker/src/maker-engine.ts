@@ -398,9 +398,10 @@ export function createMakerEngine(deps: EngineDeps): MakerEngine {
    *  leg waits out a cooldown before a new request is answered. Two ends
    *  count: this maker locked and the taker's window to lock has closed (the
    *  long cooldown: our capital sat locked), or this maker never locked
-   *  because the taker released the take (the short one: only a slot of the
-   *  budgets was spent). A response window that ran out with no lock of ours
-   *  and no release is our miss and says nothing about the taker. */
+   *  because the taker released the take (the short one, and the fill gives
+   *  its place in the hour and day budgets back). A response window that ran
+   *  out with no lock of ours and no release is our miss and says nothing
+   *  about the taker. */
   function noteTakerNeverLocked(
     managed: ManagedOrder,
     rState: LegState | null,
@@ -414,13 +415,16 @@ export function createMakerEngine(deps: EngineDeps): MakerEngine {
     const taker = managed.takerQrlAccount;
     if (t2 === null || taker === null) return;
     if (managed.lockSentAt === null ? !walkedAway : nowS() < t2) return;
-    const lockedByUs = managed.lockSentAt !== null;
-    state.addCooldown(
+    if (managed.lockSentAt !== null) {
+      state.addCooldown(taker, nowS() + requestMode.cooldownS);
+      return;
+    }
+    // Released before our lock: a short pause, and the fill leaves the
+    // budgets, so repeated early releases cannot use up a day's swaps.
+    state.addEarlyReleaseCooldown(
       taker,
-      nowS() +
-        (lockedByUs
-          ? requestMode.cooldownS
-          : requestMode.earlyReleaseCooldownS),
+      nowS() + requestMode.earlyReleaseCooldownS,
+      managed.id,
     );
   }
 

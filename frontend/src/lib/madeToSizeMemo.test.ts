@@ -9,18 +9,17 @@ import {
 
 const MAKER = `Q${"a".repeat(128)}`;
 const TAKER = `Q${"b".repeat(128)}`;
+const mixed = (account: string) => `Q${account.slice(1).toUpperCase()}`;
 
 afterEach(() => localStorage.clear());
 
 describe("made-to-size take memo", () => {
-  it("names the end of the short cooldown after a release, for that maker and wallet only", () => {
+  it("marks the pause window after a release, for that maker and wallet only", () => {
     rememberMadeToSizeTake("order-1", MAKER, TAKER);
     expect(earlyReleaseCooldownEnds(MAKER, TAKER, 1_000)).toBeNull();
     noteTakeReleased("order-1", 1_000);
     expect(earlyReleaseCooldownEnds(MAKER, TAKER, 2_000)).toBe(1_000 + EARLY_RELEASE_COOLDOWN_MS);
-    expect(
-      earlyReleaseCooldownEnds(MAKER.toUpperCase().replace("Q", "Q"), TAKER, 2_000),
-    ).not.toBeNull();
+    expect(earlyReleaseCooldownEnds(mixed(MAKER), mixed(TAKER), 2_000)).not.toBeNull();
     expect(earlyReleaseCooldownEnds(MAKER, `Q${"c".repeat(128)}`, 2_000)).toBeNull();
     expect(earlyReleaseCooldownEnds(MAKER, TAKER, 1_000 + EARLY_RELEASE_COOLDOWN_MS)).toBeNull();
   });
@@ -31,10 +30,15 @@ describe("made-to-size take memo", () => {
   });
 
   it("survives broken storage", () => {
-    localStorage.setItem(
-      [...Array(localStorage.length).keys()].map((i) => localStorage.key(i)).find(Boolean) ?? "x",
-      "{",
-    );
+    rememberMadeToSizeTake("order-1", MAKER, TAKER);
+    noteTakeReleased("order-1", 1_000);
+    const key = [...Array(localStorage.length).keys()]
+      .map((n) => localStorage.key(n))
+      .find((k) => k?.endsWith(".madeToSizeTakes"));
+    if (key === undefined || key === null) throw new Error("memo key missing");
+    localStorage.setItem(key, "{");
+    expect(earlyReleaseCooldownEnds(MAKER, TAKER, 2_000)).toBeNull();
+    rememberMadeToSizeTake("order-2", MAKER, TAKER);
     expect(earlyReleaseCooldownEnds(MAKER, TAKER, 2_000)).toBeNull();
   });
 });

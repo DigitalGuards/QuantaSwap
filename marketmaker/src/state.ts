@@ -2199,6 +2199,33 @@ export class StateFile {
     }
   }
 
+  /** A taker released a filled take before this maker locked: refuse the
+   *  account until `until` and drop that order's fill from the budget log, in
+   *  ONE commit. */
+  addEarlyReleaseCooldown(
+    account: string,
+    until: number,
+    orderId: string,
+  ): void {
+    this.assertHealthy();
+    const key = account.toLowerCase();
+    const previous = this.cooldowns.get(key);
+    const previousLog = this.fillLog;
+    this.cooldowns.set(key, Math.max(previous ?? 0, until));
+    this.fillLog = this.fillLog.filter((entry) => entry.orderId !== orderId);
+    this.trimCooldowns();
+    try {
+      this.persist();
+    } catch (err) {
+      if (this.poisoned === null) {
+        if (previous === undefined) this.cooldowns.delete(key);
+        else this.cooldowns.set(key, previous);
+        this.fillLog = previousLog;
+      }
+      throw err;
+    }
+  }
+
   /** Store the order together with its fill in ONE commit, so the budgets
    *  never lag the proof that spends them. */
   upsertFilled(order: ManagedOrder, fill: FillRecord): void {

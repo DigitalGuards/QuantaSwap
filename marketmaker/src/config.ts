@@ -43,7 +43,8 @@ export interface RequestModeConfig {
    *  never did. */
   cooldownS: number;
   /** How long a taker stays refused after releasing a filled take before this
-   *  maker locked: the maker lost no capital, only a slot of its budgets. */
+   *  maker locked. The release left the maker's capital untouched, and its
+   *  fill leaves the budgets again. */
   earlyReleaseCooldownS: number;
   qrlFloorWei: bigint;
   /** Fee for lock, collect and push of one sponsored order, per network. */

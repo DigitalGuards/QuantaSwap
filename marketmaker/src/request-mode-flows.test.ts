@@ -1064,8 +1064,18 @@ void describe("request mode: the cooldown", () => {
         h,
         requestFor(h, { direction: "qrl->eth", assetUnits: ETH_001 }),
       );
+      assert.equal(
+        h.state.fills().length,
+        1,
+        "the fill counts while it stands",
+      );
       h.book.release(orderId);
       await h.engine.tick();
+      assert.equal(
+        h.state.fills().length,
+        0,
+        "an early release gives the fill's budget place back",
+      );
       assert.equal(
         h.makerSenders.qrl.sent.filter((s) => s.value > 0n).length,
         0,

@@ -4,6 +4,7 @@ import type { useEthWallet } from "@/hooks/useEthWallet";
 import type { useQrlWallet } from "@/hooks/useQrlWallet";
 import { loadMyOrder, type ActiveSwap, type MyOrderRef } from "@/lib/activeSwap";
 import { releaseTake } from "@/lib/orderbook";
+import { noteTakeReleased } from "@/lib/madeToSizeMemo";
 import { PostOrderCard, type OrderDraft } from "@/components/PostOrderCard";
 import { MyOrderCard } from "@/components/MyOrderCard";
 import { OrderBookPanel } from "@/components/OrderBookPanel";
@@ -77,6 +78,9 @@ export function SwapPage({ eth, qrl, swap, setSwap }: Props) {
                   if (updated.hashlock) void navigate(`/swap/${updated.hashlock}`);
                 }}
                 onAbort={(reason) => {
+                  // Leaving before the maker's answer: a made-to-size take
+                  // released here pauses new requests from this wallet.
+                  if (swap.orderId !== null) noteTakeReleased(swap.orderId);
                   releaseTake(swap);
                   setNotice(reason);
                   setSwap(null);

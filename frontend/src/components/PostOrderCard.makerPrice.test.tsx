@@ -330,8 +330,8 @@ describe("Post card at the maker's price, the short cooldown", () => {
       await vi.advanceTimersByTimeAsync(31_000);
     });
     const status = screen.getByRole("status").textContent ?? "";
-    expect(status).toMatch(
-      /^You cancelled a swap a few minutes ago\. The QuantaSwap maker takes new requests from this wallet again after .+\.$/,
+    expect(status).toBe(
+      "You cancelled a swap a few minutes ago, so the QuantaSwap maker is not taking requests from this wallet for now. Try again later.",
     );
   });
 });

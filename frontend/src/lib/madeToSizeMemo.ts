@@ -1,8 +1,10 @@
 // What this browser remembers about its own made-to-size takes, so the form
 // can say why a maker is quiet: a take released before the maker locked puts
 // the wallet on the maker's short cooldown (MM_REQUEST_EARLY_RELEASE_COOLDOWN_S,
-// 10 minutes by default). Only this browser's own actions are recorded; the
-// maker never reports its refusals, so other reasons stay "did not answer".
+// 10 minutes by default). Only this browser's own actions are recorded, the
+// window is approximate (the maker starts its pause when it sees the release,
+// and may pause longer), and the page names no end time. The maker never
+// reports its refusals, so other reasons stay "did not answer".
 
 import { DEPLOYMENT_STORAGE_PREFIX } from "@/config";
 import { isArray, isRecord } from "@/utils/guards";
