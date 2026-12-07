@@ -43,6 +43,7 @@ void describe("request mode settings", () => {
     assert.equal(rm.spreadBps, 100n);
     assert.equal(rm.orderLifetimeS, 480);
     assert.equal(rm.cooldownS, 86_400);
+    assert.equal(rm.earlyReleaseCooldownS, 600);
     assert.equal(rm.maxMidAgeS, 600);
     assert.equal(rm.qrlFloorWei, 5n * 10n ** 18n);
     const eth = rm.assetLimits.get("ETH");

@@ -12,6 +12,7 @@ import type { OrderView } from "@/lib/orderbook";
 import { OrderGoneError } from "@/lib/orderbookClient";
 import { signedMadeToSizeOrder, signedQuote, testKey } from "@/lib/madeToSizeTestKit";
 import { deriveSwapRequestIds, type SwapRequestV1 } from "@/lib/orderSigning";
+import { noteTakeReleased, rememberMadeToSizeTake } from "@/lib/madeToSizeMemo";
 
 // jsdom replaces the global Uint8Array with its own realm's, which the signing
 // libraries refuse; the signatures here are real.
@@ -297,5 +298,40 @@ describe("Post card at the maker's price, review round", () => {
     const button = screen.getByTestId("post-swap-at-maker");
     expect(button.textContent).toBe("Asking the QuantaSwap maker…");
     expect(screen.queryByText("Lock now")).toBeNull();
+  });
+});
+
+describe("Post card at the maker's price, the short cooldown", () => {
+  it("names the pause after this browser released a take with that maker", async () => {
+    postSwapRequest.mockImplementation((request) => {
+      const ids = deriveSwapRequestIds(request);
+      return Promise.resolve({ requestDigest: ids.requestDigest, orderId: ids.orderId });
+    });
+    getOrder.mockRejectedValue(new OrderGoneError("none"));
+    // The maker keeps publishing fresh quotes: it is online and quiet.
+    let nonce = 0x50;
+    listQuotes.mockImplementation(() => {
+      nonce += 1;
+      return Promise.resolve([
+        signedQuote({
+          key,
+          issuedAt: NOW + Math.floor(performance.now() / 1000),
+          nonceByte: nonce,
+        }),
+      ]);
+    });
+    rememberMadeToSizeTake("earlier-order", signer.qrl, QRL_ACCOUNT);
+    noteTakeReleased("earlier-order");
+    mount([signer]);
+    await flush(0);
+    typeIn(give(), "0.01");
+    await act(async () => {
+      fireEvent.click(mainButton());
+      await vi.advanceTimersByTimeAsync(31_000);
+    });
+    const status = screen.getByRole("status").textContent ?? "";
+    expect(status).toMatch(
+      /^You cancelled a swap a few minutes ago\. The QuantaSwap maker takes new requests from this wallet again after .+\.$/,
+    );
   });
 });

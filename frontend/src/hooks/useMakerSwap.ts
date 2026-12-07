@@ -13,6 +13,10 @@ import { quoteFor, type TrustedQuote } from "@/lib/quoteBook";
 import { runSwapRequest, type RequestOutcome } from "@/lib/swapRequestFlow";
 import { takeSignedOrder } from "@/components/signedOrderFlow";
 import { errorMessage } from "@/utils/errorMessage";
+import { earlyReleaseCooldownEnds, rememberMadeToSizeTake } from "@/lib/madeToSizeMemo";
+
+const clockText = (ms: number): string =>
+  new Date(ms).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 
 export type MakerSwapStatus =
   | { kind: "idle" }
@@ -104,11 +108,22 @@ export function useMakerSwap(args: MakerSwapArgs): MakerSwap {
       }
       case "offline":
         return { kind: "text", text: `${label} is offline.` };
-      case "no-answer":
+      case "no-answer": {
+        // A take this browser released before the maker locked puts the
+        // wallet on the maker's short cooldown; say so with its end time.
+        const taker = latest.current.qrlAccount;
+        const ends = taker === null ? null : earlyReleaseCooldownEnds(runSigner.qrl, taker);
+        if (ends !== null) {
+          return {
+            kind: "text",
+            text: `You cancelled a swap a few minutes ago. The ${label} takes new requests from this wallet again after ${clockText(ends)}.`,
+          };
+        }
         return {
           kind: "text",
           text: `${label} did not answer. Nothing was signed and nothing moved.`,
         };
+      }
       case "busy":
         return {
           kind: "text",
@@ -190,6 +205,9 @@ export function useMakerSwap(args: MakerSwapArgs): MakerSwap {
           onRecovery: (record) => {
             held.swap = record;
             saveActiveSwap(record);
+            if (record.orderId !== null) {
+              rememberMadeToSizeTake(record.orderId, runSigner.qrl, taker.takerQrlAccount);
+            }
           },
         });
         onTaken(swapRecord);

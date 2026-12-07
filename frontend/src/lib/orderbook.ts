@@ -24,6 +24,7 @@ import type {
   SwapRequestV1,
 } from "./orderSigning";
 import { assertPortableOrderV1CanSign } from "./qip55";
+import { noteTakeReleased } from "./madeToSizeMemo";
 
 export type OrderStatus = "open" | "accepted" | "locking" | "cancelled";
 
@@ -611,6 +612,7 @@ export const releaseSignedOrder = async (
  *  on-chain, so failures are fine to ignore. */
 export const releaseTake = (s: ActiveSwap | null): void => {
   if (s && s.role === "taker" && s.orderId) {
+    noteTakeReleased(s.orderId);
     if (s.releaseSecret !== undefined && s.fillDigest !== undefined) {
       void releaseSignedOrder(
         s.orderId,

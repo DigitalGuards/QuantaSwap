@@ -39,9 +39,12 @@ export interface RequestModeConfig {
   maxMidAgeS: number;
   /** Life of a made-to-size order. */
   orderLifetimeS: number;
-  /** How long a taker whose signed proposal was filled and who never locked
-   *  stays refused. */
+  /** How long a taker stays refused after this maker locked and the taker
+   *  never did. */
   cooldownS: number;
+  /** How long a taker stays refused after releasing a filled take before this
+   *  maker locked: the maker lost no capital, only a slot of its budgets. */
+  earlyReleaseCooldownS: number;
   qrlFloorWei: bigint;
   /** Fee for lock, collect and push of one sponsored order, per network. */
   sponsorFeeQrlWei: bigint;
@@ -341,6 +344,7 @@ export function loadRequestModeConfig(
     maxMidAgeS: envWhole("MM_REQUEST_MAX_MID_AGE_S", 600),
     orderLifetimeS,
     cooldownS: envWhole("MM_REQUEST_COOLDOWN_S", 24 * 3600),
+    earlyReleaseCooldownS: envWhole("MM_REQUEST_EARLY_RELEASE_COOLDOWN_S", 600),
     qrlFloorWei: envWei("MM_REQUEST_QRL_FLOOR_WEI", 5n * 10n ** 18n),
     sponsorFeeQrlWei: envPositiveWei(
       "MM_REQUEST_SPONSOR_FEE_QRL_WEI",

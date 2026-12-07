@@ -141,10 +141,10 @@ and the entry is written into the state file, where it outlives that order. Both
 kinds are listed by name in the log at every start and re-read once an hour with
 no sends. The two kinds are not the same problem:
 
-| Owner | What it is | Health field | Gates a drain |
-|---|---|---|---|
-| `maker` | this maker's own payout | `strandedCredits` | yes |
-| `counterparty` | a courtesy push to a taker's address that refused the payout | `parkedCounterpartyCredits` | no |
+| Owner          | What it is                                                   | Health field                | Gates a drain |
+| -------------- | ------------------------------------------------------------ | --------------------------- | ------------- |
+| `maker`        | this maker's own payout                                      | `strandedCredits`           | yes           |
+| `counterparty` | a courtesy push to a taker's address that refused the payout | `parkedCounterpartyCredits` | no            |
 
 **A maker-owned credit is collected.** Read the log line: it names the order,
 the leg, the amount at parking time and when it was parked. Then move the
@@ -263,13 +263,13 @@ LP_IMAGE=ghcr.io/digitalguards/quantaswap-marketmaker@sha256:<digest> \
 
 ### Compose variables
 
-| Variable | Default | Purpose |
-|---|---|---|
-| `LP_IMAGE` | (required by `compose.release.yaml`) | Verified release image, pinned by digest |
-| `LP_KIT_VERSION` | `local` | Tag for a locally built image |
-| `LP_COMPOSE_PROJECT` | `quantaswap-lp` | Compose project name; set per instance |
-| `LP_STATE_VOLUME` | `quantaswap-lp-state` | Named volume holding recovery state; one per instance |
-| `LP_HEALTH_PORT` | `8092` | Host loopback port for `/health` |
+| Variable             | Default                              | Purpose                                               |
+| -------------------- | ------------------------------------ | ----------------------------------------------------- |
+| `LP_IMAGE`           | (required by `compose.release.yaml`) | Verified release image, pinned by digest              |
+| `LP_KIT_VERSION`     | `local`                              | Tag for a locally built image                         |
+| `LP_COMPOSE_PROJECT` | `quantaswap-lp`                      | Compose project name; set per instance                |
+| `LP_STATE_VOLUME`    | `quantaswap-lp-state`                | Named volume holding recovery state; one per instance |
+| `LP_HEALTH_PORT`     | `8092`                               | Host loopback port for `/health`                      |
 
 ## First boot
 
@@ -502,9 +502,10 @@ Safety properties:
   the order is signed and stored with it. The settlement steps honour the
   marker even if `MM_SPONSOR_CLAIMS` changes later.
 - **Cooldown.** A taker whose proposal was filled and who never locked their
-  leg is refused for `MM_REQUEST_COOLDOWN_S`: either the maker locked and the
-  taker's window passed, or the taker released the take before the maker
-  locked. A fill whose response window ran out with no lock of the maker and no
+  leg is refused for a while: for `MM_REQUEST_COOLDOWN_S` (default 24 hours)
+  when the maker locked and the taker's window passed, and for
+  `MM_REQUEST_EARLY_RELEASE_COOLDOWN_S` (default 10 minutes) when the taker
+  released the take before the maker locked. A fill whose response window ran out with no lock of the maker and no
   release writes no cooldown. The list is persisted and bounded.
 - **Budgets survive restarts.** Each fill is recorded in the same write as its
   proof, and the log outlives the order.
