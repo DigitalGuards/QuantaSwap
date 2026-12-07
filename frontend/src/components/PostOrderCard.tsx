@@ -59,7 +59,7 @@ import { assertPortableOrderV1CanSign, isQip55QrlAddress } from "@/lib/qip55";
 import { useLegBalance } from "@/hooks/useLegBalance";
 import { useMakerSwap } from "@/hooks/useMakerSwap";
 import { useQuoteBook } from "@/hooks/useQuoteBook";
-import { deriveCardView, planOf } from "@/lib/madeToSizeCardView";
+import { deriveCardView, fieldDecimals, normalizeTyped, planOf } from "@/lib/madeToSizeCardView";
 import type { Give } from "@/lib/madeToSizePricing";
 import { quoteFor } from "@/lib/quoteBook";
 import type { QrlTransport } from "@/hooks/useQrlWallet";
@@ -299,6 +299,8 @@ export function PostOrderCard({
   // a fresh object, so the same row can be loaded twice).
   useEffect(() => {
     if (!prefill) return;
+    // A drafted row's price is the user's own: it is never replaced by the maker's.
+    setOwnPrice(true);
     setDirection(prefill.direction);
     setAssetSymbol(prefill.asset);
     setFromAmount(prefill.fromAmount);
@@ -361,8 +363,9 @@ export function PostOrderCard({
     return null;
   }, [quoteSigners, quotes, assetSymbol]);
   const [ownPrice, setOwnPrice] = useState(false);
+  // While an own order is being posted the form stays on that order.
   const makerOffered =
-    priced !== null && onTaken !== undefined && signedStage === null && staged === null;
+    priced !== null && onTaken !== undefined && signedStage === null && staged === null && !busy;
   const atMakerPrice = makerOffered && !ownPrice;
   const makerView = atMakerPrice
     ? deriveCardView({ give, asset: assetSymbol, typed: "pay", text: fromAmount }, priced.quote)
@@ -380,20 +383,26 @@ export function PostOrderCard({
     takeDisabled,
     onTaken: (swap) => onTaken?.(swap),
     onBusyChange,
-    makerNow: (mono) => (priced === null ? null : book.makerNow(priced.signer.qrl, mono)),
-    quoteAgeMs: (mono) => (priced === null ? null : book.quoteAgeMs(priced.signer.qrl, mono)),
+    makerNow: (signerQrl, mono) => book.makerNow(signerQrl, mono),
+    quoteAgeMs: (signerQrl, mono) => book.quoteAgeMs(signerQrl, mono),
   });
   const makerBusy = maker.busy;
   const wantValue = atMakerPrice ? (makerView?.derivedText ?? "") : toAmount;
   const typeGive = (value: string) => {
     if (maker.isBusy()) return;
-    setFromAmount(value);
+    // At the maker's price the amount keeps the asset's decimals, so the
+    // derived field never goes blank without a reason on screen.
+    const next = atMakerPrice ? normalizeTyped(value, fieldDecimals(give, assetSymbol).pay) : value;
+    if (next === null) return;
+    setFromAmount(next);
     maker.clearStatus();
   };
   const typeWant = (value: string) => {
     if (maker.isBusy()) return;
     setToAmount(value);
-    setOwnPrice(makerOffered && value !== "");
+    // A typed price is the user's own even before a quote arrives; clearing
+    // the field returns to the maker's price.
+    setOwnPrice(value !== "");
     maker.clearStatus();
   };
   const declared = priced?.quote.verified.quote.sponsoredPayout === true;
@@ -431,7 +440,16 @@ export function PostOrderCard({
     maker.start(makerPlan, priced.quote, missingReceiveGas && declared ? "sponsored" : "self");
   };
 
-  const ready = Boolean(ethAccount && qrlAccount && Number(fromAmount) > 0 && Number(toAmount) > 0);
+  // The maker's label of the run in flight, kept if the quote lapses meanwhile.
+  const runLabel = useRef(makerLabel);
+  if (makerLabel !== "" && !makerBusy) runLabel.current = makerLabel;
+  const showMakerButton = swapAtMaker || makerBusy;
+
+  // An order posts the amounts on screen: at the maker's price the want field
+  // shows the derived amount, so a stale hidden value can never be posted.
+  const ready = Boolean(
+    ethAccount && qrlAccount && Number(fromAmount) > 0 && Number(wantValue) > 0,
+  );
   // The fold under the button starts open in the state where the button reads
   // "Use a compatible QRL wallet" (both wallets connected, the QRL wallet
   // cannot sign orders), because it names the wallets that can. The reader's
@@ -562,6 +580,7 @@ export function PostOrderCard({
   };
 
   const post = async () => {
+    if (atMakerPrice) return;
     if (!ethAccount || !qrlAccount || zeroGasBlocked) return;
     setError(null);
     setBusy(true);
@@ -927,7 +946,7 @@ export function PostOrderCard({
     <select
       aria-label="Asset on the Ethereum side"
       value={assetSymbol}
-      disabled={makerBusy}
+      disabled={makerBusy || busy}
       onChange={(e) => {
         const next = ethAssetSymbolOrNull(e.target.value);
         if (next !== null) setAssetSymbol(next);
@@ -963,7 +982,7 @@ export function PostOrderCard({
             side === "eth" ? `min ${trimAmount(asset.minBaseUnits, asset.decimals)}` : "0.0"
           }
           value={value}
-          disabled={makerBusy}
+          disabled={makerBusy || busy}
           onChange={(e) => {
             const next = e.target.value.replace(",", ".");
             if (next === "" || /^\d*\.?\d*$/.test(next)) setValue(next);
@@ -1084,7 +1103,7 @@ export function PostOrderCard({
             variant="outline"
             size="icon"
             aria-label="switch direction"
-            disabled={makerBusy}
+            disabled={makerBusy || busy}
             onClick={() => {
               setDirection((d) => (d === "eth->qrl" ? "qrl->eth" : "eth->qrl"));
               setFromAmount(wantValue);
@@ -1128,7 +1147,7 @@ export function PostOrderCard({
               )}
             </span>
           </div>
-          {swapAtMaker ? null : (
+          {showMakerButton ? null : (
             <>
               <div className="flex items-start justify-between gap-4">
                 <span className="text-muted-foreground">Order signature</span>
@@ -1148,7 +1167,7 @@ export function PostOrderCard({
           )}
         </div>
 
-        {swapAtMaker ? null : (
+        {showMakerButton ? null : (
           <div className="space-y-2">
             <label className="flex cursor-pointer items-center gap-2 text-sm">
               <input
@@ -1210,7 +1229,7 @@ export function PostOrderCard({
           </div>
         )}
 
-        {!swapAtMaker && zeroGasWarning !== null ? (
+        {!showMakerButton && zeroGasWarning !== null ? (
           <p
             data-testid="post-zero-gas-warning"
             className="rounded-md border border-amber-400/40 bg-amber-400/10 p-3 text-xs leading-relaxed text-amber-400"
@@ -1224,7 +1243,7 @@ export function PostOrderCard({
             {`You hold 0 ${receiveLeg === "eth" ? ETH_LEG.display : QRL_LEG.display} for fees. The ${makerLabel} has declared that it sends your payout.`}
           </p>
         ) : null}
-        {swapAtMaker && maker.status.kind === "text" ? (
+        {maker.status.kind === "text" ? (
           <p role="status" className="text-sm text-amber-400">
             {maker.status.text}
           </p>
@@ -1234,7 +1253,7 @@ export function PostOrderCard({
             {`The price changed. You now receive ${wantValue} ${toSymbol}.`}
           </p>
         ) : null}
-        {swapAtMaker ? (
+        {showMakerButton ? (
           <Button
             className="w-full"
             size="lg"
@@ -1245,7 +1264,7 @@ export function PostOrderCard({
             {maker.status.kind === "taking"
               ? "Requesting…"
               : makerBusy
-                ? `Asking the ${makerLabel}...`
+                ? `Asking the ${runLabel.current}…`
                 : (makerBlocked ??
                   (maker.status.kind === "price-changed"
                     ? "Swap at the new price"
@@ -1256,7 +1275,12 @@ export function PostOrderCard({
             className="w-full"
             size="lg"
             disabled={
-              !ready || busy || signingScheme === null || signedStage !== null || zeroGasBlocked
+              !ready ||
+              busy ||
+              makerBusy ||
+              signingScheme === null ||
+              signedStage !== null ||
+              zeroGasBlocked
             }
             onClick={() => void post()}
           >
@@ -1269,7 +1293,7 @@ export function PostOrderCard({
                   ? zeroGasButtonLabel
                   : !(Number(fromAmount) > 0)
                     ? `Enter the ${fromSymbol} amount`
-                    : !(Number(toAmount) > 0)
+                    : !(Number(wantValue) > 0)
                       ? `Enter the ${toSymbol} amount`
                       : busy
                         ? stageLabel !== null
@@ -1304,7 +1328,7 @@ export function PostOrderCard({
             }}
           />
         ) : null}
-        {swapAtMaker ? null : (
+        {showMakerButton ? null : (
           <details
             data-testid="post-happens-details"
             open={postFoldOpen}

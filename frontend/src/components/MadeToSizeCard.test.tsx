@@ -943,5 +943,10 @@ describe("the take helper has one home", () => {
       expect(source, file).not.toContain("signFillIntentV1(");
       expect(source, file).not.toContain("submitFillIntent(");
     }
+    // The Post card swaps at the maker's price through the hook only.
+    const post = read("./PostOrderCard.tsx");
+    expect(post).toContain("useMakerSwap(");
+    expect(post).not.toContain("signFillIntentV1(");
+    expect(post).not.toContain("submitFillIntent(");
   });
 });

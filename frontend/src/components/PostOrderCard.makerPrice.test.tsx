@@ -65,7 +65,16 @@ const { PostOrderCard } = await import("./PostOrderCard");
 const ethQuote = () => signedQuote({ key, issuedAt: NOW, nonceByte: 0x46 });
 const onTaken = vi.fn();
 
-function mount(signers: readonly QuoteSigner[], withTaken = true) {
+function mount(
+  signers: readonly QuoteSigner[],
+  withTaken = true,
+  prefill: {
+    direction: "eth->qrl" | "qrl->eth";
+    asset: "ETH";
+    fromAmount: string;
+    toAmount: string;
+  } | null = null,
+) {
   return render(
     <PostOrderCard
       ethAccount={ETH_ACCOUNT}
@@ -77,6 +86,7 @@ function mount(signers: readonly QuoteSigner[], withTaken = true) {
       qrlWalletRdns="com.qrlwallet.extension"
       onPosted={vi.fn()}
       quoteSigners={signers}
+      prefill={prefill}
       {...(withTaken ? { onTaken } : {})}
     />,
   );
@@ -228,5 +238,64 @@ describe("Post card at the maker's price", () => {
     const row = screen.getByText(/^Receive .* to$/).parentElement;
     const value = row?.querySelector("span.text-right");
     expect(value?.className).toContain("break-all");
+  });
+});
+
+describe("Post card at the maker's price, review round", () => {
+  it("a drafted row keeps its own price while the maker quotes", async () => {
+    mount([signer], true, {
+      direction: "eth->qrl",
+      asset: "ETH",
+      fromAmount: "0.01",
+      toAmount: "25",
+    });
+    await flush(0);
+    expect(want().value).toBe("25");
+    expect(screen.getByTestId("post-own-price")).toBeTruthy();
+    expect(screen.queryByTestId("post-swap-at-maker")).toBeNull();
+  });
+
+  it("a price typed before the first quote stays the user's own", async () => {
+    mount([signer]);
+    typeIn(give(), "0.01");
+    typeIn(want(), "25");
+    await flush(0);
+    expect(want().value).toBe("25");
+    expect(screen.queryByTestId("post-swap-at-maker")).toBeNull();
+  });
+
+  it("never posts a hidden amount: after a flip outside the limits the want field is empty and posting waits for it", async () => {
+    mount([signer]);
+    await flush(0);
+    typeIn(give(), "0.01");
+    typeIn(want(), "25");
+    fireEvent.click(screen.getByRole("button", { name: "switch direction" }));
+    typeIn(give(), "100000");
+    expect(want().value).toBe("");
+    expect(screen.getByTestId("post-maker-limit")).toBeTruthy();
+    expect(mainButton().textContent).toContain("Enter the ETH amount");
+    expect(mainButton().disabled).toBe(true);
+  });
+
+  it("refuses more decimals than the asset has at the maker's price", async () => {
+    mount([signer]);
+    await flush(0);
+    typeIn(give(), "0.01");
+    typeIn(give(), "0.0100000000000000001");
+    expect(give().value).toBe("0.01");
+    expect(want().value).toBe("19.8");
+  });
+
+  it("keeps the run on screen when the quote lapses while asking", async () => {
+    postSwapRequest.mockImplementation(() => new Promise(() => undefined));
+    mount([signer]);
+    await flush(0);
+    typeIn(give(), "0.01");
+    fireEvent.click(mainButton());
+    listQuotes.mockResolvedValue([]);
+    await flush(120_000);
+    const button = screen.getByTestId("post-swap-at-maker");
+    expect(button.textContent).toBe("Asking the QuantaSwap maker…");
+    expect(screen.queryByText("Lock now")).toBeNull();
   });
 });

@@ -34,8 +34,10 @@ export interface MakerSwapArgs {
   onTaken: (swap: ActiveSwap) => void;
   /** Reports whether a run is asking or taking, so the page can hold other takes. */
   onBusyChange?: ((busy: boolean) => void) | undefined;
-  makerNow: (monoMs: number) => number | null;
-  quoteAgeMs: (monoMs: number) => number | null;
+  /** The signer's own clock and quote age, by the signer's QRL account. A run
+   *  reads the clock of the signer it started with, whatever the page shows later. */
+  makerNow: (signerQrl: string, monoMs: number) => number | null;
+  quoteAgeMs: (signerQrl: string, monoMs: number) => number | null;
   /** Called on a price change with what was sent, before the notice shows. */
   onPriceChanged?: ((sent: SwapPlan) => void) | undefined;
 }
@@ -84,16 +86,16 @@ export function useMakerSwap(args: MakerSwapArgs): MakerSwap {
   const signingScheme = orderSigningSchemeForWallet(qrlWalletRdns);
 
   const outcomeStatus = (
-    label: string,
+    runSigner: QuoteSigner,
     outcome: RequestOutcome,
     sent: SwapPlan,
     sentQuote: TrustedQuote,
   ): MakerSwapStatus => {
+    const label = runSigner.label;
     switch (outcome.kind) {
       case "price-changed": {
         const current = latest.current;
-        const next =
-          current.signer === null ? null : quoteFor(current.quotes, current.signer.id, sent.asset);
+        const next = quoteFor(current.quotes, runSigner.id, sent.asset);
         if (next === null || next.verified.quoteDigest === sentQuote.verified.quoteDigest) {
           return { kind: "text", text: `${label} is offline.` };
         }
@@ -136,7 +138,7 @@ export function useMakerSwap(args: MakerSwapArgs): MakerSwap {
     if (busyRef.current || signer === null || !ethAccount || !qrlAccount) return;
     if (signingScheme === null) return;
     busyRef.current = true;
-    const label = signer.label;
+    const runSigner = signer;
     const handle = { left: false };
     runRef.current = handle;
     // A run ends silently once its place has left the page or another take has begun.
@@ -144,7 +146,7 @@ export function useMakerSwap(args: MakerSwapArgs): MakerSwap {
     setStatus({ kind: "asking" });
     const taker = { takerEthAccount: ethAccount, takerQrlAccount: qrlAccount };
     const clockNow = (): number => {
-      const now = latest.current.makerNow(performance.now());
+      const now = latest.current.makerNow(runSigner.qrl, performance.now());
       if (now === null) throw new Error("no quote clock");
       return now;
     };
@@ -160,7 +162,8 @@ export function useMakerSwap(args: MakerSwapArgs): MakerSwap {
           sleep,
           nonce: randomNonce,
           signerFresh: () =>
-            (latest.current.quoteAgeMs(performance.now()) ?? Infinity) < OFFLINE_AFTER_MS,
+            (latest.current.quoteAgeMs(runSigner.qrl, performance.now()) ?? Infinity) <
+            OFFLINE_AFTER_MS,
         },
         { plan, quote: quote.verified, taker, payout },
       );
@@ -169,7 +172,7 @@ export function useMakerSwap(args: MakerSwapArgs): MakerSwap {
         return;
       }
       if (outcome.kind !== "order") {
-        setStatus(outcomeStatus(label, outcome, plan, quote));
+        setStatus(outcomeStatus(runSigner, outcome, plan, quote));
         return;
       }
       setStatus({ kind: "taking" });

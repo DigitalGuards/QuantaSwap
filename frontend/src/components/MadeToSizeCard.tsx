@@ -1,3 +1,7 @@
+// NOT MOUNTED on the page since #149: the Post card fills in at the maker's
+// price. Kept as the test harness of useMakerSwap until its tests move to the
+// hook.
+//
 // The Swap card: one typed amount, one derived amount, priced only by a trusted
 // maker's signed quote (contract section 6). With no listed signer or no valid
 // quote the slot renders its children untouched, so the page is exactly as
@@ -120,8 +124,8 @@ function MadeToSizeCard({
     takeDisabled,
     onTaken,
     onBusyChange,
-    makerNow,
-    quoteAgeMs,
+    makerNow: (_signerQrl, mono) => makerNow(mono),
+    quoteAgeMs: (_signerQrl, mono) => quoteAgeMs(mono),
     // After a price change the newest quote already fills the form; the card
     // keeps what the user pays so the notice can say what they now receive.
     onPriceChanged: (sent) => {
