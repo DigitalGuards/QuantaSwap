@@ -10,7 +10,6 @@ import { OrderBookPanel } from "@/components/OrderBookPanel";
 import { AwaitHashlock } from "@/components/AwaitHashlock";
 import { markFreshSwap } from "@/lib/freshSwaps";
 import { NetworkPanel } from "@/components/NetworkPanel";
-import { MadeToSizeSlot } from "@/components/MadeToSizeCard";
 
 interface Props {
   eth: ReturnType<typeof useEthWallet>;
@@ -22,7 +21,7 @@ interface Props {
 export function SwapPage({ eth, qrl, swap, setSwap }: Props) {
   const [myOrder, setMyOrder] = useState<MyOrderRef | null>(() => loadMyOrder());
   const [notice, setNotice] = useState<string | null>(null);
-  // The Swap card is asking a maker or taking: no other take may start meanwhile.
+  // A swap at the maker's price is asking or taking: no other take may start meanwhile.
   const [cardBusy, setCardBusy] = useState(false);
   // "Edit as my order" hand-off from the book to the post form.
   const [prefill, setPrefill] = useState<OrderDraft | null>(null);
@@ -87,51 +86,43 @@ export function SwapPage({ eth, qrl, swap, setSwap }: Props) {
           </div>
         ) : (
           <div className="space-y-4 lg:grid lg:grid-cols-2 lg:items-start lg:gap-6 lg:space-y-0">
-            <MadeToSizeSlot
-              ethAccount={eth.account}
-              qrlAccount={qrl.account}
-              qrlRequest={qrl.request}
-              qrlWalletRdns={qrl.rdns}
-              takeDisabled={Boolean(myOrder)}
-              onBusyChange={setCardBusy}
-              onTaken={(taken) => {
-                setNotice(null);
-                markFreshSwap(taken.hashlock);
-                setSwap(taken);
-              }}
-            >
-              {myOrder ? (
-                <MyOrderCard
-                  myOrder={myOrder}
-                  ethAccount={eth.account}
-                  qrlAccount={qrl.account}
-                  browserProvider={eth.browserProvider}
-                  ensureSepolia={eth.ensureSepolia}
-                  qrlRequest={qrl.request}
-                  qrlTransport={qrl.kind}
-                  qrlWalletRdns={qrl.rdns}
-                  onMatched={(matched) => {
-                    setMyOrder(null);
-                    markFreshSwap(matched.hashlock);
-                    setSwap(matched);
-                    if (matched.hashlock) void navigate(`/swap/${matched.hashlock}`);
-                  }}
-                  onClosed={() => setMyOrder(null)}
-                />
-              ) : (
-                <PostOrderCard
-                  ethAccount={eth.account}
-                  qrlAccount={qrl.account}
-                  browserProvider={eth.browserProvider}
-                  ensureSepolia={eth.ensureSepolia}
-                  qrlRequest={qrl.request}
-                  qrlTransport={qrl.kind}
-                  qrlWalletRdns={qrl.rdns}
-                  prefill={prefill}
-                  onPosted={setMyOrder}
-                />
-              )}
-            </MadeToSizeSlot>
+            {myOrder ? (
+              <MyOrderCard
+                myOrder={myOrder}
+                ethAccount={eth.account}
+                qrlAccount={qrl.account}
+                browserProvider={eth.browserProvider}
+                ensureSepolia={eth.ensureSepolia}
+                qrlRequest={qrl.request}
+                qrlTransport={qrl.kind}
+                qrlWalletRdns={qrl.rdns}
+                onMatched={(matched) => {
+                  setMyOrder(null);
+                  markFreshSwap(matched.hashlock);
+                  setSwap(matched);
+                  if (matched.hashlock) void navigate(`/swap/${matched.hashlock}`);
+                }}
+                onClosed={() => setMyOrder(null)}
+              />
+            ) : (
+              <PostOrderCard
+                ethAccount={eth.account}
+                qrlAccount={qrl.account}
+                browserProvider={eth.browserProvider}
+                ensureSepolia={eth.ensureSepolia}
+                qrlRequest={qrl.request}
+                qrlTransport={qrl.kind}
+                qrlWalletRdns={qrl.rdns}
+                prefill={prefill}
+                onPosted={setMyOrder}
+                onTaken={(taken) => {
+                  setNotice(null);
+                  markFreshSwap(taken.hashlock);
+                  setSwap(taken);
+                }}
+                onBusyChange={setCardBusy}
+              />
+            )}
             <div className="space-y-4">
               <OrderBookPanel
                 ethAccount={eth.account}

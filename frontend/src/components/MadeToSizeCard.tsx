@@ -5,7 +5,7 @@
 //
 // Usage, in the page: <MadeToSizeSlot {...walletProps}>{leftColumn}</MadeToSizeSlot>
 
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useMemo, useState, type ReactNode } from "react";
 import { ArrowDownUp } from "lucide-react";
 import {
   ETH_ASSETS,
@@ -18,9 +18,9 @@ import {
 } from "@/config";
 import { useLegBalance } from "@/hooks/useLegBalance";
 import { useQuoteBook } from "@/hooks/useQuoteBook";
-import { saveActiveSwap, type ActiveSwap } from "@/lib/activeSwap";
-import { authenticateOrder, fetchOrderRaw, postSwapRequest } from "@/lib/orderbook";
-import { deriveSwapRequestIds, orderSigningSchemeForWallet } from "@/lib/orderSigning";
+import type { ActiveSwap } from "@/lib/activeSwap";
+import { orderSigningSchemeForWallet } from "@/lib/orderSigning";
+import { useMakerSwap } from "@/hooks/useMakerSwap";
 import {
   deriveCardView,
   fieldDecimals,
@@ -29,20 +29,11 @@ import {
   trimAmount,
   type CardInput,
 } from "@/lib/madeToSizeCardView";
-import {
-  maxAssetUnitsFor,
-  quoteLimits,
-  type Give,
-  type SwapPlan,
-  type Typed,
-} from "@/lib/madeToSizePricing";
+import { maxAssetUnitsFor, quoteLimits, type Give, type Typed } from "@/lib/madeToSizePricing";
 import { quoteFor, type TrustedQuote } from "@/lib/quoteBook";
-import { runSwapRequest, type RequestOutcome } from "@/lib/swapRequestFlow";
-import { takeSignedOrder } from "@/components/signedOrderFlow";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/UI/Card";
 import { Button } from "@/components/UI/Button";
 import { Input } from "@/components/UI/Input";
-import { errorMessage } from "@/utils/errorMessage";
 
 export interface MadeToSizeWallets {
   ethAccount: string | null;
@@ -61,13 +52,6 @@ interface SlotProps extends MadeToSizeWallets {
   /** The listed signers; the build setting when absent. */
   signers?: readonly QuoteSigner[];
 }
-
-const randomNonce = (): string => {
-  const bytes = crypto.getRandomValues(new Uint8Array(32));
-  return `0x${Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("")}`;
-};
-
-const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 export function MadeToSizeSlot({ children, signers = QUOTE_SIGNERS, ...wallets }: SlotProps) {
   const { book, quotes } = useQuoteBook(signers);
@@ -106,15 +90,6 @@ interface CardProps extends MadeToSizeWallets {
   quoteAgeMs: (monoMs: number) => number | null;
 }
 
-const OFFLINE_AFTER_MS = 20_000;
-
-type Status =
-  | { kind: "idle" }
-  | { kind: "asking" }
-  | { kind: "taking" }
-  | { kind: "text"; text: string }
-  | { kind: "price-changed" };
-
 const coinOf = (leg: "eth" | "qrl"): string => (leg === "eth" ? ETH_LEG.display : QRL_LEG.display);
 
 function MadeToSizeCard({
@@ -135,22 +110,31 @@ function MadeToSizeCard({
   const [give, setGive] = useState<Give>("asset");
   const [typed, setTyped] = useState<Typed>("pay");
   const [text, setText] = useState("");
-  const [status, setStatus] = useState<Status>({ kind: "idle" });
-  const busyRef = useRef(false);
-  // The newest quotes, for code that runs after an await.
-  const quotesRef = useRef(quotes);
-  quotesRef.current = quotes;
-  // The latest take lock, and the run in flight: a run that outlived its place
-  // on the page ends silently, with no prompt, no save and no callback.
-  const takeDisabledRef = useRef(takeDisabled);
-  takeDisabledRef.current = takeDisabled;
-  const runRef = useRef<{ left: boolean } | null>(null);
-  useEffect(
-    () => () => {
-      if (runRef.current !== null) runRef.current.left = true;
+  const maker = useMakerSwap({
+    signer,
+    quotes,
+    ethAccount,
+    qrlAccount,
+    qrlRequest,
+    qrlWalletRdns,
+    takeDisabled,
+    onTaken,
+    onBusyChange,
+    makerNow,
+    quoteAgeMs,
+    // After a price change the newest quote already fills the form; the card
+    // keeps what the user pays so the notice can say what they now receive.
+    onPriceChanged: (sent) => {
+      setTyped("pay");
+      setText(
+        trimAmount(
+          sent.pay,
+          fieldDecimals(sent.direction === "qrl->eth" ? "asset" : "qrl", sent.asset).pay,
+        ),
+      );
     },
-    [],
-  );
+  });
+  const status = maker.status;
 
   // The chosen asset stays chosen when its quote goes: the button says so.
   const activeAsset = asset;
@@ -173,36 +157,32 @@ function MadeToSizeCard({
   const resetFields = () => {
     setText("");
     setTyped("pay");
-    setStatus({ kind: "idle" });
+    maker.clearStatus();
   };
   const changeAsset = (next: EthAssetSymbol) => {
-    if (busyRef.current) return;
+    if (maker.isBusy()) return;
     setAsset(next);
     resetFields();
   };
   const flip = () => {
-    if (busyRef.current) return;
+    if (maker.isBusy()) return;
     setGive(give === "asset" ? "qrl" : "asset");
     resetFields();
   };
   const typeInto = (field: Typed, value: string) => {
-    if (busyRef.current) return;
+    if (maker.isBusy()) return;
     const decimals = fieldDecimals(give, activeAsset);
     const next = normalizeTyped(value, field === "pay" ? decimals.pay : decimals.receive);
     if (next === null) return;
     setTyped(field);
     setText(next);
-    setStatus({ kind: "idle" });
+    maker.clearStatus();
   };
 
   // The chosen asset stays in the picker when its quote is gone, so the user can leave it.
   const pickerAssets = assets.includes(activeAsset) ? assets : [...assets, activeAsset];
   const fmtAsset = (units: bigint) => `${trimAmount(units, assetDecimals)} ${activeAsset}`;
-  const busy = status.kind === "asking" || status.kind === "taking";
-  useEffect(() => {
-    onBusyChange?.(busy);
-    return () => onBusyChange?.(false);
-  }, [busy, onBusyChange]);
+  const busy = maker.busy;
 
   // The first reason the button cannot be pressed, in the order the brief lists.
   const blocked = ((): string | null => {
@@ -229,135 +209,13 @@ function MadeToSizeCard({
     return null;
   })();
 
-  // The status for an outcome that stops before the wallet prompt. After a price
-  // change the newest quote already fills the form; the card keeps what the
-  // user pays so the notice can say what they now receive.
-  const outcomeStatus = (
-    outcome: RequestOutcome,
-    sent: SwapPlan,
-    sentQuote: TrustedQuote,
-  ): Status => {
-    const label = signer.label;
-    const noAnswer: Status = {
-      kind: "text",
-      text: `${label} did not answer. Nothing was signed and nothing moved.`,
-    };
-    switch (outcome.kind) {
-      case "price-changed": {
-        const next = quoteFor(quotesRef.current, signer.id, sent.asset);
-        if (next === null || next.verified.quoteDigest === sentQuote.verified.quoteDigest) {
-          return { kind: "text", text: `${label} is offline.` };
-        }
-        setTyped("pay");
-        setText(
-          trimAmount(
-            sent.pay,
-            fieldDecimals(sent.direction === "qrl->eth" ? "asset" : "qrl", sent.asset).pay,
-          ),
-        );
-        return { kind: "price-changed" };
-      }
-      case "offline":
-        return { kind: "text", text: `${label} is offline.` };
-      case "no-answer":
-        return noAnswer;
-      case "busy":
-        return {
-          kind: "text",
-          text: outcome.pending
-            ? "A request from this network is still waiting. Try again in half a minute."
-            : "Too many requests from this network. Try again later.",
-        };
-      case "book-down":
-      case "refused":
-        return {
-          kind: "text",
-          text: "The order book could not take the request. Nothing was signed and nothing moved.",
-        };
-      case "stopped":
-        return { kind: "idle" };
-      case "mismatch":
-      case "order":
-        return { kind: "text", text: "The answer did not match the request. Nothing was signed." };
-    }
-  };
-
-  const swap = async (snapshot: SwapPlan, quote: TrustedQuote) => {
-    if (busyRef.current || !ethAccount || !qrlAccount) return;
-    if (signingScheme === null) return;
-    busyRef.current = true;
-    const run = { left: false };
-    runRef.current = run;
-    // A run ends silently once the card has left or another take has begun.
-    const stop = () => run.left || takeDisabledRef.current;
-    setStatus({ kind: "asking" });
-    const taker = { takerEthAccount: ethAccount, takerQrlAccount: qrlAccount };
-    const clockNow = (): number => {
-      const now = makerNow(performance.now());
-      if (now === null) throw new Error("no quote clock");
-      return now;
-    };
-    try {
-      const outcome = await runSwapRequest(
-        {
-          post: postSwapRequest,
-          fetchOrder: fetchOrderRaw,
-          authenticate: authenticateOrder,
-          stop,
-          makerNow: clockNow,
-          mono: () => performance.now(),
-          sleep,
-          nonce: randomNonce,
-          signerFresh: () => (quoteAgeMs(performance.now()) ?? Infinity) < OFFLINE_AFTER_MS,
-        },
-        {
-          plan: snapshot,
-          quote: quote.verified,
-          taker,
-          payout: receiveEmpty && quote.verified.quote.sponsoredPayout ? "sponsored" : "self",
-        },
-      );
-      if (outcome.kind === "stopped" || stop()) {
-        if (!run.left) setStatus({ kind: "idle" });
-        return;
-      }
-      if (outcome.kind !== "order") {
-        setStatus(outcomeStatus(outcome, snapshot, quote));
-        return;
-      }
-      setStatus({ kind: "taking" });
-      const held: { swap: ActiveSwap | null } = { swap: null };
-      try {
-        const swapRecord = await takeSignedOrder({
-          order: outcome.order,
-          asset: snapshot.asset,
-          taker,
-          signingScheme,
-          walletRdns: qrlWalletRdns,
-          request: qrlRequest,
-          now: clockNow(),
-          shareToken: deriveSwapRequestIds(outcome.request).shareToken,
-          onRecovery: (record) => {
-            held.swap = record;
-            saveActiveSwap(record);
-          },
-        });
-        onTaken(swapRecord);
-      } catch (error) {
-        if (held.swap !== null) {
-          onTaken(held.swap);
-          return;
-        }
-        if (!run.left) setStatus({ kind: "text", text: errorMessage(error) });
-      }
-    } finally {
-      busyRef.current = false;
-    }
-  };
-
   const press = () => {
     if (blocked !== null || plan === null || trusted === null || busy || takeDisabled) return;
-    void swap(plan, trusted);
+    maker.start(
+      plan,
+      trusted,
+      receiveEmpty && trusted.verified.quote.sponsoredPayout ? "sponsored" : "self",
+    );
   };
 
   const payText = typed === "pay" ? text : view.derivedText;

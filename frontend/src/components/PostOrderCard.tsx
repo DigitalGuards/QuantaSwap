@@ -10,11 +10,13 @@ import {
   PRIMARY_ORDERBOOK_ID,
   PRELOCK_INITIATOR_TIMEOUT_S,
   QRL_LEG,
+  QUOTE_SIGNERS,
   ethAssetSymbolOrNull,
   type EthAssetSymbol,
   type LegKey,
+  type QuoteSigner,
 } from "@/config";
-import type { Direction } from "@/lib/activeSwap";
+import type { ActiveSwap, Direction } from "@/lib/activeSwap";
 import {
   clearPrelockStage,
   clearSignedOrderStage,
@@ -55,6 +57,11 @@ import {
 } from "@/components/DeferredPayoutPanel";
 import { assertPortableOrderV1CanSign, isQip55QrlAddress } from "@/lib/qip55";
 import { useLegBalance } from "@/hooks/useLegBalance";
+import { useMakerSwap } from "@/hooks/useMakerSwap";
+import { useQuoteBook } from "@/hooks/useQuoteBook";
+import { deriveCardView, planOf } from "@/lib/madeToSizeCardView";
+import type { Give } from "@/lib/madeToSizePricing";
+import { quoteFor } from "@/lib/quoteBook";
 import type { QrlTransport } from "@/hooks/useQrlWallet";
 import { errorMessage, isUserRejection } from "@/utils/errorMessage";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/UI/Card";
@@ -85,6 +92,14 @@ interface Props {
   /** Latest draft to load into the form (a fresh object per request). */
   prefill?: OrderDraft | null;
   onPosted: (ref: MyOrderRef) => void;
+  /** The listed quote signers; the build setting when absent. */
+  quoteSigners?: readonly QuoteSigner[];
+  /** A swap at the maker's price was taken. Without it the form only posts orders. */
+  onTaken?: (swap: ActiveSwap) => void;
+  /** Another take is in progress on the page. */
+  takeDisabled?: boolean;
+  /** Reports whether a swap at the maker's price is asking or taking. */
+  onBusyChange?: (busy: boolean) => void;
 }
 
 const trimAmount = (units: bigint, decimals: number): string => {
@@ -176,6 +191,10 @@ export function PostOrderCard({
   qrlWalletRdns,
   prefill,
   onPosted,
+  quoteSigners = QUOTE_SIGNERS,
+  onTaken,
+  takeDisabled = false,
+  onBusyChange,
 }: Props) {
   const [direction, setDirection] = useState<Direction>("eth->qrl");
   const [assetSymbol, setAssetSymbol] = useState<EthAssetSymbol>("ETH");
@@ -325,8 +344,94 @@ export function PostOrderCard({
           ? `${QRL_LEG.display} needed to post`
           : `${ETH_LEG.display} needed to post`;
 
-  const ready = Boolean(ethAccount && qrlAccount && Number(fromAmount) > 0 && Number(toAmount) > 0);
   const signingScheme = orderSigningSchemeForWallet(qrlWalletRdns);
+
+  // The maker's price (contract section 6). "You want" fills in from the first
+  // listed signer's verified quote for this asset. Typing in "You want" makes
+  // the price the user's own and the form posts an order as before; clearing
+  // it returns to the maker's price. With no listed signer, no live quote or
+  // no `onTaken` the form is exactly the plain order form.
+  const { book, quotes } = useQuoteBook(quoteSigners);
+  const give: Give = direction === "eth->qrl" ? "asset" : "qrl";
+  const priced = useMemo(() => {
+    for (const signer of quoteSigners) {
+      const quote = quoteFor(quotes, signer.id, assetSymbol);
+      if (quote !== null) return { signer, quote };
+    }
+    return null;
+  }, [quoteSigners, quotes, assetSymbol]);
+  const [ownPrice, setOwnPrice] = useState(false);
+  const makerOffered =
+    priced !== null && onTaken !== undefined && signedStage === null && staged === null;
+  const atMakerPrice = makerOffered && !ownPrice;
+  const makerView = atMakerPrice
+    ? deriveCardView({ give, asset: assetSymbol, typed: "pay", text: fromAmount }, priced.quote)
+    : null;
+  const makerPlan = makerView === null ? null : planOf(makerView);
+  const swapAtMaker = atMakerPrice && makerPlan !== null;
+  const makerLabel = priced?.signer.label ?? "";
+  const maker = useMakerSwap({
+    signer: priced?.signer ?? null,
+    quotes,
+    ethAccount,
+    qrlAccount,
+    qrlRequest,
+    qrlWalletRdns,
+    takeDisabled,
+    onTaken: (swap) => onTaken?.(swap),
+    onBusyChange,
+    makerNow: (mono) => (priced === null ? null : book.makerNow(priced.signer.qrl, mono)),
+    quoteAgeMs: (mono) => (priced === null ? null : book.quoteAgeMs(priced.signer.qrl, mono)),
+  });
+  const makerBusy = maker.busy;
+  const wantValue = atMakerPrice ? (makerView?.derivedText ?? "") : toAmount;
+  const typeGive = (value: string) => {
+    if (maker.isBusy()) return;
+    setFromAmount(value);
+    maker.clearStatus();
+  };
+  const typeWant = (value: string) => {
+    if (maker.isBusy()) return;
+    setToAmount(value);
+    setOwnPrice(makerOffered && value !== "");
+    maker.clearStatus();
+  };
+  const declared = priced?.quote.verified.quote.sponsoredPayout === true;
+  const makerBlocked =
+    !ethAccount || !qrlAccount
+      ? "Connect both wallets"
+      : signingScheme === null
+        ? "Use a compatible QRL wallet"
+        : takeDisabled
+          ? "Finish your open order first"
+          : missingGiveGas
+            ? `${giveLeg === "eth" ? ETH_LEG.display : QRL_LEG.display} needed for the fee`
+            : missingReceiveGas && !declared
+              ? `${receiveLeg === "eth" ? ETH_LEG.display : QRL_LEG.display} needed to collect your payout`
+              : null;
+  const fmtAssetUnits = (units: bigint) => `${trimAmount(units, asset.decimals)} ${asset.symbol}`;
+  const makerLimitLine = ((): string | null => {
+    if (!atMakerPrice || makerView === null || makerView.plan.ok) return null;
+    const tail = "Type your own price to post an order.";
+    switch (makerView.plan.reason) {
+      case "empty":
+        return null;
+      case "above-max":
+        return `The ${makerLabel} takes up to ${fmtAssetUnits(makerView.plan.maxAssetUnits)} per swap. ${tail}`;
+      case "below-min":
+        return `The ${makerLabel}'s minimum is ${fmtAssetUnits(makerView.plan.minAssetUnits)}. ${tail}`;
+      case "below-min-qrl":
+        return `The ${makerLabel}'s minimum is ${trimAmount(MIN_QRL_AMOUNT_WEI, 18)} ${QRL_LEG.display}. ${tail}`;
+      case "closed":
+        return `The ${makerLabel} is not taking this side right now. ${tail}`;
+    }
+  })();
+  const pressMaker = () => {
+    if (!swapAtMaker || makerBlocked !== null) return;
+    maker.start(makerPlan, priced.quote, missingReceiveGas && declared ? "sponsored" : "self");
+  };
+
+  const ready = Boolean(ethAccount && qrlAccount && Number(fromAmount) > 0 && Number(toAmount) > 0);
   // The fold under the button starts open in the state where the button reads
   // "Use a compatible QRL wallet" (both wallets connected, the QRL wallet
   // cannot sign orders), because it names the wallets that can. The reader's
@@ -822,6 +927,7 @@ export function PostOrderCard({
     <select
       aria-label="Asset on the Ethereum side"
       value={assetSymbol}
+      disabled={makerBusy}
       onChange={(e) => {
         const next = ethAssetSymbolOrNull(e.target.value);
         if (next !== null) setAssetSymbol(next);
@@ -857,6 +963,7 @@ export function PostOrderCard({
             side === "eth" ? `min ${trimAmount(asset.minBaseUnits, asset.decimals)}` : "0.0"
           }
           value={value}
+          disabled={makerBusy}
           onChange={(e) => {
             const next = e.target.value.replace(",", ".");
             if (next === "" || /^\d*\.?\d*$/.test(next)) setValue(next);
@@ -971,27 +1078,43 @@ export function PostOrderCard({
           </div>
         ) : null}
 
-        {legBox("You give", direction === "eth->qrl" ? "eth" : "qrl", fromAmount, setFromAmount)}
+        {legBox("You give", direction === "eth->qrl" ? "eth" : "qrl", fromAmount, typeGive)}
         <div className="flex justify-center">
           <Button
             variant="outline"
             size="icon"
             aria-label="switch direction"
+            disabled={makerBusy}
             onClick={() => {
               setDirection((d) => (d === "eth->qrl" ? "qrl->eth" : "eth->qrl"));
-              setFromAmount(toAmount);
+              setFromAmount(wantValue);
               setToAmount(fromAmount);
+              setOwnPrice(false);
+              maker.clearStatus();
             }}
           >
             <ArrowDownUp className="h-4 w-4" />
           </Button>
         </div>
-        {legBox("You want", direction === "eth->qrl" ? "qrl" : "eth", toAmount, setToAmount)}
+        {legBox("You want", direction === "eth->qrl" ? "qrl" : "eth", wantValue, typeWant)}
+        {swapAtMaker ? (
+          <p className="text-xs text-blue-accent" data-testid="post-maker-price">
+            {`At the ${makerLabel}'s price. Change it to post your own order.`}
+          </p>
+        ) : makerLimitLine !== null ? (
+          <p className="text-xs text-muted-foreground" data-testid="post-maker-limit">
+            {makerLimitLine}
+          </p>
+        ) : makerOffered && ownPrice ? (
+          <p className="text-xs text-muted-foreground" data-testid="post-own-price">
+            Your own price. The order waits on the book for someone to take it.
+          </p>
+        ) : null}
 
         <div className="space-y-1.5 rounded-md border border-border/60 bg-muted/20 p-3 text-sm">
           <div className="flex items-start justify-between gap-4">
             <span className="text-muted-foreground">Receive {toSymbol} to</span>
-            <span className="min-w-0 text-right text-xs text-blue-accent">
+            <span className="min-w-0 text-right text-xs break-all text-blue-accent">
               {direction === "eth->qrl" ? (
                 qrlAccount ? (
                   <AddressFingerprint address={qrlAccount} />
@@ -1005,83 +1128,89 @@ export function PostOrderCard({
               )}
             </span>
           </div>
-          <div className="flex items-start justify-between gap-4">
-            <span className="text-muted-foreground">Order signature</span>
-            <span className="text-right text-xs font-medium text-secondary">
-              {orderSigningLabel(qrlWalletRdns)}
-            </span>
-          </div>
-          <div className="flex justify-between">
-            <span className="text-muted-foreground">Take-back times</span>
-            <span className="font-numeric">
-              {prefund
-                ? "You can take yours back after 48h, the taker after 1h"
-                : "You can take yours back after 2h, the taker after 1h"}
-            </span>
-          </div>
+          {swapAtMaker ? null : (
+            <>
+              <div className="flex items-start justify-between gap-4">
+                <span className="text-muted-foreground">Order signature</span>
+                <span className="text-right text-xs font-medium text-secondary">
+                  {orderSigningLabel(qrlWalletRdns)}
+                </span>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-muted-foreground">Take-back times</span>
+                <span className="font-numeric">
+                  {prefund
+                    ? "You can take yours back after 48h, the taker after 1h"
+                    : "You can take yours back after 2h, the taker after 1h"}
+                </span>
+              </div>
+            </>
+          )}
         </div>
 
-        <div className="space-y-2">
-          <label className="flex cursor-pointer items-center gap-2 text-sm">
-            <input
-              type="checkbox"
-              checked={prefund}
-              onChange={(e) => setPrefund(e.target.checked)}
-              className="h-4 w-4 accent-[hsl(var(--primary))]"
-            />
-            <span className="font-medium">Lock now</span>
-            <span className="text-xs text-muted-foreground">
-              lock your {fromSymbol} now, take it back any time
-            </span>
-          </label>
-          {prefund ? (
-            <details data-testid="post-lock-details" className="text-xs text-muted-foreground">
-              <summary className="cursor-pointer">How locking works</summary>
-              <p className="mt-1 rounded-md border border-border/60 bg-muted/20 p-3 leading-relaxed">
-                Your {fromSymbol} goes into the swap contract right away, so takers can see the
-                order is backed. When someone accepts, your only step is one cheap transaction that
-                names them as the receiver. Until then you can take your funds back at any time.
-                Even if you lose this browser&apos;s data, the funds stay yours and you can take
-                them back after the 48h time runs out (use the lock transaction in your wallet
-                history).
-              </p>
-            </details>
-          ) : null}
-          <label className="flex cursor-pointer items-center gap-2 text-sm">
-            <input
-              type="checkbox"
-              checked={isPrivate}
-              onChange={(e) => setIsPrivate(e.target.checked)}
-              className="h-4 w-4 accent-[hsl(var(--primary))]"
-            />
-            <span className="whitespace-nowrap font-medium">Private swap</span>
-            <span className="text-xs text-muted-foreground">
-              hidden from the book, shared by link
-            </span>
-          </label>
-          {isPrivate ? (
-            <div className="space-y-2 rounded-md border border-border/60 bg-muted/20 p-3">
-              <p className="text-xs leading-relaxed text-muted-foreground">
-                You get a one-off link to hand to the person you trade with. Optionally reserve the
-                order for their addresses; leave blank to let anyone with the link take it.
-              </p>
-              <Input
-                placeholder="Taker ETH address (optional, 0x…)"
-                value={allowedEth}
-                onChange={(e) => setAllowedEth(e.target.value)}
-                className="font-data h-9 text-xs"
+        {swapAtMaker ? null : (
+          <div className="space-y-2">
+            <label className="flex cursor-pointer items-center gap-2 text-sm">
+              <input
+                type="checkbox"
+                checked={prefund}
+                onChange={(e) => setPrefund(e.target.checked)}
+                className="h-4 w-4 accent-[hsl(var(--primary))]"
               />
-              <Input
-                placeholder="Taker QRL address (optional, Q…)"
-                value={allowedQrl}
-                onChange={(e) => setAllowedQrl(e.target.value)}
-                className="font-data h-9 text-xs"
+              <span className="font-medium">Lock now</span>
+              <span className="text-xs text-muted-foreground">
+                lock your {fromSymbol} now, take it back any time
+              </span>
+            </label>
+            {prefund ? (
+              <details data-testid="post-lock-details" className="text-xs text-muted-foreground">
+                <summary className="cursor-pointer">How locking works</summary>
+                <p className="mt-1 rounded-md border border-border/60 bg-muted/20 p-3 leading-relaxed">
+                  Your {fromSymbol} goes into the swap contract right away, so takers can see the
+                  order is backed. When someone accepts, your only step is one cheap transaction
+                  that names them as the receiver. Until then you can take your funds back at any
+                  time. Even if you lose this browser&apos;s data, the funds stay yours and you can
+                  take them back after the 48h time runs out (use the lock transaction in your
+                  wallet history).
+                </p>
+              </details>
+            ) : null}
+            <label className="flex cursor-pointer items-center gap-2 text-sm">
+              <input
+                type="checkbox"
+                checked={isPrivate}
+                onChange={(e) => setIsPrivate(e.target.checked)}
+                className="h-4 w-4 accent-[hsl(var(--primary))]"
               />
-            </div>
-          ) : null}
-        </div>
+              <span className="whitespace-nowrap font-medium">Private swap</span>
+              <span className="text-xs text-muted-foreground">
+                hidden from the book, shared by link
+              </span>
+            </label>
+            {isPrivate ? (
+              <div className="space-y-2 rounded-md border border-border/60 bg-muted/20 p-3">
+                <p className="text-xs leading-relaxed text-muted-foreground">
+                  You get a one-off link to hand to the person you trade with. Optionally reserve
+                  the order for their addresses; leave blank to let anyone with the link take it.
+                </p>
+                <Input
+                  placeholder="Taker ETH address (optional, 0x…)"
+                  value={allowedEth}
+                  onChange={(e) => setAllowedEth(e.target.value)}
+                  className="font-data h-9 text-xs"
+                />
+                <Input
+                  placeholder="Taker QRL address (optional, Q…)"
+                  value={allowedQrl}
+                  onChange={(e) => setAllowedQrl(e.target.value)}
+                  className="font-data h-9 text-xs"
+                />
+              </div>
+            ) : null}
+          </div>
+        )}
 
-        {zeroGasWarning !== null ? (
+        {!swapAtMaker && zeroGasWarning !== null ? (
           <p
             data-testid="post-zero-gas-warning"
             className="rounded-md border border-amber-400/40 bg-amber-400/10 p-3 text-xs leading-relaxed text-amber-400"
@@ -1090,37 +1219,71 @@ export function PostOrderCard({
           </p>
         ) : null}
 
-        <Button
-          className="w-full"
-          size="lg"
-          disabled={
-            !ready || busy || signingScheme === null || signedStage !== null || zeroGasBlocked
-          }
-          onClick={() => void post()}
-        >
-          <BookPlus className="h-4 w-4" />
-          {!ethAccount || !qrlAccount
-            ? "Connect both wallets to post"
-            : signingScheme === null
-              ? "Use a compatible QRL wallet"
-              : zeroGasBlocked
-                ? zeroGasButtonLabel
-                : !(Number(fromAmount) > 0)
-                  ? `Enter the ${fromSymbol} amount`
-                  : !(Number(toAmount) > 0)
-                    ? `Enter the ${toSymbol} amount`
-                    : busy
-                      ? stageLabel !== null
-                        ? `${stageLabel}…`
-                        : "Posting…"
-                      : prefund
-                        ? isPrivate
-                          ? "Lock and post private order"
-                          : "Lock and post order"
-                        : isPrivate
-                          ? "Post private order"
-                          : "Post order"}
-        </Button>
+        {swapAtMaker && missingReceiveGas && declared ? (
+          <p className="text-xs text-blue-accent">
+            {`You hold 0 ${receiveLeg === "eth" ? ETH_LEG.display : QRL_LEG.display} for fees. The ${makerLabel} has declared that it sends your payout.`}
+          </p>
+        ) : null}
+        {swapAtMaker && maker.status.kind === "text" ? (
+          <p role="status" className="text-sm text-amber-400">
+            {maker.status.text}
+          </p>
+        ) : null}
+        {swapAtMaker && maker.status.kind === "price-changed" ? (
+          <p role="status" className="text-sm text-amber-400">
+            {`The price changed. You now receive ${wantValue} ${toSymbol}.`}
+          </p>
+        ) : null}
+        {swapAtMaker ? (
+          <Button
+            className="w-full"
+            size="lg"
+            disabled={makerBlocked !== null || makerBusy}
+            onClick={pressMaker}
+            data-testid="post-swap-at-maker"
+          >
+            {maker.status.kind === "taking"
+              ? "Requesting…"
+              : makerBusy
+                ? `Asking the ${makerLabel}...`
+                : (makerBlocked ??
+                  (maker.status.kind === "price-changed"
+                    ? "Swap at the new price"
+                    : "Swap at this price"))}
+          </Button>
+        ) : (
+          <Button
+            className="w-full"
+            size="lg"
+            disabled={
+              !ready || busy || signingScheme === null || signedStage !== null || zeroGasBlocked
+            }
+            onClick={() => void post()}
+          >
+            <BookPlus className="h-4 w-4" />
+            {!ethAccount || !qrlAccount
+              ? "Connect both wallets to post"
+              : signingScheme === null
+                ? "Use a compatible QRL wallet"
+                : zeroGasBlocked
+                  ? zeroGasButtonLabel
+                  : !(Number(fromAmount) > 0)
+                    ? `Enter the ${fromSymbol} amount`
+                    : !(Number(toAmount) > 0)
+                      ? `Enter the ${toSymbol} amount`
+                      : busy
+                        ? stageLabel !== null
+                          ? `${stageLabel}…`
+                          : "Posting…"
+                        : prefund
+                          ? isPrivate
+                            ? "Lock and post private order"
+                            : "Lock and post order"
+                          : isPrivate
+                            ? "Post private order"
+                            : "Post order"}
+          </Button>
+        )}
         {error ? <p className="text-sm break-words text-destructive">{error}</p> : null}
 
         {deferredRelease !== null ? (
@@ -1141,25 +1304,27 @@ export function PostOrderCard({
             }}
           />
         ) : null}
-        <details
-          data-testid="post-happens-details"
-          open={postFoldOpen}
-          onToggle={(event) => setPostFoldOpen(event.currentTarget.open)}
-          className="text-xs text-muted-foreground"
-        >
-          <summary className="cursor-pointer">What happens when you post</summary>
-          <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
-            {prefund
-              ? "Your funds are locked in the swap contract when you post. The swap still completes on both sides, or each side gets its own funds back after the time runs out."
-              : "Posting is free and locks nothing. When a taker accepts, you lock first. The swap then completes on both sides, or each side gets its own funds back after the time runs out."}
-          </p>
-          <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
-            MyQRLWallet signs the complete terms of your order before publishing. Connect
-            MyQRLWallet Extension or the MyQRLWallet web wallet. The signature covers both networks
-            and this version of the contracts. Your browser checks it. No transaction or funds move
-            during signing.
-          </p>
-        </details>
+        {swapAtMaker ? null : (
+          <details
+            data-testid="post-happens-details"
+            open={postFoldOpen}
+            onToggle={(event) => setPostFoldOpen(event.currentTarget.open)}
+            className="text-xs text-muted-foreground"
+          >
+            <summary className="cursor-pointer">What happens when you post</summary>
+            <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
+              {prefund
+                ? "Your funds are locked in the swap contract when you post. The swap still completes on both sides, or each side gets its own funds back after the time runs out."
+                : "Posting is free and locks nothing. When a taker accepts, you lock first. The swap then completes on both sides, or each side gets its own funds back after the time runs out."}
+            </p>
+            <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
+              MyQRLWallet signs the complete terms of your order before publishing. Connect
+              MyQRLWallet Extension or the MyQRLWallet web wallet. The signature covers both
+              networks and this version of the contracts. Your browser checks it. No transaction or
+              funds move during signing.
+            </p>
+          </details>
+        )}
       </CardContent>
     </Card>
   );

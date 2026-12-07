@@ -930,13 +930,13 @@ describe("one typed field, one derived field", () => {
 });
 
 describe("the take helper has one home", () => {
-  it("all three callers go through takeSignedOrder and none signs a fill request itself", async () => {
+  it("all three take paths go through takeSignedOrder and none signs a fill request itself", async () => {
     const { readFileSync } = await import("node:fs");
     const read = (file: string) => readFileSync(new URL(file, import.meta.url), "utf8");
     for (const file of [
       "./OrderBookPanel.tsx",
       "../pages/PrivateOrderPage.tsx",
-      "./MadeToSizeCard.tsx",
+      "../hooks/useMakerSwap.ts",
     ]) {
       const source = read(file);
       expect(source, file).toContain("takeSignedOrder(");
