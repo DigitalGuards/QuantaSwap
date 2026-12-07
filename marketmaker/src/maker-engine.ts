@@ -31,12 +31,12 @@ import {
   type LegState,
 } from "./htlc.js";
 import {
-  OrderBookClient,
   OrderBookUnavailableError,
   OrderGoneError,
+  type OrderBookClient,
   type OrderView,
 } from "./orderbook.js";
-import { PriceFeed, needsReprice } from "./price.js";
+import { needsReprice, type PriceFeed } from "./price.js";
 import {
   MAX_CREDIT_ATTEMPTS,
   canContinueWithoutBook,
@@ -53,22 +53,22 @@ import {
   type ManagedOrder,
 } from "./policy.js";
 import {
-  ProtocolSigner,
   computeOrderDigest,
   deriveOrderV1Id,
   verifyFillIntentV1,
+  type ProtocolSigner,
 } from "./protocol-signing.js";
 import {
-  StateFile,
   StateFilePoisonedError,
   StateLeaseLostError,
   StateLeaseUnverifiableError,
+  type StateFile,
 } from "./state.js";
-import { MakerHealth } from "./health.js";
+import type { MakerHealth } from "./health.js";
 import {
-  AdmissionBackoff,
   canRetireExpiredUnfundedQuote,
   LOCAL_RETAINED_ORDER_BUDGET,
+  type AdmissionBackoff,
 } from "./admission.js";
 import type { DeploymentIdentity } from "./deployment.js";
 
@@ -121,6 +121,10 @@ export function createMakerEngine(deps: EngineDeps): MakerEngine {
     nowS,
     log,
   } = deps;
+  // Read through functions so a check made earlier in a long async body is
+  // not narrowed away: the flags change while an await is pending.
+  const leaseIsLost = (): boolean => control.leaseLost;
+  const isHalted = (): boolean => control.leaseLost || control.stopping;
 
   const initiatorLeg = (d: Direction): LegKey =>
     d === "eth->qrl" ? "eth" : "qrl";
@@ -134,7 +138,7 @@ export function createMakerEngine(deps: EngineDeps): MakerEngine {
   const CANCEL_REASON_OPERATOR = 1;
   const FILL_RESPONSE_TARGET_S = 5 * 60;
   // Pair directions currently too thin to quote, so the operator gets one
-  // log line per change instead of a silent empty ladder.
+  // log line per change and no silent empty ladder.
   const underfunded = new Set<string>();
   const fmtUnits = (value: bigint, decimals: number): string => {
     const scale = 10n ** BigInt(decimals);
@@ -374,7 +378,7 @@ export function createMakerEngine(deps: EngineDeps): MakerEngine {
     const protocol = managed.protocol;
     let bookStatus: BookStatus = "locking";
     let view: OrderView | null = null;
-    let bookError: unknown;
+    let bookError: OrderBookUnavailableError | undefined;
     try {
       const snapshot = await fetchBook(managed);
       bookStatus = snapshot.status;
@@ -558,9 +562,9 @@ export function createMakerEngine(deps: EngineDeps): MakerEngine {
           await cancelManaged(managed);
         } catch (err) {
           if (!(err instanceof OrderGoneError)) {
-            // Cancel failed: keep the managed record so next tick retries,
-            // rather than leaving a stale-priced ghost row open on the book
-            // that a taker could take and then wait on forever.
+            // Cancel failed: keep the managed record so next tick retries.
+            // A stale-priced ghost row left open on the book is one a taker
+            // could take and then wait on forever.
             log(
               `order ${short(managed.id)} reprice cancel failed, keeping to retry:`,
               err instanceof Error ? err.message : err,
@@ -590,11 +594,7 @@ export function createMakerEngine(deps: EngineDeps): MakerEngine {
       protocol.fillProof === undefined
     ) {
       let selected = protocol.selectedIntent;
-      if (
-        selected !== undefined &&
-        protocol.fillProof === undefined &&
-        selected.auth.expiresAt <= nowS()
-      ) {
+      if (selected !== undefined && selected.auth.expiresAt <= nowS()) {
         delete protocol.selectedIntent;
         managed.preimage = null;
         managed.hashlock = null;
@@ -640,57 +640,55 @@ export function createMakerEngine(deps: EngineDeps): MakerEngine {
         selected = selectedNow;
       }
 
-      if (protocol.fillProof === undefined) {
-        const issuedAt = nowS();
-        if (issuedAt >= selected.auth.expiresAt) return view;
-        const responseWindowS = Math.min(
-          FILL_RESPONSE_TARGET_S,
-          cfg.responderWindowS - 601,
-        );
-        if (responseWindowS < 60) {
-          throw new Error("responder window is too short for a portable fill");
-        }
-        const respondBy = Math.min(
-          issuedAt + responseWindowS,
-          protocol.orderAuth.expiresAt,
-        );
-        if (respondBy - issuedAt < 60) {
-          const cancelled = await cancelManaged(managed);
-          state.delete(managed.id);
-          log(
-            `order ${short(managed.id)} cancelled before fill: signed order expiry is too near`,
-          );
-          return cancelled;
-        }
-        if (
-          managed.hashlock === null ||
-          managed.initiatorTimeout === null ||
-          managed.responderTimeout === null
-        ) {
-          throw new Error(
-            `order ${short(managed.id)} lost its persisted fill terms`,
-          );
-        }
-        protocol.fillProof = protocolSigner.signFillV1(
-          {
-            orderDigest: protocol.orderDigest,
-            intentDigest: selected.intentDigest,
-            takerEthAccount: selected.intent.takerEthAccount,
-            takerQrlAccount: selected.intent.takerQrlAccount,
-            releaseCommitment: selected.intent.releaseCommitment,
-            hashlock: managed.hashlock,
-            initiatorTimeout: managed.initiatorTimeout,
-            responderTimeout: managed.responderTimeout,
-          },
-          {
-            order: { order: protocol.order, auth: protocol.orderAuth },
-            selectedIntent: selected,
-            issuedAt,
-            respondBy,
-          },
-        );
-        state.upsert(managed);
+      const issuedAt = nowS();
+      if (issuedAt >= selected.auth.expiresAt) return view;
+      const responseWindowS = Math.min(
+        FILL_RESPONSE_TARGET_S,
+        cfg.responderWindowS - 601,
+      );
+      if (responseWindowS < 60) {
+        throw new Error("responder window is too short for a portable fill");
       }
+      const respondBy = Math.min(
+        issuedAt + responseWindowS,
+        protocol.orderAuth.expiresAt,
+      );
+      if (respondBy - issuedAt < 60) {
+        const cancelled = await cancelManaged(managed);
+        state.delete(managed.id);
+        log(
+          `order ${short(managed.id)} cancelled before fill: signed order expiry is too near`,
+        );
+        return cancelled;
+      }
+      if (
+        managed.hashlock === null ||
+        managed.initiatorTimeout === null ||
+        managed.responderTimeout === null
+      ) {
+        throw new Error(
+          `order ${short(managed.id)} lost its persisted fill terms`,
+        );
+      }
+      protocol.fillProof = protocolSigner.signFillV1(
+        {
+          orderDigest: protocol.orderDigest,
+          intentDigest: selected.intentDigest,
+          takerEthAccount: selected.intent.takerEthAccount,
+          takerQrlAccount: selected.intent.takerQrlAccount,
+          releaseCommitment: selected.intent.releaseCommitment,
+          hashlock: managed.hashlock,
+          initiatorTimeout: managed.initiatorTimeout,
+          responderTimeout: managed.responderTimeout,
+        },
+        {
+          order: { order: protocol.order, auth: protocol.orderAuth },
+          selectedIntent: selected,
+          issuedAt,
+          respondBy,
+        },
+      );
+      state.upsert(managed);
       const filled = await publishFill(managed);
       log(
         `order ${short(managed.id)} selected the earliest valid signed intent`,
@@ -1090,8 +1088,8 @@ export function createMakerEngine(deps: EngineDeps): MakerEngine {
             }
           } catch (err) {
             if (!(err instanceof OrderGoneError)) {
-              // Keep the record and retry the cancel next tick instead of
-              // orphaning a live listing no maker will service.
+              // Keep the record and retry the cancel next tick, so no live
+              // listing is orphaned that no maker will service.
               log(
                 `order ${short(managed.id)} abort cancel failed, keeping to retry:`,
                 err instanceof Error ? err.message : err,
@@ -1159,7 +1157,7 @@ export function createMakerEngine(deps: EngineDeps): MakerEngine {
       for (const direction of ["eth->qrl", "qrl->eth"] as const) {
         // Each rung posts a signed listing, so stop the moment this process is
         // no longer the writer for this state file.
-        if (control.leaseLost || control.stopping) return;
+        if (isHalted()) return;
         const fromLeg = initiatorLeg(direction);
         // Refill the lowest under-stocked rung of the pair's price ladder
         // (one per tick, per pair and direction, so a taken level reappears
@@ -1357,13 +1355,13 @@ export function createMakerEngine(deps: EngineDeps): MakerEngine {
       await feed.maybeRefresh(nowS());
       const views = new Map<string, OrderView | null>();
       for (const managed of state.all()) {
-        if (control.leaseLost) break;
+        if (leaseIsLost()) break;
         try {
           views.set(managed.id, await advance(managed));
         } catch (err) {
           // A poisoned state file and a lost lease both mean no further write
           // can land, so they end the whole tick. Counting them per order would
-          // keep the loop control.running against a state file it cannot touch.
+          // keep the loop running against a state file it cannot touch.
           if (
             err instanceof StateFilePoisonedError ||
             err instanceof StateLeaseLostError

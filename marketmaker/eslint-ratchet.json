@@ -133,16 +133,6 @@
     },
     {
       "file": "src/index.ts",
-      "rule": "@typescript-eslint/no-unnecessary-condition",
-      "count": 5
-    },
-    {
-      "file": "src/index.ts",
-      "rule": "@typescript-eslint/only-throw-error",
-      "count": 1
-    },
-    {
-      "file": "src/index.ts",
       "rule": "no-console",
       "count": 1
     },
