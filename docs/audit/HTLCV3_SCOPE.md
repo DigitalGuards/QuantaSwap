@@ -57,6 +57,12 @@ Settings, from `config/hyperion-targets.json` and enforced by
 | `evm` | `evm-256` | 20 | `0.2.0-develop.2026.4.13+commit.d5d1b977` | `viaIR: true`, optimizer on, 200 runs, `qrvmVersion: zond` |
 | `qrl` | `qrvm-512` | 64 | `0.2.0-develop.2026.8.27+commit.6f862206.mod` | `viaIR: true`, optimizer on, 200 runs, `qrvmVersion: zond` |
 
+Note of 2026-12-08: for the QRL 2.0 test network with 512-bit hashes the `qrl` target moves to
+Hyperion `0.4.0+commit.52ac0409`, and both sources pass `uint256(msg.value)` to `_lock`,
+because 0.4.0 types `msg.value` as `uint512` on QRVM-512. The EVM code of both contracts is
+unchanged apart from the metadata trailer. The hashes below are the reviewed tree; the new
+build is recorded in `docs/DEPLOYMENTS.md`.
+
 Both targets use `viaIR: true`. That is deliberate and load-bearing: the legacy
 QRVM-512 code path has known defects around wide values, and the artifact
 loaders refuse any artifact whose recorded `viaIR` setting differs from the

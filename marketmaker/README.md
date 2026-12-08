@@ -174,8 +174,9 @@ is not lost.
 
 ## QRL network compatibility gate
 
-The private v3 deployment uses chain ID `3151909`, 64-byte Q-prefixed addresses,
-and `@theqrl/web3` 2.0.0. Its exact genesis and fresh HTLC addresses are pinned in
+The QRL 2.0 test network uses chain ID `3151910`, 64-byte Q-prefixed addresses,
+64-byte Keccak-512 block and transaction hashes, and `@theqrl/web3` 6.0.0. Its
+exact block 0 hash and the HTLC addresses are pinned in
 `config/protocol-v2.json`. RPC reads and signing verify the network identity.
 The same extended seed derives a different full-length account, so fund its v3
 address explicitly with testnet inventory.

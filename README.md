@@ -82,7 +82,7 @@ Contracts are Hyperion-only; [QuantaPool](https://github.com/DigitalGuards/Quant
 
 ## Status
 
-The September 2026 release targets Sepolia (11155111) and the private QRL v3 testnet (3151909), with fresh target-bound HTLC deployments and full 64-byte QRL addresses. Deployment addresses and runtime hashes: [docs/DEPLOYMENTS.md](docs/DEPLOYMENTS.md). The shared profile is [config/protocol-v2.json](config/protocol-v2.json). Network v3, the HTLC contract interface (currently HTLCv3, with payout credits) and portable signing wire V2 are distinct versions. Previous testnet records stay separate for recovery. This is testnet software; a real-value launch requires separately reviewed mainnet readiness.
+The current profile targets Sepolia (11155111) and the QRL 2.0 test network with 512-bit hashes (3151910), with full 64-byte QRL addresses. Its QRL HTLCv3 is compiled with Hyperion 0.4.0 and is deployed by the operator before a build of this profile may be served; the September 2026 release ran on the private QRL v3 testnet (3151909). Deployment addresses and runtime hashes: [docs/DEPLOYMENTS.md](docs/DEPLOYMENTS.md). The shared profile is [config/protocol-v2.json](config/protocol-v2.json). Network v3, the HTLC contract interface (currently HTLCv3, with payout credits) and portable signing wire V2 are distinct versions. Previous testnet records stay separate for recovery. This is testnet software; a real-value launch requires separately reviewed mainnet readiness.
 
 | Phase | Scope | Status |
 |---|---|---|

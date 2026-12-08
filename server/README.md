@@ -31,8 +31,8 @@ pull federation; private and unsigned rows stay origin-local.
 
 ## First boot
 
-The private v3 deployment pins chain ID `3151909`, its exact genesis, and both
-fresh HTLCs in `config/protocol-v2.json`. Portable V2 uses full 64-byte QRL
+The profile pins QRL chain ID `3151910`, its exact 64-byte block 0 hash, and both
+HTLCs in `config/protocol-v2.json`. Portable V2 uses full 64-byte QRL
 identities and canonical message bytes. Old V1 proofs and persisted wire state
 are rejected. Preserve legacy recovery files and begin with a separate state
 volume after settling existing swaps on their original contracts.

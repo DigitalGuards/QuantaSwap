@@ -1,5 +1,41 @@
 # Deployments
 
+## QRL 2.0 test network with 512-bit hashes, prepared 2026-12-08, QRL leg not deployed yet
+
+The QRL leg moves to chain `3151910`, block 0
+`0xf0866f8b77f56b0cc5e179300fd361a97e066df706f131a57dbb062f6f8a05ad3ccb7c4b3373565e75a8e5efff0d7d3fe06c6f3484058945d885e18b71089d10`.
+Block and transaction hashes are 64-byte Keccak-512 hashes there, a selector is the first
+4 bytes of the Keccak-512 hash of a signature and topic 0 of an event is all 64 bytes of it.
+The Sepolia leg keeps HTLCv3 at `0xCD5Aa74452cC29e73C6e52591b3b54D775C683e4`; nothing is
+redeployed there.
+
+Build of this tree:
+
+- `HTLC.hyp` and `HTLCv3.hyp` pass `uint256(msg.value)` to `_lock`: Hyperion 0.4.0 types
+  `msg.value` as `uint512` on QRVM-512 and refuses the implicit narrowing. Source bundle
+  `577fce936e10b7aad07569472480259d845b1302080e2fe4f7160e111c6801eb`.
+- EVM target, compiler unchanged: the creation and runtime code of both contracts are
+  byte-identical to the deployed Sepolia artifacts apart from the CBOR metadata trailer, which
+  carries the source hash. The hashes recorded in the HTLCv3 section below stay the record of
+  the deployed Sepolia contract; this tree's HTLCv3 EVM runtime hashes to
+  `6f1f91bef919c6c57ed00f8d262d494ab8d9502e2c8fe983001e46f01b8720ed`.
+- QRL target: Hyperion `0.4.0+commit.52ac0409` (release asset `hypc-static-linux`, SHA-256
+  `a6692ebc4e7c522ba56e62c072b7f87a06eeaa52227116ae43c87e978a092dfa`), `viaIR: true`, optimizer
+  200 runs. HTLCv3 QRVM-512 runtime: 5,752 bytes, SHA-256
+  `c0f7c4763118007b174cc5220a8db970d357fe20a110c63733b3327405d289fc`. The ABI is unchanged
+  (`dd6863d43d4c8e104e6137eba7b9f249ad1edb2a46b91e9fcd07e39bbfe4078b`).
+
+Until the QRL HTLCv3 is deployed and its address written with `scripts/set-qrl-htlc.mjs`,
+`config/protocol-v2.json` names a placeholder escrow and no build of it may be served:
+
+```bash
+QRL_HYPC_BIN=<hypc 0.4.0> npm run compile
+HTLC_CONTRACT=HTLCv3 QRL_RPC_URL=<rpc> npm run deploy:qrl -- --seed-file <path>
+(cd server && npm run build) && node scripts/set-qrl-htlc.mjs <deployed Q address>
+HTLC_CONTRACT=HTLCv3 QRL_RPC_URL=<rpc> node scripts/smoke-qrl.js <deployed Q address> --seed-file <path>
+node scripts/set-qrl-htlc.mjs --check
+```
+
 ## HTLCv3, deployed 2026-09-27, current
 
 Live on quantaswap.io and dev.quantaswap.io since 2026-09-27 (staging 17:17 UTC,

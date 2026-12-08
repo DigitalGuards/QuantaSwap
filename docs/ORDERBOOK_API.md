@@ -294,8 +294,8 @@ by JSON.stringify of this array, with no whitespace:
 
 `primaryType` is exactly OrderV2, FillIntentV2, FillV2 or CancelV2. Domain pairs
 are ordered as name, version, ethChainId, ethHtlc, qrlChainId, qrlGenesisHash,
-qrlHtlc. They bind QuantaSwap version 2, Sepolia 11155111, v3 chain 3151909,
-the pinned v3 genesis and both freshly qualified HTLC deployments from
+qrlHtlc. They bind QuantaSwap version 2, Sepolia 11155111, QRL chain 3151910,
+its pinned 64-byte block 0 hash and both qualified HTLC deployments from
 `config/protocol-v2.json`. Every artifact contains the complete domain.
 
 Field pairs follow their fixed schema order. Integers serialize as canonical
