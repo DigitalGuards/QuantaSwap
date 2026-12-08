@@ -3,7 +3,11 @@
 // lockNativeOpen -> release (on-demand reclaim). Dust amounts to self.
 // Usage:
 //   node scripts/smoke-prelock.js eth <htlc-address>   (env: ETH_RPC_URL, ETH_PRIVATE_KEY)
-//   node scripts/smoke-prelock.js qrl <htlc-address>   (env: QRL_RPC_URL, QRL_HEXSEED)
+//   node scripts/smoke-prelock.js qrl <htlc-address> --seed-file <path>
+//     (env: QRL_RPC_URL; QRL_HEXSEED_FILE=<path> in place of --seed-file;
+//     QRL_PROFILE_FILE for a local copy of the network, see scripts/qrl-profile.js)
+// HTLC_CONTRACT names the artifact the address was deployed from: HTLC (the
+// default) or HTLCv3.
 
 require("dotenv").config();
 const crypto = require("crypto");
@@ -13,15 +17,20 @@ const {
   assertQip55Deployment,
   assertQip55ToolingAccount,
 } = require("./qip55");
+const { withoutSeedFileArgs } = require("./qrl-seed");
 
-const leg = process.argv[2];
-const htlcAddress = process.argv[3];
+const [leg, htlcAddress] = withoutSeedFileArgs();
 if ((leg !== "eth" && leg !== "qrl") || !htlcAddress) {
-  console.error("usage: node scripts/smoke-prelock.js <eth|qrl> <htlc-address>");
+  console.error("usage: node scripts/smoke-prelock.js <eth|qrl> <htlc-address> [--seed-file <path>]");
+  process.exit(1);
+}
+const contractName = process.env.HTLC_CONTRACT ?? "HTLC";
+if (contractName !== "HTLC" && contractName !== "HTLCv3") {
+  console.error("HTLC_CONTRACT must be HTLC or HTLCv3");
   process.exit(1);
 }
 
-const { abi } = loadArtifact(leg === "eth" ? "evm" : "qrl", "HTLC");
+const { abi } = loadArtifact(leg === "eth" ? "evm" : "qrl", contractName);
 
 const newSecret = () => {
   const preimage = `0x${crypto.randomBytes(32).toString("hex")}`;
@@ -58,16 +67,17 @@ async function makeDriver() {
     };
   }
   const { Web3 } = require("@theqrl/web3");
-  const { normalizeQrlHexseed } = require("./qrl-seed");
+  const { readQrlHexseed } = require("./qrl-seed");
+  const { assertQrlEndpoint, loadQrlProfile } = require("./qrl-profile");
   const rpc = process.env.QRL_RPC_URL;
-  const hexseed = process.env.QRL_HEXSEED;
-  if (!rpc || !hexseed) throw new Error("missing QRL_RPC_URL / QRL_HEXSEED");
+  if (!rpc) throw new Error("missing QRL_RPC_URL");
   const web3 = new Web3(new Web3.providers.HttpProvider(rpc));
-  const seed = normalizeQrlHexseed(hexseed);
+  const seed = readQrlHexseed();
   const acc = web3.qrl.accounts.seedToAccount(seed);
   assertQip55ToolingAccount(acc.address);
   assertQip55Deployment(htlcAddress);
-  web3.qrl.wallet?.add(seed);
+  await assertQrlEndpoint(web3, loadQrlProfile());
+  web3.qrl.accounts.wallet.add(seed);
   web3.qrl.transactionConfirmationBlocks = 1;
   const contract = new web3.qrl.Contract(abi, htlcAddress);
   // See smoke-qrl.js: sign locally via web3.qrl.sendTransaction, never

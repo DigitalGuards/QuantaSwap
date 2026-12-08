@@ -44,10 +44,10 @@ const path = require("node:path");
 const crypto = require("node:crypto");
 const { compileDirs } = require("./hypc");
 const { loadArtifact } = require("./artifacts");
-const { normalizeQrlHexseed } = require("./qrl-seed");
+const { readQrlHexseed } = require("./qrl-seed");
+const { loadQrlProfile } = require("./qrl-profile");
 
 const repoRoot = path.join(__dirname, "..");
-const deployment = require("../config/protocol-v2.json");
 
 const ANVIL_CHAIN_ID = 31337n;
 // Bounds under test, mirroring the contract's constants.
@@ -99,14 +99,11 @@ async function qrlTransport() {
     throw new Error("QRL_RPC_URL and QRL_HEXSEED_FILE are required for a QRL run");
   }
   // Read, use, and never surface. Nothing below logs this value.
-  const hexseed = normalizeQrlHexseed(fs.readFileSync(seedFile, "utf8").trim());
-  if (!/^(0x)?[0-9a-fA-F]{102,}$/.test(hexseed)) {
-    throw new Error("QRL_HEXSEED_FILE does not contain a hex seed");
-  }
+  const hexseed = readQrlHexseed([], { QRL_HEXSEED_FILE: seedFile });
   const { Web3 } = require("@theqrl/web3");
   const web3 = new Web3(new Web3.providers.HttpProvider(rpc));
   const account = web3.qrl.accounts.seedToAccount(hexseed);
-  web3.qrl.wallet?.add(hexseed);
+  web3.qrl.accounts.wallet.add(hexseed);
   web3.qrl.transactionConfirmationBlocks = 1;
 
   const receiptFor = async (hash) => {
@@ -299,13 +296,14 @@ async function main() {
       throw new Error(`the rehearsal refuses to run anywhere but anvil (chain id ${chainId})`);
     }
   } else {
-    if (chainId !== BigInt(deployment.qrlChainId)) {
-      throw new Error(`chain id ${chainId} is not the pinned ${deployment.qrlChainId}`);
+    const profile = loadQrlProfile();
+    if (chainId !== BigInt(profile.qrlChainId)) {
+      throw new Error(`chain id ${chainId} is not the pinned ${profile.qrlChainId}`);
     }
-    if (genesisHash !== String(deployment.qrlGenesisHash).toLowerCase()) {
+    if (genesisHash !== profile.qrlGenesisHash) {
       throw new Error("genesis hash does not match the pinned deployment");
     }
-    console.log("[measure] chain id and genesis match the pinned deployment");
+    console.log(`[measure] chain id and genesis match ${profile.file}`);
   }
 
   // The contract under test is the qualified artifact; the mocks are compiled
