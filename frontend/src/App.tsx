@@ -4,6 +4,7 @@ import { ROUTER_BASENAME } from "@/config";
 import { useEthWallet } from "@/hooks/useEthWallet";
 import { useQrlWallet } from "@/hooks/useQrlWallet";
 import { clearActiveSwap, loadActiveSwap, saveActiveSwap, type ActiveSwap } from "@/lib/activeSwap";
+import { useTheme } from "@/lib/theme";
 import { Header } from "@/components/Header";
 import { RouteMeta } from "@/components/RouteMeta";
 import { Footer } from "@/components/Footer";
@@ -11,7 +12,6 @@ import { PairingModal } from "@/components/PairingModal";
 import { WalletPickerModal } from "@/components/WalletPickerModal";
 import { EthWalletPickerModal } from "@/components/EthWalletPickerModal";
 import { SwapPage } from "@/pages/SwapPage";
-import { SandboxPage } from "@/pages/SandboxPage";
 import { HowItWorksPage } from "@/pages/HowItWorksPage";
 import { LegalPage } from "@/pages/LegalPage";
 import { SwapStatusPage } from "@/pages/SwapStatusPage";
@@ -21,11 +21,11 @@ import { ApprovalHint } from "@/components/ApprovalHint";
 export default function App() {
   const eth = useEthWallet();
   const qrl = useQrlWallet();
+  const { theme, toggleTheme } = useTheme();
   const developmentDeployment =
     typeof window !== "undefined" && window.location.hostname === "dev.quantaswap.io";
 
-  // One active swap at a time, shared by the market and sandbox pages and
-  // persisted across refreshes (the preimage lives inside it).
+  // One active swap at a time, persisted across refreshes (the preimage lives inside it).
   const [swap, setSwapState] = useState<ActiveSwap | null>(() => loadActiveSwap());
   const setSwap = (next: ActiveSwap | null) => {
     if (next) saveActiveSwap(next);
@@ -45,6 +45,8 @@ export default function App() {
         qrlStatus={qrl.status}
         onConnectQrl={qrl.connect}
         onDisconnectQrl={() => void qrl.disconnect()}
+        theme={theme}
+        onToggleTheme={toggleTheme}
       />
 
       {/* The wallet a request is waiting for, named where the user is
@@ -55,11 +57,13 @@ export default function App() {
         <ApprovalHint
           wallet={eth.approvalWallet}
           pending={eth.approvalPending}
+          theme={theme}
           className="rounded-xl bg-background [&:has([shown])]:shadow-xl"
         />
         <ApprovalHint
           wallet={qrl.approvalWallet}
           pending={qrl.approvalPending}
+          theme={theme}
           className="rounded-xl bg-background [&:has([shown])]:shadow-xl"
         />
       </div>
@@ -96,10 +100,6 @@ export default function App() {
           <Route
             path="/"
             element={<SwapPage eth={eth} qrl={qrl} swap={swap} setSwap={setSwap} />}
-          />
-          <Route
-            path="/sandbox"
-            element={<SandboxPage eth={eth} qrl={qrl} swap={swap} setSwap={setSwap} />}
           />
           <Route path="/how-it-works" element={<HowItWorksPage />} />
           <Route path="/legal" element={<LegalPage />} />
@@ -143,6 +143,7 @@ export default function App() {
         <PairingModal
           uri={qrl.uri}
           statusDetail={qrl.statusDetail}
+          theme={theme}
           onNewConnection={() => void qrl.newConnection()}
           onCancel={() => void qrl.cancelPairing()}
         />

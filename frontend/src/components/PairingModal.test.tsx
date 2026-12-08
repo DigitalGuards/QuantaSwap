@@ -55,4 +55,29 @@ describe("PairingModal lifecycle", () => {
 
     expect(onCancel).toHaveBeenCalledOnce();
   });
+
+  it("syncs the active light or dark theme attribute onto the pairing element", () => {
+    const { container, rerender } = render(
+      <PairingModal
+        uri="qrlconnect://test"
+        statusDetail=""
+        theme="light"
+        onCancel={vi.fn()}
+        onNewConnection={vi.fn()}
+      />,
+    );
+    const modal = container.querySelector("qrl-pairing-modal");
+    expect(modal?.getAttribute("theme")).toBe("light");
+
+    rerender(
+      <PairingModal
+        uri="qrlconnect://test"
+        statusDetail=""
+        theme="dark"
+        onCancel={vi.fn()}
+        onNewConnection={vi.fn()}
+      />,
+    );
+    expect(modal?.getAttribute("theme")).toBe("dark");
+  });
 });

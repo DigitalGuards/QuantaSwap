@@ -192,6 +192,23 @@ describe("Post card at the maker's price", () => {
     expect(screen.getByTestId("post-maker-price")).toBeTruthy();
   });
 
+  it("lets the user switch directly to Post order mode to access Lock now and Private swap", async () => {
+    mount([signer]);
+    await flush(0);
+    typeIn(give(), "0.01");
+    expect(want().value).toBe("19.8");
+    expect(screen.queryByText("Lock now")).toBeNull();
+
+    fireEvent.click(screen.getByRole("tab", { name: "Post order" }));
+    expect(want().value).toBe("19.8");
+    expect(screen.getByText("Lock now")).toBeTruthy();
+    expect(screen.getByText("Private swap")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("tab", { name: "Market" }));
+    expect(screen.queryByText("Lock now")).toBeNull();
+    expect(screen.getByTestId("post-maker-price")).toBeTruthy();
+  });
+
   it("names the maker's limit and fills nothing above it", async () => {
     mount([signer]);
     await flush(0);

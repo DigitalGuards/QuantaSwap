@@ -550,7 +550,11 @@ export function OrderBookPanel({
             </p>
           </div>
         </div>
-        <div className="flex gap-1 pt-1" role="tablist" aria-label="trading pair">
+        <div
+          className="inline-flex w-fit gap-0.5 rounded-lg bg-muted p-0.5 pt-0.5"
+          role="tablist"
+          aria-label="trading pair"
+        >
           {ETH_ASSET_SYMBOLS.map((s) => (
             <button
               key={s}
@@ -563,10 +567,10 @@ export function OrderBookPanel({
                 setError(null);
               }}
               className={cn(
-                "rounded-md px-2 py-1 text-xs font-medium",
+                "cursor-pointer rounded-md px-2.5 py-1 text-xs font-medium transition-colors",
                 pair === s
-                  ? "bg-muted/60 text-foreground"
-                  : "text-muted-foreground hover:bg-muted/40",
+                  ? "bg-card text-foreground shadow-xs"
+                  : "text-muted-foreground hover:text-foreground",
               )}
             >
               QRL/{s}
