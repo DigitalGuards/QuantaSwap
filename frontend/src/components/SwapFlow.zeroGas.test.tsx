@@ -271,6 +271,8 @@ describe("SwapFlow human-maker sponsored claim button", () => {
 
     const button = screen.getByTestId("sponsor-taker-claim");
     expect(button.hasAttribute("disabled")).toBe(true);
-    expect(screen.getByText(/Connect a .*QRL.* wallet to send the taker's payout\./)).toBeTruthy();
+    expect(
+      screen.getByText(/Connect a Testnet v3 wallet to send the taker's payout\./),
+    ).toBeTruthy();
   });
 });
