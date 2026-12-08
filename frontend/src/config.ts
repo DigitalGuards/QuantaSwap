@@ -12,7 +12,7 @@ import deployment from "../../config/protocol-v2.json";
 // section 2 sizes the timelock margins for full ~13 min finality).
 export const QRL_LEG = {
   key: "qrl" as const,
-  name: "QRL Testnet v3 (Private)",
+  name: "Testnet v3",
   asset: "QRL",
   // Unit label for amount displays. Ecosystem convention: amounts show as
   // "Quanta"; "QRL" stays the ticker in pair labels (QRL/USDC) and the

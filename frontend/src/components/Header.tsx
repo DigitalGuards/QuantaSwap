@@ -102,10 +102,10 @@ export function Header(props: Props) {
             ))}
           </nav>
         </div>
-        <span className="text-xs font-medium text-muted-foreground sm:hidden">Private v3</span>
+        <span className="text-xs font-medium text-muted-foreground sm:hidden">Testnet v3</span>
         <div className="flex w-full items-center justify-end gap-2 sm:w-auto">
           <span className="mr-1 hidden text-xs font-medium text-muted-foreground sm:inline">
-            Private v3
+            Testnet v3
           </span>
           <WalletSlot
             label="ETH wallet"

@@ -13,7 +13,7 @@ export async function assertQrlNetwork(read: QrlRead): Promise<void> {
     !/^(?:0x[0-9a-fA-F]+|[0-9]+)$/.test(chain) ||
     BigInt(chain) !== BigInt(QRL_LEG.chainIdHex)
   ) {
-    throw new Error("QRL provider chain identity mismatch; select Testnet v3 (Private)");
+    throw new Error("QRL provider chain identity mismatch; select Testnet v3");
   }
   if (
     typeof genesis !== "object" ||
