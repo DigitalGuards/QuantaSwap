@@ -1,10 +1,14 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
+  BICONOMY_TICKERS_URL,
   COINGECKO_SPOT_URL,
   COINPAPRIKA_ETH_URL,
   SHORSCAN_OVERVIEW_URL,
   SpotPriceCache,
+  mexcTickerUrl,
+  parseBiconomyTickers,
+  parseMexcTicker,
   type FetchFn,
 } from "./prices.js";
 
@@ -15,30 +19,34 @@ function jsonResponse(body: unknown, status = 200): Response {
   });
 }
 
+const MEXC_QRL_URL = mexcTickerUrl("QRLUSDT");
+const MEXC_ETH_URL = mexcTickerUrl("ETHUSDT");
+
 void describe("SpotPriceCache", async () => {
-  await it("combines ShorScan QRL and CoinGecko ETH and reuses the cache inside TTL", async () => {
+  await it("prefers MEXC live book mids and reuses the cache inside TTL without hitting fallbacks", async () => {
     let now = 1_700_000_000_000;
     const calls: string[] = [];
     const fetchFn: FetchFn = (url) => {
       calls.push(url);
-      if (url === SHORSCAN_OVERVIEW_URL) {
-        return Promise.resolve(
-          jsonResponse({ currentPrice: 1.07, priceChange24h: 3.45 }),
-        );
-      }
-      if (url === COINGECKO_SPOT_URL) {
+      if (url === MEXC_QRL_URL) {
         return Promise.resolve(
           jsonResponse({
-            ethereum: {
-              usd: 2510.25,
-              usd_24h_change: 1.15,
-              last_updated_at: 1_699_999_980,
-            },
-            "quantum-resistant-ledger": {
-              usd: 0.99,
-              usd_24h_change: -1.0,
-              last_updated_at: 1_699_999_980,
-            },
+            symbol: "QRLUSDT",
+            bidPrice: "1.56",
+            askPrice: "1.58",
+            priceChangePercent: "0.025",
+            closeTime: 1_699_999_990_000,
+          }),
+        );
+      }
+      if (url === MEXC_ETH_URL) {
+        return Promise.resolve(
+          jsonResponse({
+            symbol: "ETHUSDT",
+            bidPrice: "1450.00",
+            askPrice: "1450.20",
+            priceChangePercent: "-0.012",
+            closeTime: 1_699_999_995_000,
           }),
         );
       }
@@ -52,26 +60,110 @@ void describe("SpotPriceCache", async () => {
     });
 
     const first = await cache.get();
-    assert.deepEqual(first.qrl, {
-      usd: 1.07,
-      change24hPct: 3.45,
-      updatedAtS: 1_700_000_000,
-    });
-    assert.deepEqual(first.eth, {
-      usd: 2510.25,
-      change24hPct: 1.15,
-      updatedAtS: 1_699_999_980,
-    });
+    assert.ok(first.qrl !== null);
+    assert.equal(first.qrl.usd, 1.57);
+    assert.ok(
+      first.qrl.change24hPct !== null &&
+        Math.abs(first.qrl.change24hPct - 2.5) < 1e-9,
+    );
+    assert.equal(first.qrl.updatedAtS, 1_699_999_990);
+    assert.ok(first.eth !== null);
+    assert.equal(first.eth.usd, 1450.1);
+    assert.ok(
+      first.eth.change24hPct !== null &&
+        Math.abs(first.eth.change24hPct - -1.2) < 1e-9,
+    );
+    assert.equal(first.eth.updatedAtS, 1_699_999_995);
     assert.equal(calls.length, 2);
 
     now += 30_000;
     const second = await cache.get();
-    assert.equal(second.qrl?.usd, 1.07);
-    assert.equal(second.eth?.usd, 2510.25);
+    assert.equal(second.qrl?.usd, 1.57);
+    assert.equal(second.eth?.usd, 1450.1);
     assert.equal(calls.length, 2);
   });
 
-  await it("falls back to CoinGecko for QRL when ShorScan fails and to CoinPaprika for ETH when CoinGecko fails", async () => {
+  await it("rejects crossed or excessive spreads and falls back to Biconomy", async () => {
+    const now = 1_700_000_000_000;
+    assert.equal(
+      parseMexcTicker({ bidPrice: "1.60", askPrice: "1.50" }, 100),
+      null,
+    );
+    assert.equal(
+      parseMexcTicker({ bidPrice: "1.00", askPrice: "1.50" }, 100),
+      null,
+    );
+    assert.deepEqual(
+      parseBiconomyTickers(
+        {
+          timestamp: 1_700_000_000_000,
+          ticker: [
+            { symbol: "QRL_USDT", buy: "0", sell: "0", change: "0" },
+            { symbol: "ETH_USDT", buy: "1500", sell: "1400", change: "0" },
+          ],
+        },
+        100,
+      ),
+      { qrl: null, eth: null },
+    );
+
+    const calls: string[] = [];
+    const fetchFn: FetchFn = (url) => {
+      calls.push(url);
+      if (url === MEXC_QRL_URL) {
+        // Blown-out 50% spread should be rejected.
+        return Promise.resolve(
+          jsonResponse({ bidPrice: "1.00", askPrice: "1.70" }),
+        );
+      }
+      if (url === MEXC_ETH_URL) {
+        return Promise.resolve(
+          jsonResponse({
+            bidPrice: "1457.70",
+            askPrice: "1457.80",
+            priceChangePercent: "-0.01",
+          }),
+        );
+      }
+      if (url === BICONOMY_TICKERS_URL) {
+        return Promise.resolve(
+          jsonResponse({
+            timestamp: 1_699_999_990_000,
+            ticker: [
+              {
+                symbol: "QRL_USDT",
+                buy: "1.56",
+                sell: "1.64",
+                change: "4.25",
+              },
+              {
+                symbol: "ETH_USDT",
+                buy: "1460.00",
+                sell: "1460.10",
+                change: "-1.5",
+              },
+            ],
+          }),
+        );
+      }
+      return Promise.reject(new Error(`unexpected url: ${url}`));
+    };
+
+    const cache = new SpotPriceCache({
+      fetchFn,
+      nowMs: () => now,
+      ttlMs: 60_000,
+    });
+    const snap = await cache.get();
+    // QRL filled from Biconomy; ETH kept from MEXC.
+    assert.ok(snap.qrl !== null);
+    assert.ok(Math.abs(snap.qrl.usd - 1.6) < 1e-9);
+    assert.equal(snap.qrl.change24hPct, 4.25);
+    assert.equal(snap.eth?.usd, 1457.75);
+    assert.equal(calls.filter((u) => u === BICONOMY_TICKERS_URL).length, 1);
+  });
+
+  await it("falls back to ShorScan, CoinGecko, and cooldown-gated CoinPaprika when MEXC and Biconomy fail", async () => {
     let now = 1_700_000_000_000;
     const calls: string[] = [];
     let failShorscan = true;
@@ -79,6 +171,13 @@ void describe("SpotPriceCache", async () => {
 
     const fetchFn: FetchFn = (url) => {
       calls.push(url);
+      if (
+        url === MEXC_QRL_URL ||
+        url === MEXC_ETH_URL ||
+        url === BICONOMY_TICKERS_URL
+      ) {
+        return Promise.resolve(jsonResponse({ error: "unavailable" }, 503));
+      }
       if (url === SHORSCAN_OVERVIEW_URL) {
         return failShorscan
           ? Promise.resolve(jsonResponse({ error: "down" }, 503))
@@ -149,11 +248,15 @@ void describe("SpotPriceCache", async () => {
     const fetchFn: FetchFn = (url) => {
       fetches += 1;
       if (!healthy) return Promise.reject(new Error("network offline"));
-      if (url === SHORSCAN_OVERVIEW_URL) {
-        return Promise.resolve(jsonResponse({ currentPrice: 1.05 }));
+      if (url === MEXC_QRL_URL) {
+        return Promise.resolve(
+          jsonResponse({ bidPrice: "1.04", askPrice: "1.06" }),
+        );
       }
-      if (url === COINGECKO_SPOT_URL) {
-        return Promise.resolve(jsonResponse({ ethereum: { usd: 2500.0 } }));
+      if (url === MEXC_ETH_URL) {
+        return Promise.resolve(
+          jsonResponse({ bidPrice: "2499.5", askPrice: "2500.5" }),
+        );
       }
       return Promise.reject(new Error(`unexpected url: ${url}`));
     };

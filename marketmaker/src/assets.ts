@@ -27,13 +27,15 @@ export interface AssetInfo {
   /** Dust floor for a lock, in the asset's base units. */
   minBaseUnits: bigint;
   quirks: AssetQuirks;
-  /** Ids for the USD price sources (CoinGecko primary, CoinPaprika
-   *  fallback); null means no feed exists and the asset cannot be stocked
-   *  (enforced at config load). */
+  /** Ids for the USD price sources (MEXC primary, Biconomy / CoinGecko /
+   *  CoinPaprika fallbacks); null means no feed exists and the asset cannot
+   *  be stocked (enforced at config load). */
   priceIds: PriceIds | null;
 }
 
 export interface PriceIds {
+  mexc: string;
+  biconomy: string;
   coingecko: string;
   coinpaprika: string;
 }
@@ -51,7 +53,12 @@ export const ASSETS: Record<AssetSymbol, AssetInfo> = {
     decimals: 18,
     minBaseUnits: 10n ** 15n, // 0.001 ETH
     quirks: NO_QUIRKS,
-    priceIds: { coingecko: "ethereum", coinpaprika: "eth-ethereum" },
+    priceIds: {
+      mexc: "ETHUSDT",
+      biconomy: "ETH_USDT",
+      coingecko: "ethereum",
+      coinpaprika: "eth-ethereum",
+    },
   },
   USDC: {
     symbol: "USDC",
@@ -59,7 +66,12 @@ export const ASSETS: Record<AssetSymbol, AssetInfo> = {
     decimals: 6,
     minBaseUnits: 10n ** 6n, // 1 USDC
     quirks: { ...NO_QUIRKS, issuerBlocklist: true },
-    priceIds: { coingecko: "usd-coin", coinpaprika: "usdc-usd-coin" },
+    priceIds: {
+      mexc: "USDCUSDT",
+      biconomy: "USDC_USDT",
+      coingecko: "usd-coin",
+      coinpaprika: "usdc-usd-coin",
+    },
   },
   tUSDT: {
     symbol: "tUSDT",

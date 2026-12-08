@@ -1,12 +1,12 @@
-import { isRecord } from "./guards.js";
-// Live mids for the QRL pairs, derived from USD quotes (the pairs
-// themselves trade nowhere). Sources are tried in order: CoinGecko first,
-// then CoinPaprika for whatever the earlier sources left unpriced. Each
-// pair keeps its own cache and staleness clock. Fail-safe posture: never
-// quote blind. Before the first successful fetch, and once a pair's cache
-// exceeds its staleness bound, current() returns null for that pair and
-// the maker simply stops posting it; in-flight swaps are untouched (their
-// amounts were fixed at listing).
+import { isArray, isRecord } from "./guards.js";
+// Live mids for the QRL pairs, derived from USD/USDT quotes (the pairs
+// themselves trade nowhere). Sources are tried in order: MEXC first, then
+// Biconomy, CoinGecko, and CoinPaprika for whatever earlier sources left
+// unpriced. Each pair keeps its own cache and staleness clock. Fail-safe
+// posture: never quote blind. Before the first successful fetch, and once a
+// pair's cache exceeds its staleness bound, current() returns null for that
+// pair and the maker simply stops posting it; in-flight swaps are untouched
+// (their amounts were fixed at listing).
 
 import {
   ASSETS,
@@ -15,9 +15,16 @@ import {
   type PriceIds,
 } from "./assets.js";
 
+const MEXC_QRL_SYMBOL = "QRLUSDT";
+export const MEXC_TICKER_24HR_URL = "https://api.mexc.com/api/v3/ticker/24hr";
+const BICONOMY_QRL_SYMBOL = "QRL_USDT";
+export const BICONOMY_TICKERS_URL = "https://api.biconomy.com/api/v1/tickers";
 const COINGECKO_QRL_ID = "quantum-resistant-ledger";
 const COINPAPRIKA_QRL_ID = "qrl-quantum-resistant-ledger";
 export const COINPAPRIKA_TICKER_URL = "https://api.coinpaprika.com/v1/tickers/";
+
+export const MAX_MEXC_SPREAD_RATIO = 0.1;
+export const MAX_BICONOMY_SPREAD_RATIO = 0.15;
 
 /** CoinPaprika's keyless budget is 20,000 calls a month per IP and each
  *  attempt costs up to three, so attempts must stay at least this far
@@ -104,6 +111,144 @@ async function getJson(
 
 function priceIdsOf(symbol: AssetSymbol): PriceIds | null {
   return ASSETS[symbol].priceIds;
+}
+
+function parseNumeric(value: unknown): number | null {
+  if (typeof value === "number") {
+    return Number.isFinite(value) ? value : null;
+  }
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (trimmed.length === 0) return null;
+    const parsed = Number(trimmed);
+    return Number.isFinite(parsed) ? parsed : null;
+  }
+  return null;
+}
+
+function bookMid(
+  bid: number | null,
+  ask: number | null,
+  maxSpreadRatio: number,
+): number | null {
+  if (bid === null || ask === null || bid <= 0 || ask < bid) return null;
+  const mid = (bid + ask) / 2;
+  if (!Number.isFinite(mid) || mid <= 0) return null;
+  if ((ask - bid) / mid > maxSpreadRatio) return null;
+  return mid;
+}
+
+export function mexcUrl(symbol: string): string {
+  return `${MEXC_TICKER_24HR_URL}?symbol=${encodeURIComponent(symbol)}`;
+}
+
+/** MEXC live orderbook mids (/api/v3/ticker/24hr). QRLUSDT is fetched first
+ *  so no extra asset requests are spent if QRL is unavailable or its book
+ *  spread exceeds `maxSpreadRatio`. */
+export function mexcSource(
+  fetchFn: FetchFn = fetch,
+  maxSpreadRatio = MAX_MEXC_SPREAD_RATIO,
+): PriceSource {
+  const ticker = async (
+    symbol: string,
+    signal: AbortSignal,
+  ): Promise<UsdQuote> => {
+    const body = await getJson(fetchFn, mexcUrl(symbol), signal);
+    const bid = isRecord(body) ? parseNumeric(body.bidPrice) : null;
+    const ask = isRecord(body) ? parseNumeric(body.askPrice) : null;
+    const usd = bookMid(bid, ask, maxSpreadRatio);
+    if (usd === null) {
+      throw new Error(`${symbol}: malformed or wide-spread ticker`);
+    }
+    const closeMs = isRecord(body) ? body.closeTime : undefined;
+    const quote: UsdQuote = { usd };
+    if (
+      typeof closeMs === "number" &&
+      Number.isFinite(closeMs) &&
+      closeMs > 0
+    ) {
+      quote.atS = Math.floor(closeMs / 1000);
+    }
+    return quote;
+  };
+  return {
+    name: "mexc",
+    minIntervalS: 0,
+    async fetch(symbols, timeoutMs) {
+      const signal = AbortSignal.timeout(timeoutMs);
+      const qrl = await ticker(MEXC_QRL_SYMBOL, signal);
+      const priced = symbols.flatMap((symbol) => {
+        const ids = priceIdsOf(symbol);
+        return ids === null ? [] : [{ symbol, id: ids.mexc }];
+      });
+      const results = await Promise.allSettled(
+        priced.map((p) => ticker(p.id, signal)),
+      );
+      const quotes: UsdQuotes = { qrl, assets: {} };
+      priced.forEach((p, i) => {
+        const result = results[i];
+        if (result?.status === "fulfilled")
+          quotes.assets[p.symbol] = result.value;
+      });
+      return quotes;
+    },
+  };
+}
+
+/** Single-request Biconomy /api/v1/tickers feed using orderbook buy/sell mids
+ *  with a spread sanity bound. */
+export function biconomySource(
+  fetchFn: FetchFn = fetch,
+  maxSpreadRatio = MAX_BICONOMY_SPREAD_RATIO,
+): PriceSource {
+  return {
+    name: "biconomy",
+    minIntervalS: 0,
+    async fetch(symbols, timeoutMs) {
+      const body = await getJson(
+        fetchFn,
+        BICONOMY_TICKERS_URL,
+        AbortSignal.timeout(timeoutMs),
+      );
+      if (!isRecord(body) || !isArray(body.ticker)) {
+        throw new Error("biconomy: malformed tickers response");
+      }
+      const tsMs = body.timestamp;
+      const atS =
+        typeof tsMs === "number" && Number.isFinite(tsMs) && tsMs > 0
+          ? Math.floor(tsMs / 1000)
+          : undefined;
+
+      const bySymbol = new Map<string, UsdQuote>();
+      for (const item of body.ticker) {
+        if (!isRecord(item) || typeof item.symbol !== "string") continue;
+        const usd = bookMid(
+          parseNumeric(item.buy),
+          parseNumeric(item.sell),
+          maxSpreadRatio,
+        );
+        if (usd === null) continue;
+        const quote: UsdQuote = atS === undefined ? { usd } : { usd, atS };
+        bySymbol.set(item.symbol, quote);
+      }
+
+      const qrl = bySymbol.get(BICONOMY_QRL_SYMBOL);
+      if (qrl === undefined) {
+        throw new Error(
+          `${BICONOMY_QRL_SYMBOL}: missing or wide-spread ticker`,
+        );
+      }
+
+      const quotes: UsdQuotes = { qrl, assets: {} };
+      for (const symbol of symbols) {
+        const ids = priceIdsOf(symbol);
+        if (ids === null) continue;
+        const quote = bySymbol.get(ids.biconomy);
+        if (quote !== undefined) quotes.assets[symbol] = quote;
+      }
+      return quotes;
+    },
+  };
 }
 
 /** One request covers every asset: /simple/price keyed by CoinGecko id. */

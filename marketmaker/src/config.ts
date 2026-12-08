@@ -96,8 +96,9 @@ export interface Config {
   /** Static mid (QRL/ETH integer milli); only used when the feed is off,
    *  and only for the ETH pair (token pairs never quote without a feed). */
   midPriceMilli: bigint;
-  /** "coingecko" tracks the live cross rate; "off" pins midPriceMilli. */
-  priceFeed: "coingecko" | "off";
+  /** "mexc" tracks MEXC (Biconomy, CoinGecko, CoinPaprika fallback);
+   *  "coingecko" starts at CoinGecko; "off" pins midPriceMilli. */
+  priceFeed: "mexc" | "coingecko" | "off";
   priceRefreshS: number;
   /** Minimum gap between CoinPaprika fallback attempts, at least 900 (budget
    *  is 20,000 calls a month; each attempt costs up to three). */
@@ -498,8 +499,12 @@ export function loadConfig(): Config {
     ethOrderWei,
     // Fallback for MM_PRICE_FEED=off (roughly the mid-2026 cross rate).
     midPriceMilli: envWei("MM_MID_PRICE_MILLI", 1_700_000n), // 1700 QRL/ETH
-    priceFeed:
-      env("MM_PRICE_FEED", "coingecko") === "off" ? "off" : "coingecko",
+    priceFeed: (() => {
+      const raw = env("MM_PRICE_FEED", "mexc");
+      if (raw === "off") return "off";
+      if (raw === "coingecko") return "coingecko";
+      return "mexc";
+    })(),
     priceRefreshS: envInt("MM_PRICE_REFRESH_S", 300),
     priceFallbackIntervalS,
     priceMaxAgeS: envInt("MM_PRICE_MAX_AGE_S", 1800),
