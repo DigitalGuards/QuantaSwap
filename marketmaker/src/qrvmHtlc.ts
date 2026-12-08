@@ -1,7 +1,27 @@
 // Bounded QRVM-512 ABI codec for the static HTLC surface. Ethereum keeps
 // its separate ethers codec. Each QRVM argument occupies one 64-byte word.
-import { id } from "ethers";
+import { keccak_512 } from "@noble/hashes/sha3.js";
+import { bytesToHex } from "@noble/hashes/utils.js";
 import { canonicalQip55QrlAddress, QRVM_ZERO_ADDRESS } from "./qip55.js";
+
+const textEncoder = new TextEncoder();
+
+/** The Keccak-512 hash of a canonical signature such as
+ *  `claim(bytes32,bytes32)`, as 0x and 128 hex digits. On QRL 2.0 a function
+ *  selector is its first 4 bytes and topic 0 of an event is all 64 bytes
+ *  (Hyperion 0.4.0 and the node since 6 Dec 2026). The Ethereum leg keeps
+ *  Keccak-256 through ethers and never calls this. */
+export const qrvmSignatureHash = (signature: string): string =>
+  `0x${bytesToHex(keccak_512(textEncoder.encode(signature)))}`;
+
+/** The 4-byte function selector of a canonical signature on the QRL leg. */
+export const qrvmSelector = (signature: string): string =>
+  qrvmSignatureHash(signature).slice(0, 10);
+
+/** Topic 0 of an event on the QRL leg: the whole 64-byte hash of its
+ *  canonical signature. */
+export const qrvmEventTopic = (signature: string): string =>
+  qrvmSignatureHash(signature);
 
 const METHODS = {
   lockNative: ["bytes32", "address", "uint256"],
@@ -61,7 +81,7 @@ export function encodeQrvmHtlc(
       throw new Error("QRVM HTLC uint256 out of range");
     return number.toString(16).padStart(128, "0");
   });
-  return id(`${method}(${types.join(",")})`).slice(0, 10) + words.join("");
+  return qrvmSelector(`${method}(${types.join(",")})`) + words.join("");
 }
 
 /** One or more 64-byte return words, each holding a uint256 in its low

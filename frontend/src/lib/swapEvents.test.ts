@@ -3,6 +3,7 @@
 // from genesis, a range over 5,000 blocks and a non-numeric bound.
 
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { encodeEventSignature } from "@theqrl/web3-qrl-abi";
 import { isArray, isRecord } from "@/utils/guards";
 import { PRELOCK_INITIATOR_TIMEOUT_S, QRL_LEG } from "../config";
 import {
@@ -29,6 +30,12 @@ const LOCK_BLOCK = 30_000;
 const TIMEOUT_S = T0 + LOCK_BLOCK * BLOCK_TIME_S + 7_200;
 const NOT_BEFORE_S = TIMEOUT_S - PRELOCK_INITIATOR_TIMEOUT_S;
 const topicOf = (name: string): string => htlcInterface.getEvent(name)?.topicHash ?? "";
+// The QRL leg's topic 0, from the official library: the whole Keccak-512 hash
+// of the event signature.
+const qrlTopicOf = (name: string): string => {
+  const fragment = htlcInterface.getEvent(name);
+  return fragment === null ? "" : encodeEventSignature(fragment.format("sighash"));
+};
 
 interface FakeLog {
   leg: "eth" | "qrl";
@@ -121,7 +128,7 @@ function stub(fake: Fake): void {
                 .filter((log) => log.leg === leg && log.block >= from && log.block <= to)
                 .map((log) => ({
                   topics: [
-                    leg === "qrl" ? qrvm64Topic(topicOf(log.kind)) : topicOf(log.kind),
+                    leg === "qrl" ? qrlTopicOf(log.kind) : topicOf(log.kind),
                     wanted,
                   ],
                   transactionHash: log.txHash,

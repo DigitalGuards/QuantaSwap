@@ -77,12 +77,21 @@ const assertOwnAccount = (h: LegSenderHandles, leg: LegKey, actual: string | nul
  *  the transaction confirms. Presentation only. */
 export type SentHashHandler = (hash: string) => void;
 
-const TX_HASH = /^0x[0-9a-fA-F]{64}$/;
+/** A transaction hash per leg: 32 bytes on Ethereum, 64 bytes (Keccak-512) on
+ *  QRL 2.0. */
+const TX_HASH: Readonly<Record<LegKey, RegExp>> = {
+  eth: /^0x[0-9a-fA-F]{64}$/,
+  qrl: /^0x[0-9a-fA-F]{128}$/,
+};
 
-/** Reports a hash only when it has the shape of one; wallets differ in what
- *  qrl_sendTransaction returns, and an unusable value shows no link. */
-const reportSent = (onSent: SentHashHandler | undefined, hash: unknown): void => {
-  if (onSent === undefined || typeof hash !== "string" || !TX_HASH.test(hash)) return;
+/** Reports a hash only when it has the shape of one on its leg; wallets differ
+ *  in what qrl_sendTransaction returns, and an unusable value shows no link. */
+const reportSent = (
+  leg: LegKey,
+  onSent: SentHashHandler | undefined,
+  hash: unknown,
+): void => {
+  if (onSent === undefined || typeof hash !== "string" || !TX_HASH[leg].test(hash)) return;
   try {
     onSent(hash);
   } catch {
@@ -175,7 +184,7 @@ export const makeLegSender =
       const signer = await h.browserProvider.getSigner();
       if (h.ownAccounts?.eth !== undefined) assertOwnAccount(h, "eth", await signer.getAddress());
       const tx = await signer.sendTransaction({ to: ethTo, data, value: valueWei });
-      reportSent(onSent, tx.hash);
+      reportSent("eth", onSent, tx.hash);
       await tx.wait();
     } else {
       if (!h.qrlAccount) throw new Error("QRL wallet not connected");
@@ -214,7 +223,7 @@ export const makeLegSender =
       }
       await assertQrlNetwork((method, params) => h.qrlRequest({ method, params }));
       assertLiveQrlAccount(h, h.qrlAccount);
-      reportSent(onSent, await h.qrlRequest({ method: "qrl_sendTransaction", params: [tx] }));
+      reportSent("qrl", onSent, await h.qrlRequest({ method: "qrl_sendTransaction", params: [tx] }));
     }
   };
 
@@ -352,7 +361,7 @@ export const makePreflightedClaimSender =
           gasLimit: settlementGasLimit(estimate),
         });
         broadcast = true;
-        reportSent(onSent, sent.hash);
+        reportSent("eth", onSent, sent.hash);
         await sent.wait();
       } catch (err) {
         throw claimSendFailure(
@@ -402,7 +411,7 @@ export const makePreflightedClaimSender =
     await assertQrlNetwork((method, params) => h.qrlRequest({ method, params }));
     await guard?.();
     try {
-      reportSent(onSent, await h.qrlRequest({ method: "qrl_sendTransaction", params: [sendTx] }));
+      reportSent("qrl", onSent, await h.qrlRequest({ method: "qrl_sendTransaction", params: [sendTx] }));
     } catch (err) {
       throw claimSendFailure(
         err,

@@ -136,10 +136,12 @@ function qrlUint(value: unknown): bigint {
   return quantity;
 }
 
-const txHashHex = (value: unknown): string => {
-  if (typeof value === "string" && /^0x[0-9a-fA-F]{64}$/.test(value))
+/** A QRL 2.0 transaction hash is 64 bytes (Keccak-512). The library may hand
+ *  it back as hex or as bytes. */
+export const txHashHex = (value: unknown): string => {
+  if (typeof value === "string" && /^0x[0-9a-fA-F]{128}$/.test(value))
     return value;
-  if (value instanceof Uint8Array && value.length === 32) {
+  if (value instanceof Uint8Array && value.length === 64) {
     return `0x${Buffer.from(value).toString("hex")}`;
   }
   throw new TypeError("QRL transaction response has a malformed hash");

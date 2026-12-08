@@ -3,6 +3,7 @@
 // send funds into reverts (best case) on contracts that can never change.
 
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { encodeEventSignature } from "@theqrl/web3-qrl-abi";
 import { Interface, id } from "ethers";
 import { QRL_LEG } from "../config";
 import {
@@ -136,12 +137,19 @@ describe("QRVM64 event topics", () => {
     expect(() => qrvm64Topic(`0x${"12".repeat(64)}`)).toThrow(/exactly 32 bytes/);
   });
 
-  it("matches QRL event signatures only in their exact 64-byte topic form", () => {
-    const signature = new Interface(HTLC_ABI).getEvent("Locked")?.topicHash;
-    expect(signature).toBeDefined();
-    expect(swapEventKindFromTopic("qrl", qrvm64Topic(signature as string))).toBe("locked");
-    expect(swapEventKindFromTopic("qrl", signature as string)).toBeUndefined();
-    expect(swapEventKindFromTopic("eth", signature as string)).toBe("locked");
+  it("matches QRL events only by the whole Keccak-512 hash of their signature", () => {
+    const fragment = new Interface(HTLC_ABI).getEvent("Locked");
+    if (fragment === null) throw new Error("Locked is missing from the ABI");
+    // The official library computes the QRL topic on its own, from the text.
+    const qrlTopic = encodeEventSignature(fragment.format("sighash"));
+    expect(qrlTopic).toMatch(/^0x[0-9a-f]{128}$/);
+    expect(swapEventKindFromTopic("qrl", qrlTopic)).toBe("locked");
+    // The form compilers before Hyperion 0.4.0 emitted, Keccak-256 in the
+    // high half of the word, names no event on the new network.
+    expect(swapEventKindFromTopic("qrl", qrvm64Topic(fragment.topicHash))).toBeUndefined();
+    expect(swapEventKindFromTopic("qrl", fragment.topicHash)).toBeUndefined();
+    expect(swapEventKindFromTopic("eth", fragment.topicHash)).toBe("locked");
+    expect(swapEventKindFromTopic("eth", qrlTopic)).toBeUndefined();
   });
 });
 

@@ -11,7 +11,9 @@ import {
   type ServerResponse,
 } from "node:http";
 import type { AddressInfo } from "node:net";
-import { Interface, id as keccakId } from "ethers";
+import { keccak_512 } from "@noble/hashes/sha3.js";
+import { bytesToHex } from "@noble/hashes/utils.js";
+import { Interface } from "ethers";
 import type { AssetSymbol } from "./assets.js";
 import type { LegSender, SendOptions } from "./chains.js";
 import {
@@ -406,11 +408,15 @@ export class FakeHtlcChain {
   }
 }
 
-/** Topic forms the clients build, mirrored so the fake compares like for like. */
+/** Topic forms the clients build, mirrored so the fake compares like for like:
+ *  Keccak-256 of the signature on Ethereum, the whole Keccak-512 hash of it on
+ *  QRL 2.0. */
 export function payoutCreditedTopicFor(leg: LegKey): string {
   const frag = htlcInterface.getEvent("PayoutCredited");
   if (frag === null) throw new Error("unknown event");
-  return leg === "qrl" ? `${frag.topicHash}${"0".repeat(64)}` : frag.topicHash;
+  return leg === "qrl"
+    ? keccak512Hex(frag.format("sighash"))
+    : frag.topicHash;
 }
 
 function addressTopicFor(leg: LegKey, address: string): string {
@@ -711,9 +717,15 @@ function safeParse(
   return null;
 }
 
-/** Keccak-256 selector, matching the QRVM codec in qrvmHtlc.ts. */
+/** Keccak-512 of a canonical signature, computed here apart from the codec in
+ *  qrvmHtlc.ts, so the fake chain checks the codec's selectors on its own. */
+function keccak512Hex(signature: string): string {
+  return `0x${bytesToHex(keccak_512(new TextEncoder().encode(signature)))}`;
+}
+
+/** QRL 2.0 selector: the first 4 bytes of the Keccak-512 hash. */
 function selectorOf(signature: string): string {
-  return keccakId(signature).slice(0, 10);
+  return keccak512Hex(signature).slice(0, 10);
 }
 
 /** A LegSender that applies calldata straight to a FakeHtlcChain, so a
@@ -764,7 +776,8 @@ export class FakeLegSender implements LegSender {
       this.chain.suppliedGasBuffer = false;
     }
     this.nativeBalance -= valueWei;
-    return `0x${randomBytes(32).toString("hex")}`;
+    // A QRL 2.0 transaction hash is 64 bytes, an Ethereum one 32.
+    return `0x${randomBytes(this.chain.leg === "qrl" ? 64 : 32).toString("hex")}`;
   }
 
   private applyQrvm(data: string, valueWei: bigint): void {

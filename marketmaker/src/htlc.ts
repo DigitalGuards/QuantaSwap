@@ -4,7 +4,12 @@ import { isRecord, isArray } from "./guards.js";
 // order book coordinates, the chain decides.
 
 import { Interface } from "ethers";
-import { decodeQrvmSwap, decodeQrvmUints, encodeQrvmHtlc } from "./qrvmHtlc.js";
+import {
+  decodeQrvmSwap,
+  decodeQrvmUints,
+  encodeQrvmHtlc,
+  qrvmEventTopic,
+} from "./qrvmHtlc.js";
 import { protocolV2Config } from "./protocol-v2-config.js";
 import {
   QIP55_QRVM_ABI_ERROR,
@@ -514,16 +519,24 @@ function addressTopic(ns: LegKey, address: string): string {
     : `0x${hex.padStart(64, "0")}`;
 }
 
-/** QRVM-512 log topics are 64-byte words: a 32-byte value sits in the high
- *  half followed by 32 zero bytes. Mirrors the browser's qrvm64Topic. */
+/** QRVM-512 log topics are 64-byte words: an indexed 32-byte value, such as
+ *  the hashlock, sits in the high half followed by 32 zero bytes. Mirrors the
+ *  browser's qrvm64Topic. */
 const qrvm64Topic = (word: string): string =>
   `${word.toLowerCase()}${"0".repeat(64)}`;
 
-const PAYOUT_CREDITED_TOPIC = (() => {
+const PAYOUT_CREDITED = (() => {
   const frag = iface.getEvent("PayoutCredited");
   if (frag === null) throw new Error("unknown HTLC event PayoutCredited");
-  return frag.topicHash;
+  return frag;
 })();
+
+/** Topic 0 of PayoutCredited: Keccak-256 of the signature on Ethereum, the
+ *  whole 64-byte Keccak-512 hash of the same signature on QRL 2.0. */
+const PAYOUT_CREDITED_TOPIC = PAYOUT_CREDITED.topicHash;
+const QRL_PAYOUT_CREDITED_TOPIC = qrvmEventTopic(
+  PAYOUT_CREDITED.format("sighash"),
+);
 
 /**
  * The amount `PayoutCredited` recorded for this exact swap, token and
@@ -543,7 +556,7 @@ export function creditFilterTopics(
   hashlock: string,
 ): [string, string, string, string] {
   return [
-    ns === "qrl" ? qrvm64Topic(PAYOUT_CREDITED_TOPIC) : PAYOUT_CREDITED_TOPIC,
+    ns === "qrl" ? QRL_PAYOUT_CREDITED_TOPIC : PAYOUT_CREDITED_TOPIC,
     addressTopic(ns, token),
     addressTopic(ns, account),
     ns === "qrl" ? qrvm64Topic(hashlock) : hashlock.toLowerCase(),

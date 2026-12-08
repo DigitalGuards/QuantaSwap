@@ -10,6 +10,7 @@ import {
 // writes are encoded here and signed by the user's wallets.
 
 import { Interface } from "ethers";
+import type { EventFragment } from "ethers";
 import {
   ETH_LEG,
   ETH_LOGS_RPC,
@@ -25,7 +26,7 @@ import {
   isQrlAddress,
   qToHex,
 } from "./qrlAddress";
-import { decodeQrvmSwap, decodeQrvmUints, encodeQrvmHtlc } from "./qrvmHtlc";
+import { decodeQrvmSwap, decodeQrvmUints, encodeQrvmHtlc, qrvmEventTopic } from "./qrvmHtlc";
 import { assertQrlNetwork } from "./qrlNetwork";
 import { assertQip55ReadReady, QRVM_ZERO_ADDRESS } from "./qip55";
 
@@ -334,11 +335,19 @@ export interface SwapEvent {
   blockNumber?: number;
 }
 
-function eventTopic(name: string): string {
+function htlcEvent(name: string): EventFragment {
   const frag = htlcInterface.getEvent(name);
   if (frag === null) throw new Error(`unknown HTLC event ${name}`);
-  return frag.topicHash;
+  return frag;
 }
+
+/** Topic 0 of an HTLC event on Ethereum: the Keccak-256 hash of its signature. */
+const eventTopic = (name: string): string => htlcEvent(name).topicHash;
+
+/** Topic 0 of an HTLC event on the QRL leg: the whole 64-byte Keccak-512 hash
+ *  of the same canonical signature. */
+export const qrlEventTopic = (name: string): string =>
+  qrvmEventTopic(htlcEvent(name).format("sighash"));
 
 const TOPIC_KIND: ReadonlyMap<string, SwapEventKind> = new Map([
   [eventTopic("Locked"), "locked"],
@@ -347,8 +356,8 @@ const TOPIC_KIND: ReadonlyMap<string, SwapEventKind> = new Map([
   [eventTopic("Refunded"), "refunded"],
 ]);
 
-/** QRVM64 log topics are 64-byte ABI words. A bytes32 signature or
- * indexed hash occupies the high half, followed by 32 zero bytes. */
+/** QRVM64 log topics are 64-byte ABI words. An indexed bytes32 value, such as
+ *  the hashlock, occupies the high half, followed by 32 zero bytes. */
 export function qrvm64Topic(word: string): string {
   if (!/^0x[0-9a-fA-F]{64}$/.test(word)) {
     throw new Error("QRVM64 topic source must be exactly 32 bytes");
@@ -357,10 +366,10 @@ export function qrvm64Topic(word: string): string {
 }
 
 const QRL_TOPIC_KIND: ReadonlyMap<string, SwapEventKind> = new Map([
-  [qrvm64Topic(eventTopic("Locked")), "locked"],
-  [qrvm64Topic(eventTopic("Assigned")), "assigned"],
-  [qrvm64Topic(eventTopic("Claimed")), "claimed"],
-  [qrvm64Topic(eventTopic("Refunded")), "refunded"],
+  [qrlEventTopic("Locked"), "locked"],
+  [qrlEventTopic("Assigned"), "assigned"],
+  [qrlEventTopic("Claimed"), "claimed"],
+  [qrlEventTopic("Refunded"), "refunded"],
 ]);
 
 export function swapEventKindFromTopic(leg: LegKey, topic: string): SwapEventKind | undefined {
@@ -374,20 +383,18 @@ function addressTopic(leg: LegKey, address: string): string {
   return leg === "qrl" ? `0x${hex.padStart(128, "0")}` : `0x${hex.padStart(64, "0")}`;
 }
 
-const PAYOUT_CREDITED_TOPIC = (() => {
-  const frag = htlcInterface.getEvent("PayoutCredited");
-  if (frag === null) throw new Error("unknown HTLC event PayoutCredited");
-  return frag.topicHash;
-})();
+const PAYOUT_CREDITED_TOPIC = eventTopic("PayoutCredited");
+const QRL_PAYOUT_CREDITED_TOPIC = qrlEventTopic("PayoutCredited");
 
 /**
  * The four pinned topics of a `PayoutCredited` filter for one swap, token and
  * account. Exported because the widths are the whole correctness question:
- * on QRVM-512 every topic is a 64-byte word, so a 32-byte value sits in the
- * high half and an address fills the word, while on Ethereum a topic is 32
- * bytes and an address is left-padded into it. A topic built the wrong way
- * matches nothing, and a filter that matches nothing reads as a payout that
- * was delivered.
+ * on QRVM-512 every topic is a 64-byte word, so topic 0 is the whole
+ * Keccak-512 hash of the signature, a 32-byte value sits in the high half and
+ * an address fills the word, while on Ethereum a topic is 32 bytes, topic 0 is
+ * the Keccak-256 hash and an address is left-padded into it. A topic built the
+ * wrong way matches nothing, and a filter that matches nothing reads as a
+ * payout that was delivered.
  */
 export function creditFilterTopics(
   leg: LegKey,
@@ -396,7 +403,7 @@ export function creditFilterTopics(
   hashlock: string,
 ): [string, string, string, string] {
   return [
-    leg === "qrl" ? qrvm64Topic(PAYOUT_CREDITED_TOPIC) : PAYOUT_CREDITED_TOPIC,
+    leg === "qrl" ? QRL_PAYOUT_CREDITED_TOPIC : PAYOUT_CREDITED_TOPIC,
     addressTopic(leg, token),
     addressTopic(leg, account),
     leg === "qrl" ? qrvm64Topic(hashlock) : hashlock.toLowerCase(),
