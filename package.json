@@ -22,7 +22,7 @@
     "deploy:test-stable": "node scripts/deploy-test-stable.js"
   },
   "dependencies": {
-    "@theqrl/web3": "2.0.0",
+    "@theqrl/web3": "6.0.0",
     "dotenv": "^16.4.5",
     "ethers": "^6.13.4"
   }
