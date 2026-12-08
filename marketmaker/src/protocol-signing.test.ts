@@ -423,9 +423,10 @@ describe("headless protocol signing", () => {
       ),
       true,
     );
+    // Bound to the deployment profile as well, like the fill digest above.
     assert.equal(
       computeCancelDigest(cancel, order.auth, cancelAuth),
-      "0x772f78339e67b6ff6c833f3be97bbafad2d640be495f9115638da307d8a8c146",
+      "0x7e0dbe697dc2480764474382fb4795f75644c90169d052e26abac110f3dfe721",
     );
     assert.throws(
       () =>

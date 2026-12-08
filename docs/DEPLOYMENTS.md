@@ -36,9 +36,10 @@ HTLC_CONTRACT=HTLCv3 QRL_RPC_URL=<rpc> node scripts/smoke-qrl.js <deployed Q add
 node scripts/set-qrl-htlc.mjs --check
 ```
 
-The market maker's tests pin one fill digest that is bound to the profile, outside the shared
-vectors (`marketmaker/src/protocol-signing.test.ts`). Update it in the same commit as the
-address, to the value its failing assertion prints after `npm test` in `marketmaker`.
+The market maker's tests pin a fill digest and a cancel digest that are bound to the profile,
+outside the shared vectors (`marketmaker/src/protocol-signing.test.ts`). Update both in the same
+commit as the address, to the values the failing assertions print after `npm test` in
+`marketmaker`. The first failing assertion stops the test, so run it again after the first fix.
 
 ## HTLCv3, deployed 2026-09-27, current
 
