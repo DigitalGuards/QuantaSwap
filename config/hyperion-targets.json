@@ -19,7 +19,7 @@
       "addressBytes": 64,
       "compilerEnv": "QRL_HYPC_BIN",
       "defaultCompiler": "../hyperion/build/hypc/hypc",
-      "compilerVersion": "0.2.0-develop.2026.8.27+commit.6f862206.mod",
+      "compilerVersion": "0.4.0+commit.52ac0409",
       "qrvmVersion": "zond",
       "viaIR": true,
       "optimizer": {
