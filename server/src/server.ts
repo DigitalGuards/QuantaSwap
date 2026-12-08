@@ -42,6 +42,7 @@ import {
 } from "./admission.js";
 import { ApiError, OrderStore, OrderStorePersistenceError } from "./store.js";
 import { verifyOrderV1 } from "./order-signing.js";
+import { SpotPriceCache } from "./prices.js";
 import { QuoteTable, RequestTable } from "./quotes.js";
 import { BoundedSseWriter } from "./stream.js";
 
@@ -96,6 +97,7 @@ const federationResponseCache = new FederationResponseCache({
   ttlMs: 5_000,
 });
 const serializedFederationPages = new WeakMap<FederationPage, string>();
+const spotPriceCache = new SpotPriceCache();
 
 function windowFor(ip: string): {
   windowStart: number;
@@ -881,6 +883,7 @@ function corsMode(method: string, path: string): CorsMode {
   return method === "GET" &&
     (path === "/api/health" ||
       path === "/api/status" ||
+      path === "/api/prices" ||
       path === "/api/orders" ||
       path === "/api/quotes" ||
       path === "/api/orders/stream" ||
@@ -1007,6 +1010,11 @@ async function dispatch(
       },
       federation: peerSync.status(),
     });
+    return;
+  }
+  if (method === "GET" && path === "/api/prices") {
+    const prices = await spotPriceCache.get();
+    sendJson(res, 200, prices);
     return;
   }
   if (method === "GET" && path === "/api/federation/v2/events") {
