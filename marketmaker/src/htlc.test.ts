@@ -357,18 +357,26 @@ describe(
 );
 
 describe("PayoutCredited filter widths", { concurrency: false }, () => {
-  // Pinned against a real HTLCv3 log on the private QRL v3 devnet, tx
-  // 0x3791b66310c199f9807e12b5c8a0794e57b3df4f4e87dae95305d1e86dcab6a3. Every
-  // QRVM-512 topic is a 64-byte word: a 32-byte value sits in the high half,
-  // an address fills the word. A topic built the Ethereum way matches nothing,
-  // and a filter that matches nothing reads as a delivered payout.
+  // Pinned against a real log of HTLCv3, compiled with Hyperion 0.4.0, on a
+  // local copy of the QRL 2.0 test network with 512-bit hashes, tx
+  // 0xc90f65b1de2069c76e16585546b5bb946ef56f11fd40c025143d8cd66b4c9db6
+  //   8c6c6f561a83caa983c991d49aed7a1921410c35c61fb36a4b0e7c4e670ea315.
+  // Topic 0 is all 64 bytes of the Keccak-512 hash of the signature, and
+  // every other QRVM-512 topic is a 64-byte word too: a 32-byte value sits in
+  // the high half, an address fills the word. A topic built the Ethereum way
+  // matches nothing, and a filter that matches nothing reads as a delivered
+  // payout.
   const accountHex =
-    "64f616d40a895750df633414e9dafad5426444fcd5acec79e01640a1278648c8" +
-    "b949633f721a2503dc54c51026f3ea08e5123faa5b2e458d412c3dc822af900f";
+    "af7af7bcfcade98ddc926f5643655cbdd9431b82d11ed4804a5a117395b19b1b" +
+    "6199fb1f2db51a2fa0d5eba8902bafb23ca170e6452b8a163e2734b870115c5a";
   const hashlock =
-    "0xcf36ed676a65c67d7a9cb2bdb006cdf1fc116bb305ca283f538256ba4ca3e1b9";
+    "0x05d1016f0bf3c169087f7f36d93a27112ea021ac1f346a6438d390a5e7198dab";
+  const observedTopic0 =
+    "0x4ea20c11f1a9e4245163bd12b10b3ed740889486d1af8b28bb058d294d324521" +
+    "9e3af320a10afa0a72a5c34006d82204d1dbe5312eaa985d585729cbdec506b0";
+  const observedData = `0x${"0".repeat(115)}27ca57357c000`;
 
-  it("matches the topics of a real devnet log", () => {
+  it("matches the topics of a real log", () => {
     const topics = creditFilterTopics(
       "qrl",
       QRL_NATIVE_TOKEN,
@@ -376,12 +384,16 @@ describe("PayoutCredited filter widths", { concurrency: false }, () => {
       hashlock,
     );
     assert.deepEqual(topics, [
-      `0xf2697db9906dec024a78bb07c851ec99b2ff405724ae7ed468537578f6030109${"0".repeat(64)}`,
+      observedTopic0,
       `0x${"0".repeat(128)}`,
       `0x${accountHex}`,
       `0x${hashlock.slice(2)}${"0".repeat(64)}`,
     ]);
     for (const topic of topics) assert.equal(topic.length, 2 + 128);
+    assert.equal(
+      decodeCreditedAmount("qrl", observedData),
+      700_000_000_000_000n,
+    );
   });
 
   it("uses Ethereum widths on the Ethereum leg", () => {

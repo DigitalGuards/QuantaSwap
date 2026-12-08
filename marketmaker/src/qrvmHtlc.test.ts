@@ -1,7 +1,12 @@
 import { strict as assert } from "node:assert";
 import { describe, it } from "node:test";
 import { Web3 } from "@theqrl/web3";
-import { encodeQrvmHtlc, decodeQrvmSwap } from "./qrvmHtlc.js";
+import {
+  encodeQrvmHtlc,
+  decodeQrvmSwap,
+  qrvmEventTopic,
+  qrvmSelector,
+} from "./qrvmHtlc.js";
 import { assertQrlRuntime } from "./htlc.js";
 import { protocolV2Config } from "./protocol-v2-config.js";
 
@@ -64,6 +69,39 @@ describe("market-maker QRVM codec", () => {
     assert.throws(() => decodeQrvmSwap(raw.slice(0, -2)));
     assert.throws(() => decodeQrvmSwap(raw + "00"));
     assert.throws(() => decodeQrvmSwap(raw.slice(0, -1) + "1"));
+  });
+});
+
+describe("market-maker QRVM selectors", () => {
+  it("uses the selectors Hyperion 0.4.0 compiled into HTLCv3", () => {
+    // methodIdentifiers of the qualified QRL artifact: the first 4 bytes of
+    // the Keccak-512 hash of each signature.
+    const compiled = [
+      ["lockNative", [h, a, "123"], "52b5fbe3"],
+      ["lockNativeOpen", [h, "123"], "4b008293"],
+      ["assign", [h, a], "4bd306d6"],
+      ["claim", [h, h], "c5816094"],
+      ["refund", [h], "308c2952"],
+      ["release", [h], "b0219f37"],
+      ["getSwap", [h], "48b27f81"],
+      ["creditOf", [a, a], "65e0cfbe"],
+      ["outstandingCredit", [a], "946ad67c"],
+      ["deliveryGasPolicy", [], "f150fe40"],
+    ] as const;
+    for (const [method, values, selector] of compiled) {
+      assert.equal(
+        encodeQrvmHtlc(method, values).slice(0, 10),
+        `0x${selector}`,
+        method,
+      );
+    }
+    assert.equal(qrvmSelector("claim(bytes32,bytes32)"), "0xc5816094");
+    assert.equal(
+      qrvmEventTopic("PayoutCredited(address,address,bytes32,uint256)"),
+      web3.qrl.abi.encodeEventSignature(
+        "PayoutCredited(address,address,bytes32,uint256)",
+      ),
+    );
   });
 });
 

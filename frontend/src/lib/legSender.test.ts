@@ -193,7 +193,7 @@ describe("secret-bearing claim preflight", () => {
           if (method === "qrl_chainId") return QRL_LEG.chainIdHex;
           if (method === "qrl_getBlockByNumber")
             return { number: "0x0", hash: QRL_LEG.genesisHash };
-          if (method === "qrl_sendTransaction") return `0x${"12".repeat(32)}`;
+          if (method === "qrl_sendTransaction") return `0x${"12".repeat(64)}`;
           throw new Error("Unexpected wallet request");
         },
       );
@@ -423,7 +423,7 @@ describe("qualified QRL sends", () => {
       const qrlRequest = vi.fn(async ({ method }: { method: string }): Promise<unknown> => {
         if (method === "qrl_chainId") return providerChain;
         if (method === "qrl_getBlockByNumber") return { number: "0x0", hash: QRL_LEG.genesisHash };
-        if (method === "qrl_sendTransaction") return `0x${"12".repeat(32)}`;
+        if (method === "qrl_sendTransaction") return `0x${"12".repeat(64)}`;
         throw new Error("Unexpected wallet request");
       });
       const fetchMock = vi.fn(async (_url: unknown, init: RequestInit) => {
@@ -473,12 +473,12 @@ describe("own lock and assign sender with the swap's own account", () => {
   const OTHER_ETH = "0x2222222222222222222222222222222222222222";
   const OTHER_QRL = `Q${"3".repeat(128)}`;
 
-  const qrlHandles = (own: string) => {
+  const qrlHandles = (own: string, sentHash = `0x${"12".repeat(64)}`) => {
     const qrlRequest = vi.fn(({ method }: { method: string }): Promise<unknown> => {
       if (method === "qrl_chainId") return Promise.resolve(QRL_LEG.chainIdHex);
       if (method === "qrl_getBlockByNumber")
         return Promise.resolve({ number: "0x0", hash: QRL_LEG.genesisHash });
-      if (method === "qrl_sendTransaction") return Promise.resolve(`0x${"12".repeat(32)}`);
+      if (method === "qrl_sendTransaction") return Promise.resolve(sentHash);
       return Promise.reject(new Error("Unexpected wallet request"));
     });
     const handles: LegSenderHandles = {
@@ -523,6 +523,30 @@ describe("own lock and assign sender with the swap's own account", () => {
     expect(qrlRequest).toHaveBeenCalledWith(
       expect.objectContaining({ method: "qrl_sendTransaction" }),
     );
+  });
+
+  it("reports a sent QRL hash at the 64-byte width of QRL 2.0 only", async () => {
+    vi.stubGlobal("fetch", settlementFetch());
+    const qrlHash = `0x${"ab".repeat(64)}`;
+    const onSent = vi.fn();
+    await makeLegSender(qrlHandles(QRL_ACCOUNT, qrlHash).handles)(
+      "qrl",
+      DATA,
+      1n,
+      undefined,
+      onSent,
+    );
+    expect(onSent).toHaveBeenCalledWith(qrlHash);
+    // A 32-byte answer is no QRL 2.0 transaction hash and shows no link.
+    const short = vi.fn();
+    await makeLegSender(qrlHandles(QRL_ACCOUNT, `0x${"ab".repeat(32)}`).handles)(
+      "qrl",
+      DATA,
+      1n,
+      undefined,
+      short,
+    );
+    expect(short).not.toHaveBeenCalled();
   });
 
   it("refuses an Ethereum send from another signer before it sends", async () => {
@@ -625,7 +649,7 @@ describe("zero-balance claim preflight", () => {
       if (method === "qrl_chainId") return Promise.resolve(QRL_LEG.chainIdHex);
       if (method === "qrl_getBlockByNumber")
         return Promise.resolve({ number: "0x0", hash: QRL_LEG.genesisHash });
-      if (method === "qrl_sendTransaction") return Promise.resolve(`0x${"ab".repeat(32)}`);
+      if (method === "qrl_sendTransaction") return Promise.resolve(`0x${"ab".repeat(64)}`);
       return Promise.reject(new Error("Unexpected wallet request"));
     });
 

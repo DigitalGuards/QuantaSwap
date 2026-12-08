@@ -1,12 +1,15 @@
 const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
 const test = require("node:test");
 const { InvalidSeedError, Web3 } = require("@theqrl/web3");
-const { normalizeQrlHexseed } = require("./qrl-seed");
+const { normalizeQrlHexseed, readQrlHexseed, withoutSeedFileArgs } = require("./qrl-seed");
 
-// @theqrl/web3 2.0.0 parses a seed only with a lowercase 0x prefix and throws
-// InvalidSeedError on the bare hex and on 0X, both of which 1.0.3 signed with.
-// The deploy, smoke and measurement scripts read QRL_HEXSEED or a seed file
-// as the operator wrote it, so they settle the spelling first.
+// @theqrl/web3 since 2.0.0 (6.0.0 here) parses a seed only with a lowercase 0x
+// prefix and throws InvalidSeedError on the bare hex and on 0X, both of which
+// 1.0.3 signed with. The deploy, smoke and measurement scripts read a seed
+// file as the operator wrote it, so they settle the spelling first.
 const body = `010000${"c3".repeat(48)}`;
 const canonical = `0x${body}`;
 
@@ -35,4 +38,31 @@ test("leaves any other value for web3 to refuse", () => {
   ]) {
     assert.equal(normalizeQrlHexseed(value), value);
   }
+});
+
+function seedFile(t, text) {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "quantaswap-seed-"));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const file = path.join(directory, "operator.seed");
+  fs.writeFileSync(file, text, { mode: 0o600 });
+  return file;
+}
+
+test("reads the seed from the file the flag or the environment names", (t) => {
+  const file = seedFile(t, `${body}\n`);
+  assert.equal(readQrlHexseed(["--seed-file", file], {}), canonical);
+  assert.equal(readQrlHexseed([], { QRL_HEXSEED_FILE: file }), canonical);
+  assert.deepEqual(withoutSeedFileArgs(["Qabc", "--seed-file", file, "--x"]), ["Qabc", "--x"]);
+});
+
+test("refuses a seed in the environment, two sources, no source and other contents", (t) => {
+  const file = seedFile(t, "test-only-unused-seed");
+  assert.throws(() => readQrlHexseed([], { QRL_HEXSEED: canonical }), /QRL_HEXSEED is no longer read/);
+  assert.throws(
+    () => readQrlHexseed(["--seed-file", file], { QRL_HEXSEED_FILE: file }),
+    /name the seed file once/
+  );
+  assert.throws(() => readQrlHexseed([], {}), /a seed file is required/);
+  assert.throws(() => readQrlHexseed(["--seed-file"], {}), /needs a path/);
+  assert.throws(() => readQrlHexseed([], { QRL_HEXSEED_FILE: file }), /51-byte QRL extended seed/);
 });

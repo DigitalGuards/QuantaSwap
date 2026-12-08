@@ -1,6 +1,13 @@
 import { describe, expect, it } from "vitest";
-import { encodeFunctionCall, encodeParameters } from "@theqrl/web3-qrl-abi";
-import { decodeQrvmSwap, decodeQrvmUints, encodeQrvmHtlc, type QrvmHtlcMethod } from "./qrvmHtlc";
+import { encodeEventSignature, encodeFunctionCall, encodeParameters } from "@theqrl/web3-qrl-abi";
+import {
+  decodeQrvmSwap,
+  decodeQrvmUints,
+  encodeQrvmHtlc,
+  qrvmEventTopic,
+  qrvmSelector,
+  type QrvmHtlcMethod,
+} from "./qrvmHtlc";
 import { QRVM_ZERO_ADDRESS } from "./qip55";
 
 const hash = `0x${"12".repeat(32)}`;
@@ -35,6 +42,36 @@ describe("bounded QRVM HTLC codec", () => {
       values.map(String),
     );
     expect(encodeQrvmHtlc(method, values).toLowerCase()).toBe(reference.toLowerCase());
+  });
+
+  it("uses the selectors Hyperion 0.4.0 compiled into HTLCv3", () => {
+    // methodIdentifiers of the qualified QRL artifact: the first 4 bytes of the
+    // Keccak-512 hash of each signature. A codec on Keccak-256 calls none of them.
+    const compiled: Record<QrvmHtlcMethod, string> = {
+      lockNative: "52b5fbe3",
+      lockNativeOpen: "4b008293",
+      assign: "4bd306d6",
+      claim: "c5816094",
+      refund: "308c2952",
+      release: "b0219f37",
+      getSwap: "48b27f81",
+      withdraw: "bdb7cb75",
+      withdrawAll: "a886def7",
+      pushCredit: "0a267e1c",
+      creditOf: "65e0cfbe",
+      outstandingCredit: "946ad67c",
+      deliveryGasPolicy: "f150fe40",
+    };
+    for (const [method, , values] of cases) {
+      expect(encodeQrvmHtlc(method, values).slice(0, 10)).toBe(`0x${compiled[method]}`);
+    }
+    expect(qrvmSelector("claim(bytes32,bytes32)")).toBe("0xc5816094");
+  });
+
+  it("derives QRL event topics as the whole Keccak-512 hash of the signature", () => {
+    const signature = "PayoutCredited(address,address,bytes32,uint256)";
+    expect(qrvmEventTopic(signature)).toBe(encodeEventSignature(signature));
+    expect(qrvmEventTopic(signature)).toMatch(/^0x[0-9a-f]{128}$/);
   });
 
   it("keeps all 64 address bytes significant", () => {

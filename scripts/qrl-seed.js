@@ -7,9 +7,9 @@ const fs = require("node:fs");
 const QRL_HEXSEED_SPELLING = /^(?:0[xX])?([0-9a-fA-F]{102})$/;
 
 /**
- * Spell a QRL extended seed the one way @theqrl/web3 2.0.0 parses it: with a
- * lowercase 0x prefix. 2.0.0 throws InvalidSeedError on the bare hex and on
- * 0X, both of which 1.0.3 signed with. Surrounding whitespace is dropped and
+ * Spell a QRL extended seed the one way @theqrl/web3 since 2.0.0 parses it:
+ * with a lowercase 0x prefix. It throws InvalidSeedError on the bare hex and
+ * on 0X, both of which 1.0.3 signed with. Surrounding whitespace is dropped and
  * the hex digits keep their case. Any other value comes back unchanged, so
  * web3 refuses it as it did before. The value never enters a message here.
  */
@@ -39,7 +39,7 @@ function readQrlHexseed(argv = process.argv.slice(2), env = process.env) {
   }
   const fromEnv = env.QRL_HEXSEED_FILE || undefined;
   if (fromArg && fromEnv) {
-    throw new Error("name the seed file once: --seed-file or QRL_HEXSEED_FILE, not both");
+    throw new Error("name the seed file once, with --seed-file or with QRL_HEXSEED_FILE");
   }
   const file = fromArg ?? fromEnv;
   if (!file) throw new Error("a seed file is required: --seed-file <path> or QRL_HEXSEED_FILE=<path>");
