@@ -142,6 +142,7 @@ export function SwapPage({ eth, qrl, swap, setSwap }: Props) {
                   setSwap(taken);
                 }}
                 onPrefill={setPrefill}
+                spotPrices={spotPrices}
               />
               <NetworkPanel />
             </div>
