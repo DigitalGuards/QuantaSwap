@@ -127,16 +127,6 @@
       "count": 1
     },
     {
-      "file": "src/lib/htlc.test.ts",
-      "rule": "@typescript-eslint/consistent-type-assertions",
-      "count": 3
-    },
-    {
-      "file": "src/lib/htlc.test.ts",
-      "rule": "@typescript-eslint/non-nullable-type-assertion-style",
-      "count": 3
-    },
-    {
       "file": "src/lib/htlc.v3.test.ts",
       "rule": "@typescript-eslint/consistent-type-assertions",
       "count": 3

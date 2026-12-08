@@ -127,10 +127,7 @@ function stub(fake: Fake): void {
               fake.logs
                 .filter((log) => log.leg === leg && log.block >= from && log.block <= to)
                 .map((log) => ({
-                  topics: [
-                    leg === "qrl" ? qrlTopicOf(log.kind) : topicOf(log.kind),
-                    wanted,
-                  ],
+                  topics: [leg === "qrl" ? qrlTopicOf(log.kind) : topicOf(log.kind), wanted],
                   transactionHash: log.txHash,
                 })),
             ),

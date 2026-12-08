@@ -86,11 +86,7 @@ const TX_HASH: Readonly<Record<LegKey, RegExp>> = {
 
 /** Reports a hash only when it has the shape of one on its leg; wallets differ
  *  in what qrl_sendTransaction returns, and an unusable value shows no link. */
-const reportSent = (
-  leg: LegKey,
-  onSent: SentHashHandler | undefined,
-  hash: unknown,
-): void => {
+const reportSent = (leg: LegKey, onSent: SentHashHandler | undefined, hash: unknown): void => {
   if (onSent === undefined || typeof hash !== "string" || !TX_HASH[leg].test(hash)) return;
   try {
     onSent(hash);
@@ -223,7 +219,11 @@ export const makeLegSender =
       }
       await assertQrlNetwork((method, params) => h.qrlRequest({ method, params }));
       assertLiveQrlAccount(h, h.qrlAccount);
-      reportSent("qrl", onSent, await h.qrlRequest({ method: "qrl_sendTransaction", params: [tx] }));
+      reportSent(
+        "qrl",
+        onSent,
+        await h.qrlRequest({ method: "qrl_sendTransaction", params: [tx] }),
+      );
     }
   };
 
@@ -411,7 +411,11 @@ export const makePreflightedClaimSender =
     await assertQrlNetwork((method, params) => h.qrlRequest({ method, params }));
     await guard?.();
     try {
-      reportSent("qrl", onSent, await h.qrlRequest({ method: "qrl_sendTransaction", params: [sendTx] }));
+      reportSent(
+        "qrl",
+        onSent,
+        await h.qrlRequest({ method: "qrl_sendTransaction", params: [sendTx] }),
+      );
     } catch (err) {
       throw claimSendFailure(
         err,
