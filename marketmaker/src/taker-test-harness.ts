@@ -414,9 +414,7 @@ export class FakeHtlcChain {
 export function payoutCreditedTopicFor(leg: LegKey): string {
   const frag = htlcInterface.getEvent("PayoutCredited");
   if (frag === null) throw new Error("unknown event");
-  return leg === "qrl"
-    ? keccak512Hex(frag.format("sighash"))
-    : frag.topicHash;
+  return leg === "qrl" ? keccak512Hex(frag.format("sighash")) : frag.topicHash;
 }
 
 function addressTopicFor(leg: LegKey, address: string): string {
