@@ -70,7 +70,10 @@ export function makeDeploymentIdentity(
   config: DeploymentConfig,
 ): DeploymentIdentity {
   const genesis = config.qrlGenesisHash ?? protocolV2Config.qrlGenesisHash;
-  if (!/^0x[0-9a-f]{64}$/.test(genesis))
+  // A QRL 2.0 block hash is 64 bytes. A state file written on the network
+  // before it carries a 32-byte one: it still parses, so it is refused as
+  // another deployment, by its fingerprint.
+  if (!/^0x(?:[0-9a-f]{64}|[0-9a-f]{128})$/.test(genesis))
     throw new Error("QRL genesis hash must be canonical");
   const normalized = {
     ethChainId: canonicalChainId(config.ethChainId, "ETH chain ID"),

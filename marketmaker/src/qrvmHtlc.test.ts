@@ -78,12 +78,16 @@ describe("market-maker v3 network identity", () => {
         return new Response(
           JSON.stringify({
             result:
-              request.method === "qrl_chainId" ? "0x301825" : { hash: genesis },
+              request.method === "qrl_chainId" ? "0x301826" : { hash: genesis },
           }),
         );
       };
       await assertQrlRuntime(leg);
-      genesis = `0x${"0".repeat(64)}`;
+      // Block 0 of the network before, a 32-byte hash.
+      genesis =
+        "0xd15407991193e6c23b733dc6bf9c628deaff8f9b6e252aa0d60030952b3e3ea4";
+      await assert.rejects(assertQrlRuntime(leg), /chain or genesis mismatch/);
+      genesis = `0x${"0".repeat(128)}`;
       await assert.rejects(assertQrlRuntime(leg), /chain or genesis mismatch/);
     } finally {
       globalThis.fetch = original;

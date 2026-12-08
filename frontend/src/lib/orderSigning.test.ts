@@ -207,8 +207,9 @@ describe("OrderV1 wallet signing", () => {
     );
     expect(payload.domain).toMatchObject({
       version: "2",
-      qrlChainId: "3151909",
-      qrlGenesisHash: "0xd15407991193e6c23b733dc6bf9c628deaff8f9b6e252aa0d60030952b3e3ea4",
+      qrlChainId: "3151910",
+      qrlGenesisHash:
+        "0xf0866f8b77f56b0cc5e179300fd361a97e066df706f131a57dbb062f6f8a05ad3ccb7c4b3373565e75a8e5efff0d7d3fe06c6f3484058945d885e18b71089d10",
     });
     expect(new TextDecoder().decode(protocolMessageBytes(payload))).toMatch(
       /^QuantaSwap Protocol V2\u0000\["2","OrderV2"/,
@@ -857,7 +858,7 @@ describe("federated order authorization", () => {
       issuedAt: String(NOW + 1),
       expiresAt: String(NOW + 121),
       ethChainId: "11155111",
-      qrlChainId: "3151909",
+      qrlChainId: "3151910",
     });
 
     const signedFill = signedFillFixture(order, signedIntent);
