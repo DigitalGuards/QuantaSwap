@@ -72,8 +72,8 @@ describe("market-maker QRVM codec", () => {
   });
 });
 
-describe("market-maker QRVM selectors", () => {
-  it("uses the selectors Hyperion 0.4.0 compiled into HTLCv3", () => {
+void describe("market-maker QRVM selectors", () => {
+  void it("uses the selectors Hyperion 0.4.0 compiled into HTLCv3", () => {
     // methodIdentifiers of the qualified QRL artifact: the first 4 bytes of
     // the Keccak-512 hash of each signature.
     const compiled = [
