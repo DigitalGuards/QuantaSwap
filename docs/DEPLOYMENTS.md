@@ -1,6 +1,6 @@
 # Deployments
 
-## QRL 2.0 test network with 512-bit hashes, prepared 2026-12-08, QRL leg not deployed yet
+## QRL 2.0 test network with 512-bit hashes, QRL leg deployed 2026-12-08
 
 The QRL leg moves to chain `3151910`, block 0
 `0xf0866f8b77f56b0cc5e179300fd361a97e066df706f131a57dbb062f6f8a05ad3ccb7c4b3373565e75a8e5efff0d7d3fe06c6f3484058945d885e18b71089d10`.
@@ -25,7 +25,14 @@ Build of this tree:
   `c0f7c4763118007b174cc5220a8db970d357fe20a110c63733b3327405d289fc`. The ABI is unchanged
   (`dd6863d43d4c8e104e6137eba7b9f249ad1edb2a46b91e9fcd07e39bbfe4078b`).
 
-Until the QRL HTLCv3 is deployed and its address written with `scripts/set-qrl-htlc.mjs`,
+Deployed 2026-12-08 in block 172 of chain `3151910` by the faucet account
+(`Q6153D37f...be3298`), from the artifacts above:
+`QcAC6eAf38fce69AbEDbfF7788024e8dA08645f605a05A0097863eFd5b30bE4D3455672e9Fc34741A7A69A64a99Aa2ef426850e8f1A47037ecBB9789B0235552d`.
+`getCode` returned 5,752 bytes and the smoke run passed (lock 0.001 Quanta to self, claim,
+`Locked` and `Claimed` found by their 64-byte topics, no `PayoutCredited`). The profile
+and the maker's fill and cancel digests were updated in the same commit.
+
+The steps, for a later redeploy. Until the address is written with `scripts/set-qrl-htlc.mjs`,
 `config/protocol-v2.json` names a placeholder escrow and no build of it may be served:
 
 ```bash

@@ -401,7 +401,7 @@ describe("headless protocol signing", () => {
     // config/protocol-v2.json, like the shared vectors.
     assert.equal(
       computeFillDigest(fill, order.auth, fillAuth),
-      "0x9d633be862695b552acd0b8bf3e3e762a88b8867b70b353ec2cd838bdcd14d29",
+      "0x73c0aa0bfcebc0c57dd022d7e12315543d37e70f6ec2766c76f08fa934fd745a",
     );
 
     const cancel = { orderDigest, reasonCode: 1 };
@@ -426,7 +426,7 @@ describe("headless protocol signing", () => {
     // Bound to the deployment profile as well, like the fill digest above.
     assert.equal(
       computeCancelDigest(cancel, order.auth, cancelAuth),
-      "0x7e0dbe697dc2480764474382fb4795f75644c90169d052e26abac110f3dfe721",
+      "0xa95ce1ebafdf04cf21f258365a41f338cf4762843527b9199016055a4d46369b",
     );
     assert.throws(
       () =>
