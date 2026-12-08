@@ -29,6 +29,7 @@ import {
   type LegKey,
 } from "@/config";
 import { useLegBalance } from "@/hooks/useLegBalance";
+import type { SpotPrices } from "@/hooks/useSpotPrices";
 import { saveActiveSwap, type ActiveSwap } from "@/lib/activeSwap";
 import { prelockEscrowIssue } from "@/lib/prelock";
 import type { OrderDraft } from "@/components/PostOrderCard";
@@ -67,6 +68,8 @@ interface Props {
   /** "Edit as my order": loads the clicked row's terms (viewer's
    *  perspective) into the post form instead of taking it. */
   onPrefill?: (draft: OrderDraft) => void;
+  /** Optional reference spot prices so QRL/ETH prices can display in ~USD. */
+  spotPrices?: SpotPrices | null;
 }
 
 interface BookRow {
@@ -88,6 +91,16 @@ const fmtPrice = (price: number, quoteDecimals: number): string =>
     minimumFractionDigits: 2,
     maximumFractionDigits: quoteDecimals === 18 ? 8 : 4,
   }).format(price);
+
+// Reference USD price per 1 QRL on QRL/ETH. Keeps 3 decimal places under $10
+// so narrow spread rungs remain distinct while reading cleanly at a glance.
+const fmtUsdPrice = (usd: number): string => {
+  const digits = usd < 0.1 ? 4 : usd < 10 ? 3 : 2;
+  return `~$${new Intl.NumberFormat("en-US", {
+    minimumFractionDigits: digits,
+    maximumFractionDigits: digits,
+  }).format(usd)}`;
+};
 
 const fmtAmount = (units: bigint, decimals: number): string => {
   const s = formatUnits(units, decimals);
@@ -159,10 +172,12 @@ export function OrderBookPanel({
   takeDisabled,
   onTaken,
   onPrefill,
+  spotPrices = null,
 }: Props) {
   const [book, setBook] = useState<MirrorBookResult | null>(null);
   const [pair, setPair] = useState<EthAssetSymbol>("ETH");
   const [sideView, setSideView] = useState<SideView>("both");
+  const [ethPriceUnit, setEthPriceUnit] = useState<"usd" | "eth">("usd");
   const [error, setError] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
   // A row clicked but not yet confirmed. Taking reserves the order and
@@ -186,6 +201,8 @@ export function OrderBookPanel({
   } | null>(null);
 
   const asset = ETH_ASSETS[pair];
+  const ethUsd = pair === "ETH" ? (spotPrices?.eth?.usd ?? null) : null;
+  const showUsd = ethUsd !== null && ethPriceUnit === "usd";
   const signingScheme = orderSigningSchemeForWallet(qrlWalletRdns);
   const orders = book?.orders ?? null;
   const ethBalance = useLegBalance("eth", ethAccount);
@@ -481,6 +498,10 @@ export function OrderBookPanel({
     // and cap gating applies to the Confirm-take button, so the terms
     // stay inspectable and "Edit as my order" stays reachable.
     const selectable = !own && !takeDisabled;
+    const rateNote =
+      ethUsd !== null
+        ? ` · ${fmtPrice(row.price, asset.decimals)} ETH/QRL (${fmtUsdPrice(row.price * ethUsd)})`
+        : "";
     return (
       <button
         type="button"
@@ -489,7 +510,7 @@ export function OrderBookPanel({
         title={
           own
             ? "Your own order; manage it from your open-order card"
-            : `Take: you send ${side === "ask" ? fmtAmount(row.amountUnits, asset.decimals) : fmtAmount(row.totalQrl, 18)} ${give}, receive ${side === "ask" ? fmtAmount(row.totalQrl, 18) : fmtAmount(row.amountUnits, asset.decimals)} ${get} · maker ${shortAddr(row.order.makerEthAccount)}${offline ? " · maker offline right now, the swap may not start" : ""}`
+            : `Take: you send ${side === "ask" ? fmtAmount(row.amountUnits, asset.decimals) : fmtAmount(row.totalQrl, 18)} ${give}, receive ${side === "ask" ? fmtAmount(row.totalQrl, 18) : fmtAmount(row.amountUnits, asset.decimals)} ${get}${rateNote} · maker ${shortAddr(row.order.makerEthAccount)}${offline ? " · maker offline right now, the swap may not start" : ""}`
         }
         className={cn(
           "font-numeric relative grid w-full grid-cols-3 items-center gap-2 px-2 py-[5px] text-right text-xs",
@@ -509,7 +530,11 @@ export function OrderBookPanel({
         <span
           className={cn("relative text-left", side === "ask" ? "text-red-400" : "text-success")}
         >
-          {busyId === row.order.id ? "requesting…" : fmtPrice(row.price, asset.decimals)}
+          {busyId === row.order.id
+            ? "requesting…"
+            : showUsd
+              ? fmtUsdPrice(row.price * ethUsd)
+              : fmtPrice(row.price, asset.decimals)}
           {own ? (
             <span className="ml-1.5 rounded-sm bg-identity-accent/15 px-1 py-px text-[10px] font-medium text-identity-accent">
               yours
@@ -774,7 +799,18 @@ export function OrderBookPanel({
         ) : null}
 
         <div className="grid grid-cols-3 gap-2 px-2 pb-1.5 text-right text-[11px] text-muted-foreground">
-          <span className="text-left">Price ({pair})</span>
+          {ethUsd !== null ? (
+            <button
+              type="button"
+              onClick={() => setEthPriceUnit((u) => (u === "usd" ? "eth" : "usd"))}
+              title="Switch price column between ~USD and ETH"
+              className="w-fit cursor-pointer text-left underline decoration-dotted underline-offset-2 transition-colors hover:text-foreground"
+            >
+              {showUsd ? "Price (~USD)" : "Price (ETH)"}
+            </button>
+          ) : (
+            <span className="text-left">Price ({pair})</span>
+          )}
           <span>Amount (Quanta)</span>
           <span>Total ({pair})</span>
         </div>
@@ -823,9 +859,15 @@ export function OrderBookPanel({
 
             <div className="my-1 flex items-baseline justify-between border-y border-border/60 bg-muted/40 px-2 py-1.5">
               <span className="font-numeric text-sm font-semibold">
-                {mid !== undefined ? fmtPrice(mid, asset.decimals) : "-"}
+                {mid !== undefined
+                  ? showUsd
+                    ? fmtUsdPrice(mid * ethUsd)
+                    : fmtPrice(mid, asset.decimals)
+                  : "-"}
                 <span className="ml-1.5 text-[11px] font-normal text-muted-foreground">
-                  QRL/{pair} mid
+                  {mid !== undefined && showUsd
+                    ? `${fmtPrice(mid, asset.decimals)} ETH`
+                    : `QRL/${pair} mid`}
                 </span>
               </span>
               <span className="text-[11px] text-muted-foreground">

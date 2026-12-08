@@ -120,4 +120,32 @@ describe("OrderBookPanel deep book ergonomics", () => {
     expect(screen.getByTestId("orderbook-asks-list")).toBeTruthy();
     expect(screen.getByTestId("orderbook-bids-list")).toBeTruthy();
   });
+
+  it("shows ~USD prices on QRL/ETH when ETH spot is available and toggles back to ETH", async () => {
+    render(
+      <OrderBookPanel
+        ethAccount={null}
+        qrlAccount={null}
+        qrlRequest={vi.fn()}
+        qrlWalletRdns={null}
+        ownOrderId={null}
+        takeDisabled={false}
+        onTaken={vi.fn()}
+        spotPrices={{
+          qrl: { usd: 1.5, change24hPct: 0, updatedAtS: 1_700_000_000 },
+          eth: { usd: 2000, change24hPct: 0, updatedAtS: 1_700_000_000 },
+        }}
+      />,
+    );
+
+    const asksList = await screen.findByTestId("orderbook-asks-list");
+    const toggleBtn = screen.getByRole("button", { name: "Price (~USD)" });
+    const firstAskBtn = asksList.querySelector("button");
+    expect(firstAskBtn?.textContent).toContain("~$");
+    expect(firstAskBtn?.getAttribute("title")).toContain("ETH/QRL (~$");
+
+    fireEvent.click(toggleBtn);
+    expect(screen.getByRole("button", { name: "Price (ETH)" })).toBeTruthy();
+    expect(asksList.querySelector("button")?.textContent).not.toContain("~$");
+  });
 });
