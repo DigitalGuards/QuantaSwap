@@ -100,7 +100,7 @@ contract HTLC {
 
     /// @notice Lock native coin under `hashlock` for `recipient`.
     function lockNative(bytes32 hashlock, address recipient, uint256 timeout) external payable nonReentrant {
-        _lock(hashlock, recipient, address(0), msg.value, timeout, false);
+        _lock(hashlock, recipient, address(0), uint256(msg.value), timeout, false);
     }
 
     /// @notice Lock `amount` of ERC-20 `token` under `hashlock` for `recipient`.
@@ -122,7 +122,7 @@ contract HTLC {
     ///         with assign(), or take the funds back at any time with
     ///         release() while still unassigned.
     function lockNativeOpen(bytes32 hashlock, uint256 timeout) external payable nonReentrant {
-        _lock(hashlock, address(0), address(0), msg.value, timeout, true);
+        _lock(hashlock, address(0), address(0), uint256(msg.value), timeout, true);
     }
 
     /// @notice Lock `amount` of ERC-20 `token` under `hashlock` with the
