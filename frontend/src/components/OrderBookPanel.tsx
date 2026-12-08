@@ -135,6 +135,12 @@ function toRow(order: OrderView, asset: EthAsset): Omit<BookRow, "cumUnits"> {
   return { order, price, amountUnits, totalQrl };
 }
 
+// Depth bars scale against the near-spread levels (clamped at 100% deeper in
+// the book) so a single far-out whale order does not flatten top-of-book depth.
+const DEPTH_SCALE_LEVELS = 10;
+
+type SideView = "both" | "asks" | "bids";
+
 // Depth accumulates in the base (QRL), the axis both sides share.
 function cumulate(rows: Omit<BookRow, "cumUnits">[]): BookRow[] {
   let cum = 0n;
@@ -156,6 +162,7 @@ export function OrderBookPanel({
 }: Props) {
   const [book, setBook] = useState<MirrorBookResult | null>(null);
   const [pair, setPair] = useState<EthAssetSymbol>("ETH");
+  const [sideView, setSideView] = useState<SideView>("both");
   const [error, setError] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
   // A row clicked but not yet confirmed. Taking reserves the order and
@@ -427,7 +434,10 @@ export function OrderBookPanel({
         .map((o) => toRow(o, asset))
         .sort((a, b) => b.price - a.price),
     );
-    const [askTop, bidTop] = [askRows.at(-1)?.cumUnits ?? 0n, bidRows.at(-1)?.cumUnits ?? 0n];
+    const askScaleRow = askRows[Math.min(askRows.length, DEPTH_SCALE_LEVELS) - 1];
+    const bidScaleRow = bidRows[Math.min(bidRows.length, DEPTH_SCALE_LEVELS) - 1];
+    const askTop = askScaleRow?.cumUnits ?? 0n;
+    const bidTop = bidScaleRow?.cumUnits ?? 0n;
     const bestAsk = askRows[0]?.price;
     const bestBid = bidRows[0]?.price;
     const m =
@@ -460,7 +470,7 @@ export function OrderBookPanel({
             : "Order discovery unavailable.";
 
   const Row = ({ row, side }: { row: BookRow; side: "ask" | "bid" }) => {
-    const depth = maxCum > 0n ? Number((row.cumUnits * 1000n) / maxCum) / 10 : 0;
+    const depth = maxCum > 0n ? Math.min(100, Number((row.cumUnits * 1000n) / maxCum) / 10) : 0;
     // Taking an ask buys QRL: the taker sends the quote asset. Taking a
     // bid sells QRL: the taker sends QRL.
     const give = side === "ask" ? asset.symbol : QRL_LEG.display;
@@ -550,28 +560,62 @@ export function OrderBookPanel({
             </p>
           </div>
         </div>
-        <div className="flex gap-1 pt-1" role="tablist" aria-label="trading pair">
-          {ETH_ASSET_SYMBOLS.map((s) => (
-            <button
-              key={s}
-              type="button"
-              role="tab"
-              aria-selected={pair === s}
-              onClick={() => {
-                setPair(s);
-                setPending(null);
-                setError(null);
-              }}
-              className={cn(
-                "rounded-md px-2 py-1 text-xs font-medium",
-                pair === s
-                  ? "bg-muted/60 text-foreground"
-                  : "text-muted-foreground hover:bg-muted/40",
-              )}
-            >
-              QRL/{s}
-            </button>
-          ))}
+        <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+          <div
+            className="inline-flex w-fit gap-0.5 rounded-lg bg-muted p-0.5"
+            role="tablist"
+            aria-label="trading pair"
+          >
+            {ETH_ASSET_SYMBOLS.map((s) => (
+              <button
+                key={s}
+                type="button"
+                role="tab"
+                aria-selected={pair === s}
+                onClick={() => {
+                  setPair(s);
+                  setPending(null);
+                  setError(null);
+                }}
+                className={cn(
+                  "cursor-pointer rounded-md px-2.5 py-1 text-xs font-medium transition-colors",
+                  pair === s
+                    ? "bg-card text-foreground shadow-xs"
+                    : "text-muted-foreground hover:text-foreground",
+                )}
+              >
+                QRL/{s}
+              </button>
+            ))}
+          </div>
+          <div
+            className="inline-flex w-fit gap-0.5 rounded-lg bg-muted p-0.5"
+            role="group"
+            aria-label="Order book side filter"
+          >
+            {(
+              [
+                { key: "both", label: "Both" },
+                { key: "asks", label: "Asks" },
+                { key: "bids", label: "Bids" },
+              ] as const
+            ).map((opt) => (
+              <button
+                key={opt.key}
+                type="button"
+                aria-pressed={sideView === opt.key}
+                onClick={() => setSideView(opt.key)}
+                className={cn(
+                  "cursor-pointer rounded-md px-2 py-1 text-[11px] font-medium transition-colors",
+                  sideView === opt.key
+                    ? "bg-card text-foreground shadow-xs"
+                    : "text-muted-foreground hover:text-foreground",
+                )}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
         </div>
       </CardHeader>
       <CardContent className="space-y-0 px-3 pb-3">
@@ -758,17 +802,26 @@ export function OrderBookPanel({
           </p>
         ) : (
           <>
-            <div className="flex flex-col-reverse">
-              {/* best ask renders nearest the spread */}
-              {asks.map((row) => (
-                <Row key={row.order.id} row={row} side="ask" />
-              ))}
-            </div>
-            {asks.length === 0 ? (
-              <p className="px-2 py-1 text-center text-[11px] text-muted-foreground">no asks</p>
+            {sideView !== "bids" ? (
+              asks.length === 0 ? (
+                <p className="px-2 py-2 text-center text-[11px] text-muted-foreground">no asks</p>
+              ) : (
+                <div
+                  data-testid="orderbook-asks-list"
+                  className={cn(
+                    "flex flex-col-reverse overflow-y-auto overscroll-contain",
+                    sideView === "asks" ? "max-h-[28rem]" : "max-h-56",
+                  )}
+                >
+                  {/* best ask renders nearest the spread and stays pinned at the scroll origin */}
+                  {asks.map((row) => (
+                    <Row key={row.order.id} row={row} side="ask" />
+                  ))}
+                </div>
+              )
             ) : null}
 
-            <div className="my-1 flex items-baseline justify-between border-y border-border/60 px-2 py-1.5">
+            <div className="my-1 flex items-baseline justify-between border-y border-border/60 bg-muted/40 px-2 py-1.5">
               <span className="font-numeric text-sm font-semibold">
                 {mid !== undefined ? fmtPrice(mid, asset.decimals) : "-"}
                 <span className="ml-1.5 text-[11px] font-normal text-muted-foreground">
@@ -780,11 +833,22 @@ export function OrderBookPanel({
               </span>
             </div>
 
-            {bids.map((row) => (
-              <Row key={row.order.id} row={row} side="bid" />
-            ))}
-            {bids.length === 0 ? (
-              <p className="px-2 py-1 text-center text-[11px] text-muted-foreground">no bids</p>
+            {sideView !== "asks" ? (
+              bids.length === 0 ? (
+                <p className="px-2 py-2 text-center text-[11px] text-muted-foreground">no bids</p>
+              ) : (
+                <div
+                  data-testid="orderbook-bids-list"
+                  className={cn(
+                    "overflow-y-auto overscroll-contain",
+                    sideView === "bids" ? "max-h-[28rem]" : "max-h-56",
+                  )}
+                >
+                  {bids.map((row) => (
+                    <Row key={row.order.id} row={row} side="bid" />
+                  ))}
+                </div>
+              )
             ) : null}
           </>
         )}

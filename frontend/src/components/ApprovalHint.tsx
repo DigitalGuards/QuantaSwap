@@ -5,12 +5,14 @@ import {
   QRL_APPROVAL_HINT_TAG,
 } from "@qrlwallet/connect-ui/approval";
 import type { ApprovalWallet } from "@qrlwallet/connect-ui/wallets";
+import type { Theme } from "@/lib/theme";
 
 interface Props {
   /** The wallet the open request went to, or null when it is unknown. */
   wallet: ApprovalWallet | null;
   /** A wallet request is open and has not been answered. */
   pending: boolean;
+  theme?: Theme;
   className?: string;
 }
 
@@ -21,7 +23,7 @@ const UNKNOWN_WALLET: ApprovalWallet = { name: "", icon: null, kind: "extension"
  * The element shows itself once `pending` has lasted its delay, names the
  * wallet to open and never opens or raises anything.
  */
-export function ApprovalHint({ wallet, pending, className }: Props) {
+export function ApprovalHint({ wallet, pending, theme = "light", className }: Props) {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const elRef = useRef<QrlApprovalHint | null>(null);
 
@@ -31,6 +33,7 @@ export function ApprovalHint({ wallet, pending, className }: Props) {
     // tag; a constructor call only with this one.
     const el = document.createElement(QRL_APPROVAL_HINT_TAG);
     if (!(el instanceof QrlApprovalHint)) return undefined;
+    el.setAttribute("theme", theme);
     hostRef.current?.append(el);
     elRef.current = el;
     return () => {
@@ -38,6 +41,10 @@ export function ApprovalHint({ wallet, pending, className }: Props) {
       elRef.current = null;
     };
   }, []);
+
+  useEffect(() => {
+    elRef.current?.setAttribute("theme", theme);
+  }, [theme]);
 
   useEffect(() => {
     if (elRef.current) elRef.current.wallet = wallet ?? UNKNOWN_WALLET;

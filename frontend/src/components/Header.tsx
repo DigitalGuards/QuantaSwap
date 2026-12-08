@@ -1,15 +1,15 @@
 import { NavLink, Link } from "react-router";
-import { Wallet, LogOut } from "lucide-react";
+import { Wallet, LogOut, Moon, Sun } from "lucide-react";
 import { Logo } from "@/components/Logo";
 import { AddressFingerprint } from "@/components/AddressFingerprint";
 import { Button } from "@/components/UI/Button";
 import { QRL_LEG, ETH_LEG } from "@/config";
 import type { QrlStatus } from "@/hooks/useQrlWallet";
 import { hasLegacySwapState } from "@/lib/activeSwap";
+import type { Theme } from "@/lib/theme";
 
 const navItems = [
   { to: "/", label: "Swap" },
-  { to: "/sandbox", label: "Sandbox" },
   { to: "/how-it-works", label: "How it works" },
 ];
 
@@ -81,17 +81,20 @@ interface Props {
   qrlStatus: QrlStatus;
   onConnectQrl: () => void;
   onDisconnectQrl: () => void;
+  theme?: Theme;
+  onToggleTheme?: () => void;
 }
 
 export function Header(props: Props) {
+  const isDark = props.theme === "dark";
   return (
-    <header className="sticky top-0 z-20 border-b border-border/60 bg-background/80 backdrop-blur">
-      <div className="mx-auto flex min-h-18 max-w-5xl flex-wrap items-center justify-between gap-x-4 gap-y-3 px-4 py-3 sm:flex-nowrap sm:py-0">
-        <div className="flex items-center gap-8 sm:self-stretch">
+    <header className="sticky top-0 z-20 border-b border-border bg-card/90 backdrop-blur">
+      <div className="mx-auto flex min-h-16 max-w-5xl flex-wrap items-center justify-between gap-x-4 gap-y-3 px-4 py-2.5 sm:flex-nowrap sm:py-0">
+        <div className="flex items-center gap-6">
           <Link to="/" aria-label="QuantaSwap home">
             <Logo className="[&>span]:hidden sm:[&>span]:inline" />
           </Link>
-          <nav aria-label="Main navigation" className="hidden items-stretch gap-6 lg:flex">
+          <nav aria-label="Main navigation" className="hidden items-center gap-1 lg:flex">
             {navItems.map((item) => (
               <NavLink key={item.to} to={item.to} end className="header-nav-link">
                 {item.label}
@@ -100,7 +103,7 @@ export function Header(props: Props) {
           </nav>
         </div>
         <span className="text-xs font-medium text-muted-foreground sm:hidden">Private v3</span>
-        <div className="flex w-full items-center justify-end gap-3 sm:w-auto">
+        <div className="flex w-full items-center justify-end gap-2 sm:w-auto">
           <span className="mr-1 hidden text-xs font-medium text-muted-foreground sm:inline">
             Private v3
           </span>
@@ -122,12 +125,25 @@ export function Header(props: Props) {
             onConnect={props.onConnectQrl}
             onDisconnect={props.qrlAccount ? props.onDisconnectQrl : undefined}
           />
+          {props.onToggleTheme ? (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="h-9 w-9 shrink-0 px-0 text-muted-foreground hover:text-foreground"
+              onClick={props.onToggleTheme}
+              aria-label={isDark ? "Switch to light mode" : "Switch to dark mode"}
+              title={isDark ? "Switch to light mode" : "Switch to dark mode"}
+            >
+              {isDark ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
+            </Button>
+          ) : null}
         </div>
       </div>
       {/* Mobile nav */}
       <nav
         aria-label="Mobile navigation"
-        className="flex items-center justify-around border-t border-border/60 lg:hidden"
+        className="flex items-center justify-around border-t border-border px-2 py-1 lg:hidden"
       >
         {navItems.map((item) => (
           <NavLink key={item.to} to={item.to} end className="header-nav-link">

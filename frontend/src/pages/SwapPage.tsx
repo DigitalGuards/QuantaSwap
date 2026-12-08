@@ -11,6 +11,8 @@ import { OrderBookPanel } from "@/components/OrderBookPanel";
 import { AwaitHashlock } from "@/components/AwaitHashlock";
 import { markFreshSwap } from "@/lib/freshSwaps";
 import { NetworkPanel } from "@/components/NetworkPanel";
+import { SpotPriceStrip } from "@/components/SpotPriceStrip";
+import { useSpotPrices } from "@/hooks/useSpotPrices";
 
 interface Props {
   eth: ReturnType<typeof useEthWallet>;
@@ -26,6 +28,7 @@ export function SwapPage({ eth, qrl, swap, setSwap }: Props) {
   const [cardBusy, setCardBusy] = useState(false);
   // "Edit as my order" hand-off from the book to the post form.
   const [prefill, setPrefill] = useState<OrderDraft | null>(null);
+  const spotPrices = useSpotPrices();
   const navigate = useNavigate();
 
   // An active swap's canonical URL is /swap/<hashlock>: bookmarkable,
@@ -38,20 +41,17 @@ export function SwapPage({ eth, qrl, swap, setSwap }: Props) {
   }
 
   return (
-    <div className="page-enter space-y-10 pb-16">
-      <section className="relative pt-10 pb-2 text-center">
-        <div
-          aria-hidden
-          className="pointer-events-none absolute inset-x-0 -top-16 h-64 bg-[radial-gradient(ellipse_at_top,hsl(var(--secondary)/0.10),transparent_65%)]"
-        />
-        <h1 className="text-3xl font-black tracking-tight md:text-5xl">
-          Atomic swaps for <span className="text-secondary">QRL</span>
-        </h1>
-        <p className="mx-auto mt-4 max-w-xl text-muted-foreground">
-          Swap between Ethereum and QRL directly from your own wallets. Post an order or take one;
-          swap contracts on both networks make every swap complete on both sides, or give each side
-          its own funds back.
-        </p>
+    <div className="page-enter space-y-6 py-7 pb-16">
+      <section className="flex flex-wrap items-end justify-between gap-x-6 gap-y-4">
+        <div className="space-y-1.5">
+          <h1 className="text-3xl font-bold tracking-tight md:text-4xl">
+            Atomic swaps for <span className="text-primary">QRL</span>
+          </h1>
+          <p className="max-w-xl text-sm text-muted-foreground sm:text-base">
+            Swap between Ethereum and QRL directly from your own wallets.
+          </p>
+        </div>
+        <SpotPriceStrip prices={spotPrices} />
       </section>
 
       <section className={swap ? "mx-auto max-w-md" : "mx-auto max-w-md lg:max-w-5xl"}>
@@ -118,6 +118,7 @@ export function SwapPage({ eth, qrl, swap, setSwap }: Props) {
                 qrlTransport={qrl.kind}
                 qrlWalletRdns={qrl.rdns}
                 prefill={prefill}
+                spotPrices={spotPrices}
                 onPosted={setMyOrder}
                 onTaken={(taken) => {
                   setNotice(null);

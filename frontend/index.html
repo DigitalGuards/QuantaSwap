@@ -10,7 +10,19 @@
     />
     <meta name="author" content="DigitalGuards" />
     <link rel="canonical" href="https://quantaswap.io/" />
-    <meta name="theme-color" content="#080d16" />
+    <meta name="theme-color" content="#f2f4f7" />
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem("quantaswap.theme") === "dark" ? "dark" : "light";
+          document.documentElement.dataset.theme = t;
+          var m = document.querySelector('meta[name="theme-color"]');
+          if (m) m.setAttribute("content", t === "dark" ? "#080d16" : "#f2f4f7");
+        } catch (e) {
+          document.documentElement.dataset.theme = "light";
+        }
+      })();
+    </script>
 
     <meta property="og:type" content="website" />
     <meta property="og:url" content="https://quantaswap.io/" />

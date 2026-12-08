@@ -59,6 +59,7 @@ import { assertPortableOrderV1CanSign, isQip55QrlAddress } from "@/lib/qip55";
 import { useLegBalance } from "@/hooks/useLegBalance";
 import { useMakerSwap } from "@/hooks/useMakerSwap";
 import { useQuoteBook } from "@/hooks/useQuoteBook";
+import type { SpotPrices } from "@/hooks/useSpotPrices";
 import { deriveCardView, fieldDecimals, normalizeTyped, planOf } from "@/lib/madeToSizeCardView";
 import type { Give } from "@/lib/madeToSizePricing";
 import { quoteFor } from "@/lib/quoteBook";
@@ -91,6 +92,8 @@ interface Props {
   qrlWalletRdns: string | null;
   /** Latest draft to load into the form (a fresh object per request). */
   prefill?: OrderDraft | null;
+  /** Optional reference USD prices for input hints. */
+  spotPrices?: SpotPrices | null;
   onPosted: (ref: MyOrderRef) => void;
   /** The listed quote signers; the build setting when absent. */
   quoteSigners?: readonly QuoteSigner[];
@@ -190,6 +193,7 @@ export function PostOrderCard({
   qrlTransport,
   qrlWalletRdns,
   prefill,
+  spotPrices = null,
   onPosted,
   quoteSigners = QUOTE_SIGNERS,
   onTaken,
@@ -951,7 +955,7 @@ export function PostOrderCard({
         const next = ethAssetSymbolOrNull(e.target.value);
         if (next !== null) setAssetSymbol(next);
       }}
-      className="absolute top-1/2 right-2 -translate-y-1/2 rounded-md border border-border/60 bg-muted/40 px-1.5 py-1 text-sm font-medium text-muted-foreground"
+      className="absolute top-1/2 right-0 -translate-y-1/2 rounded-md border border-border/60 bg-muted/60 px-2 py-1 text-sm font-medium text-foreground"
     >
       {ETH_ASSET_SYMBOLS.map((s) => (
         // Option rows live in the native popup, which ignores most CSS;
@@ -964,41 +968,64 @@ export function PostOrderCard({
     </select>
   );
 
+  const usdHintFor = (side: "eth" | "qrl", raw: string): string | null => {
+    if (spotPrices === null) return null;
+    const amount = Number(raw);
+    if (!Number.isFinite(amount) || amount <= 0) return null;
+    const unitUsd =
+      side === "qrl"
+        ? (spotPrices.qrl?.usd ?? null)
+        : assetSymbol === "ETH"
+          ? (spotPrices.eth?.usd ?? null)
+          : 1;
+    if (unitUsd === null) return null;
+    return `~$${new Intl.NumberFormat("en-US", {
+      minimumFractionDigits: 2,
+      maximumFractionDigits: 2,
+    }).format(amount * unitUsd)}`;
+  };
+
   const legBox = (
     kind: "You give" | "You want",
     side: "eth" | "qrl",
     value: string,
     setValue: (v: string) => void,
-  ) => (
-    <div className="space-y-1.5">
-      <div className="flex items-center justify-between text-xs text-muted-foreground">
-        <span>{kind}</span>
-        <span>{side === "eth" ? ETH_LEG.name : QRL_LEG.name}</span>
+  ) => {
+    const usdHint = usdHintFor(side, value);
+    return (
+      <div className="space-y-1.5 rounded-lg border border-border/60 bg-muted/40 p-3 transition-colors focus-within:border-ring focus-within:ring-1 focus-within:ring-ring">
+        <div className="flex items-center justify-between text-xs text-muted-foreground">
+          <span>{kind}</span>
+          <span>{side === "eth" ? ETH_LEG.name : QRL_LEG.name}</span>
+        </div>
+        <div className="relative">
+          <Input
+            inputMode="decimal"
+            placeholder={
+              side === "eth" ? `min ${trimAmount(asset.minBaseUnits, asset.decimals)}` : "0.0"
+            }
+            value={value}
+            disabled={makerBusy || busy}
+            onChange={(e) => {
+              const next = e.target.value.replace(",", ".");
+              if (next === "" || /^\d*\.?\d*$/.test(next)) setValue(next);
+            }}
+            className="font-numeric h-10 border-0 bg-transparent px-0 pr-24 text-2xl font-semibold focus-visible:ring-0"
+          />
+          {side === "eth" ? (
+            assetPicker
+          ) : (
+            <span className="absolute top-1/2 right-1 -translate-y-1/2 text-sm font-medium text-muted-foreground">
+              {QRL_LEG.display}
+            </span>
+          )}
+        </div>
+        {usdHint !== null ? (
+          <p className="font-numeric text-xs text-muted-foreground">{usdHint}</p>
+        ) : null}
       </div>
-      <div className="relative">
-        <Input
-          inputMode="decimal"
-          placeholder={
-            side === "eth" ? `min ${trimAmount(asset.minBaseUnits, asset.decimals)}` : "0.0"
-          }
-          value={value}
-          disabled={makerBusy || busy}
-          onChange={(e) => {
-            const next = e.target.value.replace(",", ".");
-            if (next === "" || /^\d*\.?\d*$/.test(next)) setValue(next);
-          }}
-          className="font-numeric h-12 pr-20 text-lg"
-        />
-        {side === "eth" ? (
-          assetPicker
-        ) : (
-          <span className="absolute top-1/2 right-3 -translate-y-1/2 text-sm font-medium text-muted-foreground">
-            {QRL_LEG.display}
-          </span>
-        )}
-      </div>
-    </div>
-  );
+    );
+  };
 
   const stagedAsset = staged ? ETH_ASSETS[staged.asset] : null;
   const stagedAmount =
@@ -1011,9 +1038,53 @@ export function PostOrderCard({
   return (
     <Card className="surface-ember">
       <CardHeader className="pb-4">
-        <div className="flex items-center justify-between">
-          <CardTitle className="text-xl">Post an order</CardTitle>
-          <span className="text-xs text-muted-foreground">Direct swap</span>
+        <div className="flex items-center justify-between gap-2">
+          <CardTitle className="text-xl">{showMakerButton ? "Swap" : "Post an order"}</CardTitle>
+          {makerOffered ? (
+            <div
+              className="inline-flex rounded-lg border border-border/60 bg-muted/50 p-0.5 text-xs"
+              role="tablist"
+              aria-label="Swap mode"
+            >
+              <button
+                type="button"
+                role="tab"
+                aria-selected={!ownPrice}
+                disabled={makerBusy || busy}
+                onClick={() => {
+                  setOwnPrice(false);
+                  maker.clearStatus();
+                }}
+                className={`cursor-pointer rounded-md px-2.5 py-1 font-medium transition-colors ${
+                  !ownPrice
+                    ? "bg-primary text-primary-foreground shadow-xs"
+                    : "text-muted-foreground hover:text-foreground"
+                }`}
+              >
+                Market
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={ownPrice}
+                disabled={makerBusy || busy}
+                onClick={() => {
+                  if (wantValue !== "") setToAmount(wantValue);
+                  setOwnPrice(true);
+                  maker.clearStatus();
+                }}
+                className={`cursor-pointer rounded-md px-2.5 py-1 font-medium transition-colors ${
+                  ownPrice
+                    ? "bg-primary text-primary-foreground shadow-xs"
+                    : "text-muted-foreground hover:text-foreground"
+                }`}
+              >
+                Post order
+              </button>
+            </div>
+          ) : (
+            <span className="text-xs text-muted-foreground">Direct swap</span>
+          )}
         </div>
       </CardHeader>
       <CardContent className="space-y-4">
@@ -1117,7 +1188,7 @@ export function PostOrderCard({
         </div>
         {legBox("You want", direction === "eth->qrl" ? "qrl" : "eth", wantValue, typeWant)}
         {swapAtMaker ? (
-          <p className="text-xs text-blue-accent" data-testid="post-maker-price">
+          <p className="text-xs text-identity-accent" data-testid="post-maker-price">
             {`At the ${makerLabel}'s price. Change it to post your own order.`}
           </p>
         ) : makerLimitLine !== null ? (
@@ -1130,10 +1201,10 @@ export function PostOrderCard({
           </p>
         ) : null}
 
-        <div className="space-y-1.5 rounded-md border border-border/60 bg-muted/20 p-3 text-sm">
+        <div className="space-y-1.5 rounded-md border border-border/60 bg-muted/35 p-3 text-sm">
           <div className="flex items-start justify-between gap-4">
             <span className="text-muted-foreground">Receive {toSymbol} to</span>
-            <span className="min-w-0 text-right text-xs break-all text-blue-accent">
+            <span className="min-w-0 text-right text-xs break-all text-identity-accent">
               {direction === "eth->qrl" ? (
                 qrlAccount ? (
                   <AddressFingerprint address={qrlAccount} />
@@ -1155,9 +1226,9 @@ export function PostOrderCard({
                   {orderSigningLabel(qrlWalletRdns)}
                 </span>
               </div>
-              <div className="flex justify-between">
-                <span className="text-muted-foreground">Take-back times</span>
-                <span className="font-numeric">
+              <div className="flex items-start justify-between gap-4">
+                <span className="shrink-0 text-muted-foreground">Take-back times</span>
+                <span className="font-numeric text-right text-xs">
                   {prefund
                     ? "You can take yours back after 48h, the taker after 1h"
                     : "You can take yours back after 2h, the taker after 1h"}
@@ -1239,7 +1310,7 @@ export function PostOrderCard({
         ) : null}
 
         {swapAtMaker && missingReceiveGas && declared ? (
-          <p className="text-xs text-blue-accent">
+          <p className="text-xs text-identity-accent">
             {`You hold 0 ${receiveLeg === "eth" ? ETH_LEG.display : QRL_LEG.display} for fees. The ${makerLabel} has declared that it sends your payout.`}
           </p>
         ) : null}
