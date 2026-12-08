@@ -8,7 +8,7 @@ export function Footer() {
         <span>QuantaSwap: trustless atomic swaps between ETH and QRL 2.0</span>
         <div className="flex flex-wrap items-center justify-center gap-x-6 gap-y-3">
           <a
-            href="https://qrlwallet.com"
+            href="https://myqrlwallet.com"
             target="_blank"
             rel="noreferrer"
             className="hover:text-foreground"
