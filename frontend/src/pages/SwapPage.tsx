@@ -41,10 +41,10 @@ export function SwapPage({ eth, qrl, swap, setSwap }: Props) {
   }
 
   return (
-    <div className="page-enter space-y-6 py-7 pb-16">
-      <section className="flex flex-wrap items-end justify-between gap-x-6 gap-y-4">
-        <div className="space-y-1.5">
-          <h1 className="text-3xl font-bold tracking-tight md:text-4xl">
+    <div className="page-enter space-y-4 py-4 pb-12 sm:space-y-5 sm:py-5">
+      <section className="flex flex-wrap items-end justify-between gap-x-6 gap-y-3">
+        <div className="space-y-1">
+          <h1 className="text-3xl font-bold tracking-tight">
             Atomic swaps for <span className="text-primary">QRL</span>
           </h1>
           <p className="max-w-xl text-sm text-muted-foreground sm:text-base">
@@ -89,7 +89,7 @@ export function SwapPage({ eth, qrl, swap, setSwap }: Props) {
             ) : null}
           </div>
         ) : (
-          <div className="space-y-4 lg:grid lg:grid-cols-2 lg:items-start lg:gap-6 lg:space-y-0">
+          <div className="space-y-4 lg:grid lg:grid-cols-2 lg:items-start lg:gap-5 lg:space-y-0">
             {myOrder ? (
               <MyOrderCard
                 myOrder={myOrder}
