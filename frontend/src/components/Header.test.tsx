@@ -35,7 +35,7 @@ describe("Header connected-wallet identities", () => {
     expect(qrlLink.textContent).not.toContain(QRL_ADDRESS);
   });
 
-  it("shows only Swap and How it works navigation links and toggles the day/night switch", () => {
+  it("shows the Swap, How it works and Makers & takers navigation links and toggles the day/night switch", () => {
     const onToggleTheme = vi.fn();
     render(
       <MemoryRouter>
@@ -56,6 +56,10 @@ describe("Header connected-wallet identities", () => {
     expect(screen.queryByText("Sandbox")).toBeNull();
     expect(screen.getAllByText("Swap").length).toBeGreaterThan(0);
     expect(screen.getAllByText("How it works").length).toBeGreaterThan(0);
+    for (const link of screen.getAllByRole("link", { name: "Makers & takers" })) {
+      expect(link.getAttribute("href")).toBe("/makers");
+    }
+    expect(screen.getAllByRole("link", { name: "Makers & takers" }).length).toBeGreaterThan(0);
 
     fireEvent.click(screen.getByRole("button", { name: "Switch to dark mode" }));
     expect(onToggleTheme).toHaveBeenCalledOnce();
