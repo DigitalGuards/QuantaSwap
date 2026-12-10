@@ -46,7 +46,7 @@ import {
   swapCreditScanSinceS,
   type ActiveSwap,
 } from "@/lib/activeSwap";
-import { getOrder, type OrderView } from "@/lib/orderbook";
+import { getLockSent, getOrder, type OrderView } from "@/lib/orderbook";
 import { verifyTakerFill } from "@/components/signedOrderFlow";
 import {
   CLAIM_CUTOFF_ISSUE,
@@ -407,6 +407,33 @@ export function SwapFlow({
       clearInterval(t);
     };
   }, [orderId, swap.shareToken, swap.bookId]);
+
+  // The counterparty's initiator lock as its maker broadcast it. A block can
+  // take a minute to include it, so the book holds the hash the maker reported
+  // and step 1 links it as pending until the chain shows the lock. Display
+  // only: every step still waits for the chain read above. Asked on the same
+  // cadence while that step is someone else's and not done, then never again.
+  const firstStep = machine?.steps[0];
+  const watchMakerLock = firstStep?.key === "lock-initiator" && !firstStep.own && !firstStep.done;
+  const [makerLockHash, setMakerLockHash] = useState<string | null>(null);
+  useEffect(() => {
+    if (!orderId || !watchMakerLock) return undefined;
+    let stop = false;
+    const poll = async () => {
+      try {
+        const sent = await getLockSent(orderId, swap.shareToken ?? undefined, swap.bookId);
+        if (!stop) setMakerLockHash(sent !== null && sent.leg === iLeg ? sent.txHash : null);
+      } catch {
+        // No link this time; the chain read is unaffected.
+      }
+    };
+    void poll();
+    const t = setInterval(() => void poll(), 5000);
+    return () => {
+      stop = true;
+      clearInterval(t);
+    };
+  }, [orderId, watchMakerLock, swap.shareToken, swap.bookId, iLeg]);
 
   // The accounts an own lock must come from, and the escrow's on-chain
   // initiator, which is the only account the contract lets assign(). Plain
@@ -1210,7 +1237,9 @@ export function SwapFlow({
           const pendingHash =
             step.own || makerSponsorStep
               ? (sentTx[actionKey(step.key, step.leg)]?.hash ?? null)
-              : null;
+              : step.key === "lock-initiator"
+                ? makerLockHash
+                : null;
           const linkHash = stepTxHash ?? (step.done ? null : pendingHash);
           const holdWin = step.own ? holdingWindows.find((w) => w.key === step.key) : undefined;
           const crossed =
