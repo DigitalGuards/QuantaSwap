@@ -537,7 +537,7 @@ export function loadConfig(): Config {
     ),
     qrlRpcUrl: env(
       "MM_QRL_RPC_URL",
-      "https://qrlwallet.com/api/qrl-rpc/testnet",
+      "https://qrlwallet.com/api/qrl-rpc/testnet512",
     ),
     ethChainId: envChainId("MM_ETH_CHAIN_ID", protocolV2Config.ethChainId),
     qrlChainId: envChainId("MM_QRL_CHAIN_ID", protocolV2Config.qrlChainId),

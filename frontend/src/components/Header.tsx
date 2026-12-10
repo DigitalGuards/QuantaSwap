@@ -11,6 +11,7 @@ import type { Theme } from "@/lib/theme";
 const navItems = [
   { to: "/", label: "Swap" },
   { to: "/how-it-works", label: "How it works" },
+  { to: "/makers", label: "Makers & takers" },
 ];
 
 interface WalletSlotProps {

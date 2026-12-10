@@ -12,7 +12,7 @@ swaps end to end without a browser. Full guide:
 [`.env.taker.example`](.env.taker.example).
 
 **Testnet only.** QuantaSwap has not completed a real-value deployment review.
-Use only Sepolia ETH/tokens and private QRL v3 testnet funds until that milestone is
+Use only Sepolia ETH/tokens and QRL 2.0 test network funds until that milestone is
 explicitly closed in the project release notes.
 
 ## Quote admission and retained proofs
@@ -198,13 +198,13 @@ The QRL 2.0 test network uses chain ID `3151910`, 64-byte Q-prefixed addresses,
 64-byte Keccak-512 block and transaction hashes, and `@theqrl/web3` 6.0.0. Its
 exact block 0 hash and the HTLC addresses are pinned in
 `config/protocol-v2.json`. RPC reads and signing verify the network identity.
-The same extended seed derives a different full-length account, so fund its v3
-address explicitly with testnet inventory.
+Balances from the previous test network do not carry over: fund the maker's
+addresses on chain 3151910 with testnet inventory.
 
 Portable V2 uses canonical, deployment-bound message bytes through SDK 5 message
 signing. Legacy V1 proofs and deployment-bound recovery state are rejected.
 Drain an old maker and preserve its original recovery environment before starting
-with fresh v3 state. Existing locks must settle on their original contracts.
+with fresh state. Existing locks must settle on their original contracts.
 If your environment pins `MM_ETH_HTLC` / `MM_QRL_HTLC`, point them at the new
 contracts (or remove them) before starting the new profile; a pin naming another
 contract stops the daemon at boot.
@@ -228,15 +228,16 @@ coordination service and must never be trusted as proof of on-chain state.
 With the defaults (ETH pair only, two rungs per direction, 0.02 ETH rung-0
 size, rung n sized n+1 times), quoting the full ladder in both directions needs
 about 0.11 Sepolia ETH (0.06 listed plus the 0.05 gas reserve) and the QRL
-value of 0.06 ETH plus the 5 QRL reserve (roughly 260 QRL at 4,200 QRL/ETH). A
+value of 0.06 ETH plus the 5 QRL reserve (roughly 60 QRL at 900 QRL/ETH, the
+December 2026 rate). A
 smaller trial profile such as `MM_ORDERS_PER_DIRECTION=1` with
 `MM_ETH_ORDER_WEI=5000000000000000` (0.005 ETH) needs about 0.055 ETH and
-26 QRL. The maker logs one line per pair and direction when inventory or gas
+10 QRL. The maker logs one line per pair and direction when inventory or gas
 keeps a rung unlisted, and another when quoting resumes.
 
 Testnet sources: QRL from the [ShorScan faucet](https://shorscan.com/faucet)
-(100 QRL per address per 24 hours, so the default ladder takes about three
-days of claims; start with the trial profile), Sepolia ETH from any public
+(100 QRL per address per 24 hours; at the December 2026 rate one claim covers
+the default ladder), Sepolia ETH from any public
 Sepolia faucet, and Sepolia USDC from [faucet.circle.com](https://faucet.circle.com).
 
 ## Verified image releases
@@ -257,7 +258,7 @@ and carry OCI 1.1 referrer bundles: cosign 2.x reports `no signatures found`,
 and `gh attestation` needs GitHub CLI 2.49 or newer.
 
 ```bash
-release=0.4.1
+release=0.5.0
 image=ghcr.io/digitalguards/quantaswap-marketmaker
 identity="https://github.com/DigitalGuards/QuantaSwap/.github/workflows/marketmaker-release.yml@refs/tags/marketmaker-v${release}"
 issuer=https://token.actions.githubusercontent.com
@@ -311,7 +312,7 @@ untracked files:
 It refuses to overwrite either file. Back them up before funding the addresses.
 A QRL seed written by hand, in the file or in `MM_QRL_HEXSEED`, may use the bare
 102-digit hex or a `0x` or `0X` prefix; the maker signs with the lowercase `0x`
-spelling that `@theqrl/web3` 2.0.0 requires.
+spelling that `@theqrl/web3` requires.
 Edit `.env` and review every endpoint, chain id, HTLC address, asset, reserve,
 order size, price source, and timeout. The example points to the current public
 testnet services, but an independent operator should use RPC infrastructure it

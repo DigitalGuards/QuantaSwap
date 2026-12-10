@@ -13,7 +13,7 @@ Wire-level details for every endpoint used here:
 [LIQUIDITY_PROVIDERS.md](LIQUIDITY_PROVIDERS.md).
 
 **Testnet only.** QuantaSwap has not completed a real-value deployment review.
-Use Sepolia assets and private QRL v3 testnet funds until that milestone is
+Use Sepolia assets and QRL 2.0 test network funds until that milestone is
 explicitly closed in the project release notes.
 
 ## The taker lifecycle

@@ -13,6 +13,7 @@ import { WalletPickerModal } from "@/components/WalletPickerModal";
 import { EthWalletPickerModal } from "@/components/EthWalletPickerModal";
 import { SwapPage } from "@/pages/SwapPage";
 import { HowItWorksPage } from "@/pages/HowItWorksPage";
+import { MakersPage } from "@/pages/MakersPage";
 import { LegalPage } from "@/pages/LegalPage";
 import { SwapStatusPage } from "@/pages/SwapStatusPage";
 import { PrivateOrderPage } from "@/pages/PrivateOrderPage";
@@ -102,6 +103,7 @@ export default function App() {
             element={<SwapPage eth={eth} qrl={qrl} swap={swap} setSwap={setSwap} />}
           />
           <Route path="/how-it-works" element={<HowItWorksPage />} />
+          <Route path="/makers" element={<MakersPage />} />
           <Route path="/legal" element={<LegalPage />} />
           <Route
             path="/swap/:hashlock"
