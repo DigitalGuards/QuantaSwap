@@ -10,7 +10,6 @@ import { MyOrderCard } from "@/components/MyOrderCard";
 import { OrderBookPanel } from "@/components/OrderBookPanel";
 import { AwaitHashlock } from "@/components/AwaitHashlock";
 import { markFreshSwap } from "@/lib/freshSwaps";
-import { NetworkPanel } from "@/components/NetworkPanel";
 import { SpotPriceStrip } from "@/components/SpotPriceStrip";
 import { useSpotPrices } from "@/hooks/useSpotPrices";
 
@@ -144,7 +143,6 @@ export function SwapPage({ eth, qrl, swap, setSwap }: Props) {
                 onPrefill={setPrefill}
                 spotPrices={spotPrices}
               />
-              <NetworkPanel />
             </div>
           </div>
         )}
