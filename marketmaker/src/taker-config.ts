@@ -70,7 +70,7 @@ export function loadTakerReadConfig(): TakerReadConfig {
     ),
     qrlRpcUrl: env(
       "TAKER_QRL_RPC_URL",
-      "https://qrlwallet.com/api/qrl-rpc/testnet",
+      "https://qrlwallet.com/api/qrl-rpc/testnet512",
     ),
     ethChainId: envChainId("TAKER_ETH_CHAIN_ID", protocolV2Config.ethChainId),
     qrlChainId: envChainId("TAKER_QRL_CHAIN_ID", protocolV2Config.qrlChainId),
