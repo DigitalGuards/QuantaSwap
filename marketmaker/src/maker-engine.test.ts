@@ -145,13 +145,47 @@ void describe("maker engine on the injected seam", () => {
       assert.ok(
         h.logs.some((l) =>
           l.includes(
-            "sponsored claim not needed: the taker claimed the eth leg first",
+            "sponsored claim not needed: the eth leg is already claimed",
           ),
         ),
         h.logs.join("\n"),
       );
       assert.equal(
         h.logs.some((l) => l.includes("sponsored claim skipped")),
+        false,
+      );
+    } finally {
+      await h.close();
+    }
+  });
+
+  void it("names no claimer when the maker's own claim was mined after a failed wait", async () => {
+    const h = await makerHarness();
+    try {
+      const hashlock = await toSponsorTick(h);
+      // The maker's claim is broadcast and mined, but the receipt wait times
+      // out first, so the send still throws.
+      const eth = h.makerSenders.eth;
+      const realSend = eth.send.bind(eth);
+      eth.send = async (...args: Parameters<typeof realSend>) => {
+        await realSend(...args);
+        h.mine();
+        throw new Error("timeout waiting for the receipt");
+      };
+      await h.engine.tick();
+      eth.send = realSend;
+      const paid = await getSwapState(h.legRpc.eth, hashlock);
+      assert.equal(paid.status, SwapStatus.Claimed);
+      assert.ok(
+        h.logs.some((l) =>
+          l.includes(
+            "sponsored claim not needed: the eth leg is already claimed",
+          ),
+        ),
+        h.logs.join("\n"),
+      );
+      assert.equal(
+        h.logs.some((l) => l.includes("the taker claimed")),
         false,
       );
     } finally {
