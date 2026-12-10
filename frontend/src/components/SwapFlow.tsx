@@ -757,7 +757,10 @@ export function SwapFlow({
     `${key.startsWith("lock") ? "lock" : key.startsWith("assign") ? "assign" : "claim"}-${leg}`;
 
   // Presentation for each machine step: copy, action wiring, pending text.
-  const initiatorRefundAt = iState?.timeout ?? initiatorTimeout;
+  // Before the lock lands the contract reads an empty swap with timeout 0,
+  // which would print as the Unix epoch; the agreed timeout stands until then.
+  const initiatorRefundAt =
+    iState !== undefined && iState.timeout > 0 ? iState.timeout : initiatorTimeout;
 
   const presentation: Record<
     StepModel["key"],
@@ -1092,7 +1095,7 @@ export function SwapFlow({
             </Link>
           </span>
         </div>
-        <div className="space-y-1.5 text-sm text-muted-foreground">
+        <div className="flex flex-col gap-1.5 text-sm text-muted-foreground sm:flex-row sm:flex-wrap sm:gap-x-6">
           <div className="flex items-center gap-2">
             <span>
               {iPlan.symbol} on {iCfg.name}
