@@ -77,8 +77,8 @@ export function MakersPage() {
       <Section icon={Store} title="Become a maker" accent="blue">
         <p>
           <Lead>In the browser:</Lead> choose Post order on the Swap page and fill in your order.
-          You need a small fee balance on both networks. Your order stays in the book while that tab
-          is open; about 90 seconds after you close it, the book dims it.
+          You need a small fee balance on both networks. Your order stays in the book while the Swap
+          page stays open in that tab; about 90 seconds after you leave it, the book dims it.
         </p>
         <p>
           <Lead>Always online:</Lead> the LP kit runs the market maker that keeps the book stocked
