@@ -26,6 +26,26 @@ public, maker, and source limits. Fast price moves can temporarily thin quoted
 depth until retained records expire. Cancellation, claim, and refund handling
 continue throughout admission pressure.
 
+A fill needs at least 60 s of signed order life, so the ladder replaces a rung
+before its expiry. Once a rung has less than `MM_ORDER_REFRESH_LEAD_S` seconds
+plus one tick (`MM_TICK_MS`) of signed life left and no taker proposal is
+waiting, the maker publishes a signed cancellation for it, and the refill of
+the same tick reposts the level under its usual checks, as after a reprice. A
+proposal already on the book is served first, and a rung with a selected
+proposal or a fill is never replaced. The extra tick covers a tick that is
+skipped while the previous one still runs. The lead defaults to 90 and must be
+an integer from 60 plus one tick (75 at the default 15 s tick) through
+`MM_ORDER_LIFETIME_S` minus 60 minus one tick, so a take served two ticks after
+the last check still finds 60 s. A cancelled rung stays retained until its
+signed expiry plus the 300 s grace, and its replacement is one more retained
+record: at the defaults a listing holds up to four retained records at a time.
+The maker refuses to start when this turnover alone could fill the budget of
+60: the number of listings (both directions, `MM_ORDERS_PER_LEVEL` times the
+orders per direction of each asset) times
+`floor((lifetime + 300) / (lifetime - lead - tick + 1)) + 1` must stay at or
+below 60. Fills and reprices add records beyond that and wait on the budget as
+before.
+
 Rate limits and unavailable create responses use a shared bounded retry delay.
 Retries reuse the exact persisted order proof and capability. `/health` includes
 sanitized `quoteAdmission` state; upstream admission backoff reports degraded

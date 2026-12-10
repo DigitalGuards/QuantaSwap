@@ -3,6 +3,8 @@
 import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+const relay = vi.hoisted(() => ({ storedSession: false }));
+
 vi.mock("@qrlwallet/connect", () => {
   class QRLConnectMock {
     private readonly handlers = new Map<string, Set<(...args: unknown[]) => void>>();
@@ -12,7 +14,7 @@ vi.mock("@qrlwallet/connect", () => {
     getChannelId = vi.fn(() => "relay-channel");
     getConnectionURI = vi.fn(async () => "qrlconnect://relay-channel");
     getStatus = vi.fn(() => "disconnected");
-    hasStoredSession = vi.fn(() => false);
+    hasStoredSession = vi.fn(() => relay.storedSession);
     isConnected = vi.fn(() => false);
     isMobile = vi.fn(() => false);
     newConnection = vi.fn(async () => "qrlconnect://fresh-channel");
@@ -42,6 +44,7 @@ vi.mock("@qrlwallet/connect", () => {
   };
 });
 
+import { rememberInjectedWallet, rememberedInjectedWallet } from "@/lib/injectedWalletMemory";
 import { useQrlWallet } from "./useQrlWallet";
 
 type ProviderRequest = { method: string; params?: unknown[] | object };
@@ -50,10 +53,14 @@ type ProviderHandler = (...args: unknown[]) => void;
 class FakeQrlProvider {
   private readonly handlers = new Map<string, Set<ProviderHandler>>();
 
-  constructor(private readonly requestAccounts: () => Promise<unknown>) {}
+  constructor(
+    private readonly requestAccounts: () => Promise<unknown>,
+    private readonly accounts: () => Promise<unknown> = () => Promise.resolve([]),
+  ) {}
 
   request = vi.fn(async ({ method }: ProviderRequest) => {
     if (method === "qrl_requestAccounts") return this.requestAccounts();
+    if (method === "qrl_accounts") return this.accounts();
     throw new Error(`Unexpected provider method: ${method}`);
   });
 
@@ -68,8 +75,46 @@ class FakeQrlProvider {
   }
 }
 
+const extensionAccount = `Q${"ab".repeat(64)}`;
+const otherAccount = `Q${"cd".repeat(64)}`;
+const listenerCleanups: (() => void)[] = [];
+
+function extensionDetail(
+  provider: FakeQrlProvider,
+  uuid = "myqrlwallet-extension",
+  rdns = "com.qrlwallet.extension",
+  name = "MyQRLWallet Extension",
+) {
+  return { info: { uuid, name, icon: "data:image/png;base64,", rdns }, provider };
+}
+
+function announceOnRequest(...details: ReturnType<typeof extensionDetail>[]) {
+  const announce = () => {
+    for (const detail of details) {
+      window.dispatchEvent(new CustomEvent("eip6963:announceProvider", { detail }));
+    }
+  };
+  window.addEventListener("eip6963:requestProvider", announce);
+  listenerCleanups.push(() => window.removeEventListener("eip6963:requestProvider", announce));
+}
+
+function requestedMethods(provider: FakeQrlProvider): string[] {
+  return provider.request.mock.calls.map(([args]) => args.method);
+}
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
 afterEach(() => {
   cleanup();
+  listenerCleanups.splice(0).forEach((dispose) => dispose());
+  sessionStorage.clear();
+  relay.storedSession = false;
 });
 
 describe("useQrlWallet extension lifecycle", () => {
@@ -257,5 +302,125 @@ describe("useQrlWallet picker rows", () => {
 
     window.removeEventListener("eip6963:requestProvider", announce);
     unmount();
+  });
+});
+
+describe("useQrlWallet extension restore after a reload", () => {
+  it("reconnects the extension this tab had connected with qrl_accounts and no prompt", async () => {
+    const provider = new FakeQrlProvider(
+      () => Promise.resolve([extensionAccount]),
+      () => Promise.resolve([extensionAccount]),
+    );
+    const detail = extensionDetail(provider);
+    announceOnRequest(detail);
+    const before = renderHook(() => useQrlWallet());
+    await act(() => before.result.current.connectWallet(detail.info.uuid));
+    expect(before.result.current.status).toBe("connected");
+    expect(rememberedInjectedWallet("qrl")).toBe("com.qrlwallet.extension");
+    before.unmount();
+    provider.request.mockClear();
+
+    const { result } = renderHook(() => useQrlWallet());
+    await waitFor(() => expect(result.current.status).toBe("connected"));
+    expect(result.current.account).toBe(extensionAccount);
+    expect(result.current.kind).toBe("extension");
+    expect(result.current.rdns).toBe("com.qrlwallet.extension");
+    expect(result.current.error).toBeNull();
+    expect(requestedMethods(provider)).toEqual(["qrl_accounts"]);
+  });
+
+  it.each([
+    ["answers no account", () => Promise.resolve([])],
+    ["fails the check", () => Promise.reject(new Error("Extension unavailable"))],
+  ])("forgets a remembered extension that %s, without an error", async (_case, answer) => {
+    rememberInjectedWallet("qrl", "com.qrlwallet.extension");
+    const provider = new FakeQrlProvider(() => Promise.resolve([extensionAccount]), answer);
+    announceOnRequest(extensionDetail(provider));
+    const { result } = renderHook(() => useQrlWallet());
+    await waitFor(() => expect(rememberedInjectedWallet("qrl")).toBeNull());
+    expect(requestedMethods(provider)).toEqual(["qrl_accounts"]);
+    expect(result.current.status).toBe("disconnected");
+    expect(result.current.account).toBeNull();
+    expect(result.current.kind).toBeNull();
+    expect(result.current.error).toBeNull();
+  });
+
+  it("forgets the extension on an explicit disconnect, so the next reload stays disconnected", async () => {
+    const provider = new FakeQrlProvider(
+      () => Promise.resolve([extensionAccount]),
+      () => Promise.resolve([extensionAccount]),
+    );
+    const detail = extensionDetail(provider);
+    announceOnRequest(detail);
+    const before = renderHook(() => useQrlWallet());
+    await act(() => before.result.current.connectWallet(detail.info.uuid));
+    expect(rememberedInjectedWallet("qrl")).toBe("com.qrlwallet.extension");
+    await act(() => before.result.current.disconnect());
+    expect(before.result.current.status).toBe("disconnected");
+    expect(rememberedInjectedWallet("qrl")).toBeNull();
+    before.unmount();
+    provider.request.mockClear();
+
+    const { result } = renderHook(() => useQrlWallet());
+    expect(result.current.wallets).toHaveLength(1);
+    expect(result.current.status).toBe("disconnected");
+    expect(provider.request).not.toHaveBeenCalled();
+  });
+
+  it("forgets the extension when the extension ends the grant", async () => {
+    const provider = new FakeQrlProvider(() => Promise.resolve([extensionAccount]));
+    const detail = extensionDetail(provider);
+    announceOnRequest(detail);
+    const { result } = renderHook(() => useQrlWallet());
+    await act(() => result.current.connectWallet(detail.info.uuid));
+    expect(rememberedInjectedWallet("qrl")).toBe("com.qrlwallet.extension");
+    act(() => provider.emit("accountsChanged", []));
+    expect(result.current.status).toBe("disconnected");
+    expect(rememberedInjectedWallet("qrl")).toBeNull();
+  });
+
+  it("lets a wallet the user chooses during the restore win", async () => {
+    rememberInjectedWallet("qrl", "com.qrlwallet.extension");
+    const late = deferred<unknown>();
+    const remembered = new FakeQrlProvider(
+      () => Promise.resolve([extensionAccount]),
+      () => late.promise,
+    );
+    const other = new FakeQrlProvider(() => Promise.resolve([otherAccount]));
+    const otherDetail = extensionDetail(other, "qrl-web3-wallet", "theqrl.org", "QRL Web3 Wallet");
+    announceOnRequest(extensionDetail(remembered), otherDetail);
+    const { result } = renderHook(() => useQrlWallet());
+    expect(requestedMethods(remembered)).toEqual(["qrl_accounts"]);
+    act(() => result.current.connect());
+    await act(() => result.current.connectWallet(otherDetail.info.uuid));
+    expect(result.current.account).toBe(otherAccount);
+    await act(async () => {
+      late.resolve([extensionAccount]);
+      await late.promise;
+    });
+    expect(result.current.account).toBe(otherAccount);
+    expect(result.current.rdns).toBe("theqrl.org");
+    expect(rememberedInjectedWallet("qrl")).toBe("theqrl.org");
+    expect(requestedMethods(remembered)).toEqual(["qrl_accounts"]);
+  });
+
+  it("leaves a stored relay session to the SDK and restores the extension only without one", async () => {
+    rememberInjectedWallet("qrl", "com.qrlwallet.extension");
+    const provider = new FakeQrlProvider(
+      () => Promise.resolve([extensionAccount]),
+      () => Promise.resolve([extensionAccount]),
+    );
+    announceOnRequest(extensionDetail(provider));
+    relay.storedSession = true;
+    const withRelay = renderHook(() => useQrlWallet());
+    expect(withRelay.result.current.wallets).toHaveLength(1);
+    expect(withRelay.result.current.status).toBe("disconnected");
+    expect(provider.request).not.toHaveBeenCalled();
+    withRelay.unmount();
+
+    relay.storedSession = false;
+    const { result } = renderHook(() => useQrlWallet());
+    await waitFor(() => expect(result.current.status).toBe("connected"));
+    expect(requestedMethods(provider)).toEqual(["qrl_accounts"]);
   });
 });

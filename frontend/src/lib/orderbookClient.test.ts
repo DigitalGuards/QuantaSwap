@@ -106,6 +106,61 @@ describe("endpoint-bound order book client", () => {
     await expect(client.get(order.id)).rejects.toThrow(/invalid response/);
   });
 
+  it("reads the maker's broadcast lock with the share token, and takes only a well-formed one", async () => {
+    const qrlHash = `0x${"5a".repeat(64)}`;
+    const ethHash = `0x${"6b".repeat(32)}`;
+    const answers: unknown[] = [
+      { lockSent: { leg: "qrl", txHash: qrlHash, sentAt: 1_800_000_000 } },
+      { lockSent: { leg: "eth", txHash: ethHash, sentAt: 1 } },
+      { lockSent: null },
+    ];
+    const request = vi.fn<(input: RequestInfo | URL, init?: RequestInit) => Promise<Response>>(() =>
+      Promise.resolve(response(answers.shift())),
+    );
+    const client = new OrderbookClient(
+      { id: "community", apiBase: "https://mirror.test/api" },
+      { fetch: request },
+    );
+    await expect(client.lockSent(order.id, "dd".repeat(32))).resolves.toEqual({
+      leg: "qrl",
+      txHash: qrlHash,
+      sentAt: 1_800_000_000,
+    });
+    expect(request.mock.calls[0]?.[0]).toBe("https://mirror.test/api/orders/order-1/lock-sent");
+    expect(request.mock.calls[0]?.[1]?.method).toBe("GET");
+    expect(request.mock.calls[0]?.[1]?.headers).toEqual({ "X-Share-Token": "dd".repeat(32) });
+    await expect(client.lockSent(order.id)).resolves.toEqual({
+      leg: "eth",
+      txHash: ethHash,
+      sentAt: 1,
+    });
+    expect(request.mock.calls[1]?.[1]?.headers).toEqual({});
+    await expect(client.lockSent(order.id)).resolves.toBeNull();
+  });
+
+  it.each([
+    null,
+    {},
+    { lockSent: undefined },
+    { lockSent: null, extra: 1 },
+    { lockSent: { leg: "eth", txHash: `0x${"6b".repeat(32)}` } },
+    { lockSent: { leg: "eth", txHash: `0x${"6b".repeat(32)}`, sentAt: 1, note: "x" } },
+    { lockSent: { leg: "sol", txHash: `0x${"6b".repeat(32)}`, sentAt: 1 } },
+    { lockSent: { leg: "eth", txHash: `0x${"5a".repeat(64)}`, sentAt: 1 } },
+    { lockSent: { leg: "eth", txHash: `0x${"6B".repeat(32)}`, sentAt: 1 } },
+    { lockSent: { leg: "qrl", txHash: `0x${"5a".repeat(48)}`, sentAt: 1 } },
+    { lockSent: { leg: "qrl", txHash: "javascript:alert(1)", sentAt: 1 } },
+    { lockSent: { leg: "eth", txHash: `0x${"6b".repeat(32)}`, sentAt: -1 } },
+    { lockSent: { leg: "eth", txHash: `0x${"6b".repeat(32)}`, sentAt: 1.5 } },
+    { lockSent: { leg: "eth", txHash: `0x${"6b".repeat(32)}`, sentAt: "1" } },
+  ])("rejects a malformed broadcast-lock answer: %j", async (value) => {
+    const client = new OrderbookClient(
+      { id: "primary", apiBase: "/api" },
+      { fetch: () => Promise.resolve(response(value)) },
+    );
+    await expect(client.lockSent(order.id)).rejects.toThrow(/invalid response/);
+  });
+
   it("requires a taker capability on a successful accept response", async () => {
     const client = new OrderbookClient(
       { id: "primary", apiBase: "/api" },

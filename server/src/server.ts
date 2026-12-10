@@ -42,6 +42,8 @@ import {
 } from "./admission.js";
 import { ApiError, OrderStore, OrderStorePersistenceError } from "./store.js";
 import { verifyOrderV1 } from "./order-signing.js";
+import { SpotPriceCache } from "./prices.js";
+import { LockSentTable, parseLockSentReport } from "./lock-sent.js";
 import { QuoteTable, RequestTable } from "./quotes.js";
 import { BoundedSseWriter } from "./stream.js";
 
@@ -96,6 +98,7 @@ const federationResponseCache = new FederationResponseCache({
   ttlMs: 5_000,
 });
 const serializedFederationPages = new WeakMap<FederationPage, string>();
+const spotPriceCache = new SpotPriceCache();
 
 function windowFor(ip: string): {
   windowStart: number;
@@ -644,6 +647,9 @@ const quoteTable = new QuoteTable({
   reserved: config.quoteReservedAccounts,
 });
 const requestTable = new RequestTable({ now: bookClockS, quotes: quoteTable });
+// The maker's broadcast initiator lock, held for the swap page until the chain
+// shows the lock. Memory only as well: see lock-sent.ts.
+const lockSentTable = new LockSentTable({ now: bookClockS });
 
 function bodyMember(body: Record<string, unknown>, key: string): unknown {
   return body[key];
@@ -881,6 +887,7 @@ function corsMode(method: string, path: string): CorsMode {
   return method === "GET" &&
     (path === "/api/health" ||
       path === "/api/status" ||
+      path === "/api/prices" ||
       path === "/api/orders" ||
       path === "/api/quotes" ||
       path === "/api/orders/stream" ||
@@ -1007,6 +1014,11 @@ async function dispatch(
       },
       federation: peerSync.status(),
     });
+    return;
+  }
+  if (method === "GET" && path === "/api/prices") {
+    const prices = await spotPriceCache.get();
+    sendJson(res, 200, prices);
     return;
   }
   if (method === "GET" && path === "/api/federation/v2/events") {
@@ -1288,6 +1300,39 @@ async function dispatch(
       });
       return;
     }
+  }
+
+  const lockSentMatch = /^\/api\/orders\/([^/]+)\/lock-sent$/.exec(path);
+  if (lockSentMatch && (method === "GET" || method === "POST")) {
+    const id = lockSentMatch[1] ?? "";
+    if (!ORDER_ID_RE.test(id)) throw new ApiError(404, "order not found");
+    if (method === "GET") {
+      // Gated exactly like GET /api/orders/:id: without its share token a
+      // private order answers the same 404 as an id that does not exist.
+      const share = req.headers["x-share-token"];
+      store.get(id, typeof share === "string" ? share : undefined);
+      lockSentTable.retain((orderId) => store.lockingUnderSignedFill(orderId));
+      sendJson(res, 200, { lockSent: lockSentTable.read(id) });
+      return;
+    }
+    const body = await readJsonBody(req, res, ip, lane);
+    // The header wins over a token in the body, as on the sibling maker
+    // routes.
+    const headerToken = req.headers["x-maker-token"];
+    await withMutationSlot(res, ip, lane, async () => {
+      const leg = store.lockReportLeg(
+        id,
+        typeof headerToken === "string" ? headerToken : body.token,
+      );
+      const report = parseLockSentReport(body, leg);
+      lockSentTable.retain((orderId) => store.lockingUnderSignedFill(orderId));
+      // Nothing is persisted, flushed or sent to the feed.
+      sendJson(res, 200, {
+        lockSent: lockSentTable.record(id, report.leg, report.txHash),
+      });
+      await Promise.resolve();
+    });
+    return;
   }
 
   const match =

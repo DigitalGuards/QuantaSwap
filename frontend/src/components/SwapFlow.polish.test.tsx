@@ -257,6 +257,18 @@ describe("swap screen polish", () => {
     expect(screen.queryByText(/view pending transaction on explorer/)).toBeNull();
   });
 
+  it("names the agreed refund time while the maker's lock is not on chain", async () => {
+    // The contract reads an empty swap back with timeout 0 before the lock.
+    legTimeoutIn.eth = -NOW;
+    renderFlow("taker");
+    await screen.findByTestId("swap-now");
+    const esc = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const agreed = new Date((NOW + 7200) * 1000).toLocaleTimeString();
+    const epoch = new Date(0).toLocaleTimeString();
+    await screen.findByText(new RegExp(`take it back after ${esc(agreed)}`));
+    expect(screen.queryByText(new RegExp(`take it back after ${esc(epoch)}`))).toBeNull();
+  });
+
   it("titles the card by the outcome", async () => {
     legStatus.eth = 1;
     legStatus.qrl = 1;

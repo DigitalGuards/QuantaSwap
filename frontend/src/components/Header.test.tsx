@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { MemoryRouter } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { QRL_LEG } from "@/config";
@@ -33,5 +33,31 @@ describe("Header connected-wallet identities", () => {
     expect(qrlLink.textContent).toContain("QRL");
     expect(qrlLink.textContent).toContain("Q11111111...33333333...55555555");
     expect(qrlLink.textContent).not.toContain(QRL_ADDRESS);
+  });
+
+  it("shows only Swap and How it works navigation links and toggles the day/night switch", () => {
+    const onToggleTheme = vi.fn();
+    render(
+      <MemoryRouter>
+        <Header
+          ethAccount={null}
+          onConnectEth={vi.fn()}
+          onDisconnectEth={vi.fn()}
+          qrlAccount={null}
+          qrlStatus="disconnected"
+          onConnectQrl={vi.fn()}
+          onDisconnectQrl={vi.fn()}
+          theme="light"
+          onToggleTheme={onToggleTheme}
+        />
+      </MemoryRouter>,
+    );
+
+    expect(screen.queryByText("Sandbox")).toBeNull();
+    expect(screen.getAllByText("Swap").length).toBeGreaterThan(0);
+    expect(screen.getAllByText("How it works").length).toBeGreaterThan(0);
+
+    fireEvent.click(screen.getByRole("button", { name: "Switch to dark mode" }));
+    expect(onToggleTheme).toHaveBeenCalledOnce();
   });
 });

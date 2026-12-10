@@ -238,7 +238,7 @@ export function SwapStatusPage({ eth: ethWallet, qrl: qrlWallet, swap, setSwap }
 
   if (own && swap !== null) {
     return (
-      <div className="page-enter mx-auto max-w-md space-y-4 pt-10 pb-16">
+      <div className="page-enter mx-auto max-w-3xl space-y-4 pt-6 pb-16 sm:pt-8">
         <SwapFlow
           key={swap.hashlock ?? swap.orderId}
           swap={swap}

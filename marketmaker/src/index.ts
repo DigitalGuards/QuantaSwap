@@ -25,7 +25,13 @@ import {
   type LegRpc,
 } from "./htlc.js";
 import { OrderBookClient } from "./orderbook.js";
-import { PriceFeed, coingeckoSource, coinpaprikaSource } from "./price.js";
+import {
+  PriceFeed,
+  biconomySource,
+  coingeckoSource,
+  coinpaprikaSource,
+  mexcSource,
+} from "./price.js";
 import { ProtocolSigner } from "./protocol-signing.js";
 import {
   StateFile,
@@ -103,8 +109,17 @@ const short = (id: string): string => id.slice(0, 8);
 const log = (...args: unknown[]) => {
   console.log(`[mm ${new Date().toISOString()}]`, ...args);
 };
+const priceSources =
+  cfg.priceFeed === "coingecko"
+    ? [coingeckoSource(), coinpaprikaSource(cfg.priceFallbackIntervalS)]
+    : [
+        mexcSource(),
+        biconomySource(),
+        coingeckoSource(),
+        coinpaprikaSource(cfg.priceFallbackIntervalS),
+      ];
 const feed = new PriceFeed({
-  sources: [coingeckoSource(), coinpaprikaSource(cfg.priceFallbackIntervalS)],
+  sources: priceSources,
   refreshS: cfg.priceRefreshS,
   maxAgeS: cfg.priceMaxAgeS,
   staticMilli: cfg.priceFeed === "off" ? cfg.midPriceMilli : null,
@@ -276,7 +291,7 @@ async function main(): Promise<void> {
   log(
     `balances eth=${await eth.balance()} qrl=${await qrl.balance()} | ` +
       `max inflight ${cfg.maxInflight}, ${cfg.ordersPerLevel} listing(s)/rung, ` +
-      `price ${cfg.priceFeed === "off" ? `static ${cfg.midPriceMilli} milli (ETH pair only)` : `${cfg.priceFeed} feed (coinpaprika fallback, >= ${cfg.priceFallbackIntervalS}s apart), reprice > ${cfg.repriceThresholdBps} bps drift`}`,
+      `price ${cfg.priceFeed === "off" ? `static ${cfg.midPriceMilli} milli (ETH pair only)` : `${priceSources.map((s) => s.name).join(" -> ")} feed (coinpaprika >= ${cfg.priceFallbackIntervalS}s apart), reprice > ${cfg.repriceThresholdBps} bps drift`}`,
   );
   for (const asset of cfg.assets) {
     const info = assetInfo(asset);

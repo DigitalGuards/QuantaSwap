@@ -6,7 +6,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { assetInfo, type AssetSymbol } from "./assets.js";
 import type { Config } from "./config.js";
-import type { LegSender } from "./chains.js";
+import type { LegSender, SendOptions } from "./chains.js";
 import { cancelOpenListing } from "./drain.js";
 import {
   NATIVE_TOKEN,
@@ -181,6 +181,31 @@ export function createMakerEngine(deps: EngineDeps): MakerEngine {
     return managed.protocol?.order.visibility === "private"
       ? (managed.token ?? undefined)
       : undefined;
+  }
+
+  /**
+   * Send options for this order's initiator lock: the moment the node holds
+   * the lock, its hash goes to the book, so the taker's page can link it
+   * during the block or so before the chain shows it. Display only, and best
+   * effort: the post never delays or fails the lock, and a book that refuses
+   * it or cannot be reached costs the link and one log line. Only an order
+   * under a maker-signed fill is reported, since the book takes no other.
+   */
+  function lockReport(managed: ManagedOrder, leg: LegKey): SendOptions {
+    const token = managed.token;
+    if (managed.protocol?.fillProof === undefined || token === null) return {};
+    return {
+      onSent: (hash) => {
+        book
+          .lockSent(managed.id, token, { leg, txHash: hash.toLowerCase() })
+          .catch((err: unknown) => {
+            log(
+              `order ${short(managed.id)} lock not reported to the book:`,
+              err instanceof Error ? err.message : err,
+            );
+          });
+      },
+    };
   }
 
   async function cancelManaged(managed: ManagedOrder): Promise<OrderView> {
@@ -556,18 +581,51 @@ export function createMakerEngine(deps: EngineDeps): MakerEngine {
         state.delete(managed.id);
         return view;
       }
-      if (bookStatus === "gone") return view;
+      // Past its signed expiry the book takes no cancellation: it refuses one
+      // as expired and later drops the row. Nothing is left to publish then,
+      // so the record goes, unless a selected proposal or a fill holds it.
+      const unheld =
+        protocol.selectedIntent === undefined &&
+        protocol.fillProof === undefined;
+      if (bookStatus === "gone") {
+        if (unheld && protocol.orderAuth.expiresAt <= nowS()) {
+          state.delete(managed.id);
+          log(
+            `order ${short(managed.id)} expired before its signed cancellation landed`,
+          );
+        }
+        return view;
+      }
       if (bookStatus !== "open") {
         throw new Error(
           `order ${short(managed.id)} conflicts with its signed cancellation`,
         );
       }
-      await book.cancelSigned(
-        managed.id,
-        protocol.cancelProof,
-        { order: protocol.order, auth: protocol.orderAuth },
-        privateMakerToken(managed),
-      );
+      try {
+        await book.cancelSigned(
+          managed.id,
+          protocol.cancelProof,
+          { order: protocol.order, auth: protocol.orderAuth },
+          privateMakerToken(managed),
+        );
+      } catch (error) {
+        const refusedAsExpired =
+          error instanceof OrderGoneError ||
+          (error instanceof Error &&
+            error.message === "referenced order is expired");
+        if (
+          !refusedAsExpired ||
+          !unheld ||
+          protocol.orderAuth.expiresAt > nowS()
+        ) {
+          throw error;
+        }
+        state.delete(managed.id);
+        log(
+          `order ${short(managed.id)} expired before its signed cancellation landed`,
+        );
+        return view;
+      }
       state.delete(managed.id);
       log(`order ${short(managed.id)} signed cancellation published`);
       return view;
@@ -708,7 +766,39 @@ export function createMakerEngine(deps: EngineDeps): MakerEngine {
               },
             ),
         );
-        if (selectedNow === null) return view;
+        if (selectedNow === null) {
+          // Proposals are served above, so this runs only when none is
+          // valid. A ladder rung near its signed expiry is withdrawn here and
+          // refill reposts its level in this tick: a take in the rung's last
+          // minute would meet the expiry check below and be cancelled. The
+          // extra tick covers a skipped tick: a take served two ticks after
+          // this check still finds at least the lead minus one tick, which
+          // the config keeps at 60 s or more.
+          const lifeLeftS = protocol.orderAuth.expiresAt - nowS();
+          if (
+            managed.request !== undefined ||
+            lifeLeftS >= cfg.orderRefreshLeadS + Math.ceil(cfg.tickMs / 1000)
+          )
+            return view;
+          try {
+            await cancelManaged(managed);
+          } catch (err) {
+            if (!(err instanceof OrderGoneError)) {
+              // Keep the record with its persisted cancellation for the next
+              // tick. Its level stays reserved, so no second rung is posted.
+              log(
+                `order ${short(managed.id)} refresh cancel failed, keeping to retry:`,
+                err instanceof Error ? err.message : err,
+              );
+              return view;
+            }
+          }
+          state.delete(managed.id);
+          log(
+            `order ${short(managed.id)} refreshed off the book with ${lifeLeftS}s of signed life left`,
+          );
+          return view;
+        }
 
         // The fill gate runs before the selection reaches disk: a declined
         // proposal leaves no selected intent behind, which a stored
@@ -1002,6 +1092,8 @@ export function createMakerEngine(deps: EngineDeps): MakerEngine {
               managed.initiatorTimeout,
             ),
             0n,
+            undefined,
+            lockReport(managed, "eth"),
           );
           log(
             `order ${short(managed.id)} locked ${managed.asset} on ${iLeg} leg, tx ${hash}`,
@@ -1018,6 +1110,8 @@ export function createMakerEngine(deps: EngineDeps): MakerEngine {
             managed.initiatorTimeout,
           ),
           BigInt(managed.fromAmount),
+          undefined,
+          lockReport(managed, iLeg),
         );
         log(`order ${short(managed.id)} locked ${iLeg} leg, tx ${hash}`);
         break;
@@ -1081,10 +1175,31 @@ export function createMakerEngine(deps: EngineDeps): MakerEngine {
             `order ${short(managed.id)} claimed ${iLeg} leg for the taker (sponsored gas), tx ${hash}`,
           );
         } catch (err) {
-          log(
-            `order ${short(managed.id)} sponsored claim skipped:`,
-            err instanceof Error ? err.message : err,
-          );
+          // The usual cause is benign: the taker's own claim was already in
+          // flight when the preflight passed, and it landed first. The send
+          // also throws when the receipt wait times out after the broadcast,
+          // and the maker's own claim can still be mined after that. Re-read
+          // the escrow so a claimed leg is not logged as a failure, and name
+          // no claimer, because the read cannot tell the two cases apart. A
+          // read error falls back to the original message; nothing here is
+          // retried or decided.
+          let claimedAlready = false;
+          try {
+            const now = await getSwapState(legRpc[iLeg], managed.hashlock);
+            claimedAlready = now.status === SwapStatus.Claimed;
+          } catch {
+            // Unknown state: keep the original message.
+          }
+          if (claimedAlready) {
+            log(
+              `order ${short(managed.id)} sponsored claim not needed: the ${iLeg} leg is already claimed`,
+            );
+          } else {
+            log(
+              `order ${short(managed.id)} sponsored claim skipped:`,
+              err instanceof Error ? err.message : err,
+            );
+          }
         }
         break;
       }

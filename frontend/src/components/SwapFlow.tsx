@@ -46,7 +46,7 @@ import {
   swapCreditScanSinceS,
   type ActiveSwap,
 } from "@/lib/activeSwap";
-import { getOrder, type OrderView } from "@/lib/orderbook";
+import { getLockSent, getOrder, type OrderView } from "@/lib/orderbook";
 import { verifyTakerFill } from "@/components/signedOrderFlow";
 import {
   CLAIM_CUTOFF_ISSUE,
@@ -408,6 +408,33 @@ export function SwapFlow({
     };
   }, [orderId, swap.shareToken, swap.bookId]);
 
+  // The counterparty's initiator lock as its maker broadcast it. A block can
+  // take a minute to include it, so the book holds the hash the maker reported
+  // and step 1 links it as pending until the chain shows the lock. Display
+  // only: every step still waits for the chain read above. Asked on the same
+  // cadence while that step is someone else's and not done, then never again.
+  const firstStep = machine?.steps[0];
+  const watchMakerLock = firstStep?.key === "lock-initiator" && !firstStep.own && !firstStep.done;
+  const [makerLockHash, setMakerLockHash] = useState<string | null>(null);
+  useEffect(() => {
+    if (!orderId || !watchMakerLock) return undefined;
+    let stop = false;
+    const poll = async () => {
+      try {
+        const sent = await getLockSent(orderId, swap.shareToken ?? undefined, swap.bookId);
+        if (!stop) setMakerLockHash(sent !== null && sent.leg === iLeg ? sent.txHash : null);
+      } catch {
+        // No link this time; the chain read is unaffected.
+      }
+    };
+    void poll();
+    const t = setInterval(() => void poll(), 5000);
+    return () => {
+      stop = true;
+      clearInterval(t);
+    };
+  }, [orderId, watchMakerLock, swap.shareToken, swap.bookId, iLeg]);
+
   // The accounts an own lock must come from, and the escrow's on-chain
   // initiator, which is the only account the contract lets assign(). Plain
   // strings, so the senders below are not rebuilt on every refresh.
@@ -757,7 +784,10 @@ export function SwapFlow({
     `${key.startsWith("lock") ? "lock" : key.startsWith("assign") ? "assign" : "claim"}-${leg}`;
 
   // Presentation for each machine step: copy, action wiring, pending text.
-  const initiatorRefundAt = iState?.timeout ?? initiatorTimeout;
+  // Before the lock lands the contract reads an empty swap with timeout 0,
+  // which would print as the Unix epoch; the agreed timeout stands until then.
+  const initiatorRefundAt =
+    iState !== undefined && iState.timeout > 0 ? iState.timeout : initiatorTimeout;
 
   const presentation: Record<
     StepModel["key"],
@@ -1092,7 +1122,7 @@ export function SwapFlow({
             </Link>
           </span>
         </div>
-        <div className="space-y-1.5 text-sm text-muted-foreground">
+        <div className="flex flex-col gap-1.5 text-sm text-muted-foreground sm:flex-row sm:flex-wrap sm:gap-x-6">
           <div className="flex items-center gap-2">
             <span>
               {iPlan.symbol} on {iCfg.name}
@@ -1210,7 +1240,9 @@ export function SwapFlow({
           const pendingHash =
             step.own || makerSponsorStep
               ? (sentTx[actionKey(step.key, step.leg)]?.hash ?? null)
-              : null;
+              : step.key === "lock-initiator"
+                ? makerLockHash
+                : null;
           const linkHash = stepTxHash ?? (step.done ? null : pendingHash);
           const holdWin = step.own ? holdingWindows.find((w) => w.key === step.key) : undefined;
           const crossed =

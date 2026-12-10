@@ -153,6 +153,12 @@ export class FakeMakerBook extends OrderBookClient {
   failCreate = false;
   /** Fail the publication of a fill as an unreachable book does. */
   failFill = false;
+  /** Fail the publication of a signed cancellation as an unreachable book
+   *  does, leaving every other route working. */
+  failCancel = false;
+  /** Refuse a signed cancellation once the order's signed life is over, with
+   *  the real book's 400. */
+  refuseExpiredCancel = false;
   /** Answer the quote of this asset with a plain error (a 400). */
   rejectQuoteFor: string | null = null;
   /** Reject every quote with 409. */
@@ -161,6 +167,15 @@ export class FakeMakerBook extends OrderBookClient {
   filterExpired = true;
   /** Count of create calls that carried a body per order id. */
   readonly createBodies = new Map<string, Set<string>>();
+  /** Every broadcast-lock report the maker posted, accepted or not, in
+   *  order. */
+  readonly lockSentPosts: {
+    orderId: string;
+    body: unknown;
+    headerToken: string | undefined;
+  }[] = [];
+  /** Fail every broadcast-lock report as an unreachable book does. */
+  failLockSent = false;
 
   constructor(private readonly clock: () => number) {
     super("http://book.invalid/api", 1_000);
@@ -351,6 +366,35 @@ export class FakeMakerBook extends OrderBookClient {
       if (row === undefined) throw new OrderGoneError("order not found");
       return { order: this.view(row) };
     }
+    if (method === "POST" && action === "lock-sent") {
+      const headerToken = headers["X-Maker-Token"];
+      this.lockSentPosts.push({ orderId: id, body, headerToken });
+      if (this.failLockSent) {
+        throw new OrderBookUnavailableError("order book is down");
+      }
+      // The real book's checks: the maker capability, then a signed fill
+      // that put the order in `locking`.
+      const row = this.orders.get(id);
+      if (row === undefined) throw new OrderGoneError("order not found");
+      if (headerToken !== row.makerToken) {
+        throw new Error("invalid maker token");
+      }
+      if (row.status !== "locking" || row.fill === null) {
+        throw new OrderBookConflictError(
+          "order has no maker-signed fill awaiting its lock",
+        );
+      }
+      if (
+        !isRecord(body) ||
+        typeof body.leg !== "string" ||
+        typeof body.txHash !== "string"
+      ) {
+        throw new Error("malformed lock report");
+      }
+      return {
+        lockSent: { leg: body.leg, txHash: body.txHash, sentAt: this.clock() },
+      };
+    }
     if (method === "POST" && action === "fill") {
       if (this.failFill) {
         throw new OrderBookUnavailableError("order book is down");
@@ -372,7 +416,16 @@ export class FakeMakerBook extends OrderBookClient {
       return { order: this.view(row) };
     }
     if (method === "POST" && action === "cancel/signed") {
+      if (this.failCancel) {
+        throw new OrderBookUnavailableError("order book is down");
+      }
       const row = this.find(id, headers, true);
+      if (
+        this.refuseExpiredCancel &&
+        this.clock() >= row.signed.auth.expiresAt
+      ) {
+        throw new Error("referenced order is expired");
+      }
       if (!isCancelBody(body)) throw new Error("malformed cancel body");
       const cancel = body;
       row.cancel = { cancel: cancel.cancel, auth: cancel.auth };

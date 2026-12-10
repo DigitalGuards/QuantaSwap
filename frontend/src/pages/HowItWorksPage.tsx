@@ -29,13 +29,7 @@ function Section({
   accent?: "secondary" | "blue";
 }) {
   return (
-    <Card
-      className={
-        accent === "secondary"
-          ? "border-l-2 border-l-secondary"
-          : "border-l-2 border-l-identity-accent"
-      }
-    >
+    <Card>
       <CardHeader className="pb-3">
         <CardTitle className="flex items-center gap-2 text-base">
           <Icon
@@ -84,14 +78,6 @@ export function HowItWorksPage() {
           every amount, receiver and deadline on the network before anything is locked. If the order
           book vanished mid-swap, your funds would still complete or come back through the contracts
           alone.
-        </p>
-        <p>
-          Curious how the steps below feel, without waiting for someone else? The{" "}
-          <Link to="/sandbox" className="text-identity-accent hover:underline">
-            Sandbox
-          </Link>{" "}
-          lets you play both sides of a swap from one browser and watch every step land on both
-          networks.
         </p>
       </Section>
 

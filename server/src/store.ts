@@ -3126,6 +3126,32 @@ export class OrderStore {
         );
   }
 
+  /**
+   * The leg the maker locks first, for a maker reporting its broadcast lock:
+   * 404 for an unknown order, 403 without the maker capability, 409 unless a
+   * maker-signed fill put the order in `locking`. Reads only. Nothing is
+   * swept or written, so a report stays out of the orders file and the feed.
+   */
+  lockReportLeg(id: string, token: unknown): "eth" | "qrl" {
+    const order = this.orders.get(id);
+    if (!order) throw new ApiError(404, "order not found");
+    this.authorized(order, { token });
+    if (!this.lockingUnderSignedFill(id)) {
+      throw new ApiError(
+        409,
+        "order has no maker-signed fill waiting for its lock",
+      );
+    }
+    return order.direction === "eth->qrl" ? "eth" : "qrl";
+  }
+
+  /** Whether the order waits for its maker's lock under a maker-signed fill,
+   *  the one state in which a broadcast-lock report means anything. */
+  lockingUnderSignedFill(id: string): boolean {
+    const order = this.orders.get(id);
+    return order?.status === "locking" && order.fill !== undefined;
+  }
+
   private authorized(order: Order, body: Record<string, unknown>): void {
     const token = body["token"];
     const valid =

@@ -6,6 +6,8 @@ WalletConnect uses the official quantaswap.io Reown project by default. That pub
 
 Only Ethereum Sepolia is requested. RPC reads keep using the existing Sepolia proxy. The transport loads when selected, or when restoring the user's previously selected WalletConnect session. Restoration checks an existing session without opening a pairing prompt. Disconnecting clears the remembered selection and closes the SDK session.
 
+A reload of the same tab reconnects the browser wallets the user had connected in it, once each wallet announces itself over EIP-6963: an installed Ethereum wallet through `eth_accounts`, the QRL browser extension through `qrl_accounts`. Neither request opens a prompt. A locked wallet, or one that no longer shares an account with the site, leaves the page disconnected without a message. The choice is kept in session storage, so a new tab starts disconnected. A disconnect from either side, or an empty account list, forgets it. A remembered WalletConnect pairing, and on the QRL leg a stored relay session, take priority: that load restores them through their own path and leaves the browser wallet disconnected.
+
 The QRL pairing component is `@qrlwallet/connect-ui`. Its release version and artifact integrity are pinned separately from the core `@qrlwallet/connect` SDK.
 
 ## HTLCv3 settlement gas, per wallet

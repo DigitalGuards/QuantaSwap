@@ -29,6 +29,7 @@ import {
   type LegKey,
 } from "@/config";
 import { useLegBalance } from "@/hooks/useLegBalance";
+import type { SpotPrices } from "@/hooks/useSpotPrices";
 import { saveActiveSwap, type ActiveSwap } from "@/lib/activeSwap";
 import { prelockEscrowIssue } from "@/lib/prelock";
 import type { OrderDraft } from "@/components/PostOrderCard";
@@ -67,6 +68,8 @@ interface Props {
   /** "Edit as my order": loads the clicked row's terms (viewer's
    *  perspective) into the post form instead of taking it. */
   onPrefill?: (draft: OrderDraft) => void;
+  /** Optional reference spot prices so QRL/ETH prices can display in ~USD. */
+  spotPrices?: SpotPrices | null;
 }
 
 interface BookRow {
@@ -88,6 +91,16 @@ const fmtPrice = (price: number, quoteDecimals: number): string =>
     minimumFractionDigits: 2,
     maximumFractionDigits: quoteDecimals === 18 ? 8 : 4,
   }).format(price);
+
+// Reference USD price per 1 QRL on QRL/ETH. Keeps 3 decimal places under $10
+// so narrow spread rungs remain distinct while reading cleanly at a glance.
+const fmtUsdPrice = (usd: number): string => {
+  const digits = usd < 0.1 ? 4 : usd < 10 ? 3 : 2;
+  return `~$${new Intl.NumberFormat("en-US", {
+    minimumFractionDigits: digits,
+    maximumFractionDigits: digits,
+  }).format(usd)}`;
+};
 
 const fmtAmount = (units: bigint, decimals: number): string => {
   const s = formatUnits(units, decimals);
@@ -135,6 +148,12 @@ function toRow(order: OrderView, asset: EthAsset): Omit<BookRow, "cumUnits"> {
   return { order, price, amountUnits, totalQrl };
 }
 
+// Depth bars scale against the near-spread levels (clamped at 100% deeper in
+// the book) so a single far-out whale order does not flatten top-of-book depth.
+const DEPTH_SCALE_LEVELS = 10;
+
+type SideView = "both" | "asks" | "bids";
+
 // Depth accumulates in the base (QRL), the axis both sides share.
 function cumulate(rows: Omit<BookRow, "cumUnits">[]): BookRow[] {
   let cum = 0n;
@@ -153,9 +172,12 @@ export function OrderBookPanel({
   takeDisabled,
   onTaken,
   onPrefill,
+  spotPrices = null,
 }: Props) {
   const [book, setBook] = useState<MirrorBookResult | null>(null);
   const [pair, setPair] = useState<EthAssetSymbol>("ETH");
+  const [sideView, setSideView] = useState<SideView>("both");
+  const [ethPriceUnit, setEthPriceUnit] = useState<"usd" | "eth">("usd");
   const [error, setError] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
   // A row clicked but not yet confirmed. Taking reserves the order and
@@ -179,6 +201,8 @@ export function OrderBookPanel({
   } | null>(null);
 
   const asset = ETH_ASSETS[pair];
+  const ethUsd = pair === "ETH" ? (spotPrices?.eth?.usd ?? null) : null;
+  const showUsd = ethUsd !== null && ethPriceUnit === "usd";
   const signingScheme = orderSigningSchemeForWallet(qrlWalletRdns);
   const orders = book?.orders ?? null;
   const ethBalance = useLegBalance("eth", ethAccount);
@@ -427,7 +451,10 @@ export function OrderBookPanel({
         .map((o) => toRow(o, asset))
         .sort((a, b) => b.price - a.price),
     );
-    const [askTop, bidTop] = [askRows.at(-1)?.cumUnits ?? 0n, bidRows.at(-1)?.cumUnits ?? 0n];
+    const askScaleRow = askRows[Math.min(askRows.length, DEPTH_SCALE_LEVELS) - 1];
+    const bidScaleRow = bidRows[Math.min(bidRows.length, DEPTH_SCALE_LEVELS) - 1];
+    const askTop = askScaleRow?.cumUnits ?? 0n;
+    const bidTop = bidScaleRow?.cumUnits ?? 0n;
     const bestAsk = askRows[0]?.price;
     const bestBid = bidRows[0]?.price;
     const m =
@@ -460,7 +487,7 @@ export function OrderBookPanel({
             : "Order discovery unavailable.";
 
   const Row = ({ row, side }: { row: BookRow; side: "ask" | "bid" }) => {
-    const depth = maxCum > 0n ? Number((row.cumUnits * 1000n) / maxCum) / 10 : 0;
+    const depth = maxCum > 0n ? Math.min(100, Number((row.cumUnits * 1000n) / maxCum) / 10) : 0;
     // Taking an ask buys QRL: the taker sends the quote asset. Taking a
     // bid sells QRL: the taker sends QRL.
     const give = side === "ask" ? asset.symbol : QRL_LEG.display;
@@ -471,6 +498,10 @@ export function OrderBookPanel({
     // and cap gating applies to the Confirm-take button, so the terms
     // stay inspectable and "Edit as my order" stays reachable.
     const selectable = !own && !takeDisabled;
+    const rateNote =
+      ethUsd !== null
+        ? ` · ${fmtPrice(row.price, asset.decimals)} ETH/QRL (${fmtUsdPrice(row.price * ethUsd)})`
+        : "";
     return (
       <button
         type="button"
@@ -479,7 +510,7 @@ export function OrderBookPanel({
         title={
           own
             ? "Your own order; manage it from your open-order card"
-            : `Take: you send ${side === "ask" ? fmtAmount(row.amountUnits, asset.decimals) : fmtAmount(row.totalQrl, 18)} ${give}, receive ${side === "ask" ? fmtAmount(row.totalQrl, 18) : fmtAmount(row.amountUnits, asset.decimals)} ${get} · maker ${shortAddr(row.order.makerEthAccount)}${offline ? " · maker offline right now, the swap may not start" : ""}`
+            : `Take: you send ${side === "ask" ? fmtAmount(row.amountUnits, asset.decimals) : fmtAmount(row.totalQrl, 18)} ${give}, receive ${side === "ask" ? fmtAmount(row.totalQrl, 18) : fmtAmount(row.amountUnits, asset.decimals)} ${get}${rateNote} · maker ${shortAddr(row.order.makerEthAccount)}${offline ? " · maker offline right now, the swap may not start" : ""}`
         }
         className={cn(
           "font-numeric relative grid w-full grid-cols-3 items-center gap-2 px-2 py-[5px] text-right text-xs",
@@ -499,7 +530,11 @@ export function OrderBookPanel({
         <span
           className={cn("relative text-left", side === "ask" ? "text-red-400" : "text-success")}
         >
-          {busyId === row.order.id ? "requesting…" : fmtPrice(row.price, asset.decimals)}
+          {busyId === row.order.id
+            ? "requesting…"
+            : showUsd
+              ? fmtUsdPrice(row.price * ethUsd)
+              : fmtPrice(row.price, asset.decimals)}
           {own ? (
             <span className="ml-1.5 rounded-sm bg-identity-accent/15 px-1 py-px text-[10px] font-medium text-identity-accent">
               yours
@@ -550,28 +585,62 @@ export function OrderBookPanel({
             </p>
           </div>
         </div>
-        <div className="flex gap-1 pt-1" role="tablist" aria-label="trading pair">
-          {ETH_ASSET_SYMBOLS.map((s) => (
-            <button
-              key={s}
-              type="button"
-              role="tab"
-              aria-selected={pair === s}
-              onClick={() => {
-                setPair(s);
-                setPending(null);
-                setError(null);
-              }}
-              className={cn(
-                "rounded-md px-2 py-1 text-xs font-medium",
-                pair === s
-                  ? "bg-muted/60 text-foreground"
-                  : "text-muted-foreground hover:bg-muted/40",
-              )}
-            >
-              QRL/{s}
-            </button>
-          ))}
+        <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+          <div
+            className="inline-flex w-fit gap-0.5 rounded-lg bg-muted p-0.5"
+            role="tablist"
+            aria-label="trading pair"
+          >
+            {ETH_ASSET_SYMBOLS.map((s) => (
+              <button
+                key={s}
+                type="button"
+                role="tab"
+                aria-selected={pair === s}
+                onClick={() => {
+                  setPair(s);
+                  setPending(null);
+                  setError(null);
+                }}
+                className={cn(
+                  "cursor-pointer rounded-md px-2.5 py-1 text-xs font-medium transition-colors",
+                  pair === s
+                    ? "bg-card text-foreground shadow-xs"
+                    : "text-muted-foreground hover:text-foreground",
+                )}
+              >
+                QRL/{s}
+              </button>
+            ))}
+          </div>
+          <div
+            className="inline-flex w-fit gap-0.5 rounded-lg bg-muted p-0.5"
+            role="group"
+            aria-label="Order book side filter"
+          >
+            {(
+              [
+                { key: "both", label: "Both" },
+                { key: "asks", label: "Asks" },
+                { key: "bids", label: "Bids" },
+              ] as const
+            ).map((opt) => (
+              <button
+                key={opt.key}
+                type="button"
+                aria-pressed={sideView === opt.key}
+                onClick={() => setSideView(opt.key)}
+                className={cn(
+                  "cursor-pointer rounded-md px-2 py-1 text-[11px] font-medium transition-colors",
+                  sideView === opt.key
+                    ? "bg-card text-foreground shadow-xs"
+                    : "text-muted-foreground hover:text-foreground",
+                )}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
         </div>
       </CardHeader>
       <CardContent className="space-y-0 px-3 pb-3">
@@ -730,7 +799,18 @@ export function OrderBookPanel({
         ) : null}
 
         <div className="grid grid-cols-3 gap-2 px-2 pb-1.5 text-right text-[11px] text-muted-foreground">
-          <span className="text-left">Price ({pair})</span>
+          {ethUsd !== null ? (
+            <button
+              type="button"
+              onClick={() => setEthPriceUnit((u) => (u === "usd" ? "eth" : "usd"))}
+              title="Switch price column between ~USD and ETH"
+              className="w-fit cursor-pointer text-left underline decoration-dotted underline-offset-2 transition-colors hover:text-foreground"
+            >
+              {showUsd ? "Price (~USD)" : "Price (ETH)"}
+            </button>
+          ) : (
+            <span className="text-left">Price ({pair})</span>
+          )}
           <span>Amount (Quanta)</span>
           <span>Total ({pair})</span>
         </div>
@@ -758,21 +838,36 @@ export function OrderBookPanel({
           </p>
         ) : (
           <>
-            <div className="flex flex-col-reverse">
-              {/* best ask renders nearest the spread */}
-              {asks.map((row) => (
-                <Row key={row.order.id} row={row} side="ask" />
-              ))}
-            </div>
-            {asks.length === 0 ? (
-              <p className="px-2 py-1 text-center text-[11px] text-muted-foreground">no asks</p>
+            {sideView !== "bids" ? (
+              asks.length === 0 ? (
+                <p className="px-2 py-2 text-center text-[11px] text-muted-foreground">no asks</p>
+              ) : (
+                <div
+                  data-testid="orderbook-asks-list"
+                  className={cn(
+                    "flex flex-col-reverse overflow-y-auto overscroll-contain",
+                    sideView === "asks" ? "max-h-[28rem]" : "max-h-56",
+                  )}
+                >
+                  {/* best ask renders nearest the spread and stays pinned at the scroll origin */}
+                  {asks.map((row) => (
+                    <Row key={row.order.id} row={row} side="ask" />
+                  ))}
+                </div>
+              )
             ) : null}
 
-            <div className="my-1 flex items-baseline justify-between border-y border-border/60 px-2 py-1.5">
+            <div className="my-1 flex items-baseline justify-between border-y border-border/60 bg-muted/40 px-2 py-1.5">
               <span className="font-numeric text-sm font-semibold">
-                {mid !== undefined ? fmtPrice(mid, asset.decimals) : "-"}
+                {mid !== undefined
+                  ? showUsd
+                    ? fmtUsdPrice(mid * ethUsd)
+                    : fmtPrice(mid, asset.decimals)
+                  : "-"}
                 <span className="ml-1.5 text-[11px] font-normal text-muted-foreground">
-                  QRL/{pair} mid
+                  {mid !== undefined && showUsd
+                    ? `${fmtPrice(mid, asset.decimals)} ETH`
+                    : `QRL/${pair} mid`}
                 </span>
               </span>
               <span className="text-[11px] text-muted-foreground">
@@ -780,11 +875,22 @@ export function OrderBookPanel({
               </span>
             </div>
 
-            {bids.map((row) => (
-              <Row key={row.order.id} row={row} side="bid" />
-            ))}
-            {bids.length === 0 ? (
-              <p className="px-2 py-1 text-center text-[11px] text-muted-foreground">no bids</p>
+            {sideView !== "asks" ? (
+              bids.length === 0 ? (
+                <p className="px-2 py-2 text-center text-[11px] text-muted-foreground">no bids</p>
+              ) : (
+                <div
+                  data-testid="orderbook-bids-list"
+                  className={cn(
+                    "overflow-y-auto overscroll-contain",
+                    sideView === "bids" ? "max-h-[28rem]" : "max-h-56",
+                  )}
+                >
+                  {bids.map((row) => (
+                    <Row key={row.order.id} row={row} side="bid" />
+                  ))}
+                </div>
+              )
             ) : null}
           </>
         )}
