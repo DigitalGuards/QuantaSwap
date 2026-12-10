@@ -728,13 +728,19 @@ function selectorOf(signature: string): string {
 
 /** A LegSender that applies calldata straight to a FakeHtlcChain, so a
  *  test exercises the engine without a node or a real signer. */
+/** One transaction a FakeLegSender sent. */
+export interface FakeSentRecord {
+  data: string;
+  value: bigint;
+  to?: string;
+  settlement?: boolean;
+  /** The hash handed to the caller's `onSent`; present only when the caller
+   *  passed one. */
+  reported?: string;
+}
+
 export class FakeLegSender implements LegSender {
-  readonly sent: {
-    data: string;
-    value: bigint;
-    to?: string;
-    settlement?: boolean;
-  }[] = [];
+  readonly sent: FakeSentRecord[] = [];
   private nativeBalance: bigint;
 
   constructor(
@@ -755,12 +761,13 @@ export class FakeLegSender implements LegSender {
     to?: string,
     options: SendOptions = {},
   ): Promise<string> {
-    this.sent.push({
+    const record: FakeSentRecord = {
       data,
       value: valueWei,
       ...(to === undefined ? {} : { to }),
       ...(options.settlement === true ? { settlement: true } : {}),
-    });
+    };
+    this.sent.push(record);
     // The real contract decides delivery from the gas the caller supplied, so
     // the fake is told whether the published buffer rode along.
     this.chain.suppliedGasBuffer = options.settlement === true;
@@ -775,7 +782,18 @@ export class FakeLegSender implements LegSender {
     }
     this.nativeBalance -= valueWei;
     // A QRL 2.0 transaction hash is 64 bytes, an Ethereum one 32.
-    return `0x${randomBytes(this.chain.leg === "qrl" ? 64 : 32).toString("hex")}`;
+    const hash = `0x${randomBytes(this.chain.leg === "qrl" ? 64 : 32).toString("hex")}`;
+    if (options.onSent !== undefined) {
+      // As the real legs do: the hash goes out once, before the send
+      // resolves, and a callback that throws never fails the send.
+      record.reported = hash;
+      try {
+        options.onSent(hash);
+      } catch {
+        // The transaction is already on its way.
+      }
+    }
+    return hash;
   }
 
   private applyQrvm(data: string, valueWei: bigint): void {

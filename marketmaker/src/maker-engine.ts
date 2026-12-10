@@ -6,7 +6,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { assetInfo, type AssetSymbol } from "./assets.js";
 import type { Config } from "./config.js";
-import type { LegSender } from "./chains.js";
+import type { LegSender, SendOptions } from "./chains.js";
 import { cancelOpenListing } from "./drain.js";
 import {
   NATIVE_TOKEN,
@@ -181,6 +181,31 @@ export function createMakerEngine(deps: EngineDeps): MakerEngine {
     return managed.protocol?.order.visibility === "private"
       ? (managed.token ?? undefined)
       : undefined;
+  }
+
+  /**
+   * Send options for this order's initiator lock: the moment the node holds
+   * the lock, its hash goes to the book, so the taker's page can link it
+   * during the block or so before the chain shows it. Display only, and best
+   * effort: the post never delays or fails the lock, and a book that refuses
+   * it or cannot be reached costs the link and one log line. Only an order
+   * under a maker-signed fill is reported, since the book takes no other.
+   */
+  function lockReport(managed: ManagedOrder, leg: LegKey): SendOptions {
+    const token = managed.token;
+    if (managed.protocol?.fillProof === undefined || token === null) return {};
+    return {
+      onSent: (hash) => {
+        book
+          .lockSent(managed.id, token, { leg, txHash: hash.toLowerCase() })
+          .catch((err: unknown) => {
+            log(
+              `order ${short(managed.id)} lock not reported to the book:`,
+              err instanceof Error ? err.message : err,
+            );
+          });
+      },
+    };
   }
 
   async function cancelManaged(managed: ManagedOrder): Promise<OrderView> {
@@ -1067,6 +1092,8 @@ export function createMakerEngine(deps: EngineDeps): MakerEngine {
               managed.initiatorTimeout,
             ),
             0n,
+            undefined,
+            lockReport(managed, "eth"),
           );
           log(
             `order ${short(managed.id)} locked ${managed.asset} on ${iLeg} leg, tx ${hash}`,
@@ -1083,6 +1110,8 @@ export function createMakerEngine(deps: EngineDeps): MakerEngine {
             managed.initiatorTimeout,
           ),
           BigInt(managed.fromAmount),
+          undefined,
+          lockReport(managed, iLeg),
         );
         log(`order ${short(managed.id)} locked ${iLeg} leg, tx ${hash}`);
         break;

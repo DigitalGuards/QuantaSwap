@@ -1,18 +1,25 @@
 // The QRL leg's fee inputs, checked on the transaction it actually signs.
 // A local JSON-RPC server plays the node; it captures the raw transaction
-// at broadcast and refuses it, so the test needs no receipt flow.
+// at broadcast and refuses it, so those tests need no receipt flow. The
+// broadcast-hash tests let the node accept the transaction and mine it only
+// once the leg has handed the hash to its caller.
 
 import { strict as assert } from "node:assert";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { after, before, beforeEach, describe, it } from "node:test";
+import { keccak_512 } from "@noble/hashes/sha3.js";
+import { bytesToHex } from "@noble/hashes/utils.js";
 import { MLDSA87 } from "@theqrl/wallet.js";
+import { Wallet, keccak256 } from "ethers";
 import {
+  EthLeg,
   MAX_QRL_TIP_WEI,
   MIN_QRL_TIP_WEI,
   QrlLeg,
   suggestedQrlTip,
 } from "./chains.js";
+import { isArray, isRecord } from "./guards.js";
 import { isContractRejection } from "./htlc.js";
 import { protocolV2Config } from "./protocol-v2-config.js";
 import { canonicalQip55QrlAddress } from "./qip55.js";
@@ -28,6 +35,25 @@ let methods: string[] = [];
 let rawTx: string | undefined;
 let server: Server;
 let url: string;
+/** Whether the node takes the broadcast (answering with its hash) or
+ *  refuses it after capturing it. */
+let broadcast: "refuse" | "accept" = "refuse";
+/** The node mines the transaction, and so serves its receipt, only once
+ *  this is set. */
+let mined = false;
+let receiptsServed = 0;
+
+/** A QRL 2.0 transaction hash: Keccak-512 of the raw transaction bytes. */
+const qrlTxHash = (raw: string): string =>
+  `0x${bytesToHex(keccak_512(Buffer.from(raw.replace(/^0x/, ""), "hex")))}`;
+
+/** Wait until `done()` holds or `withinMs` has passed. */
+async function until(done: () => boolean, withinMs: number): Promise<void> {
+  const deadline = Date.now() + withinMs;
+  while (!done() && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+}
 
 function readBody(req: import("node:http").IncomingMessage): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -83,7 +109,27 @@ function answer(
       return { result: "0x9502f907" };
     case "qrl_sendRawTransaction":
       rawTx = String(params[0]);
-      return { error: { code: -32000, message: "captured by test" } };
+      return broadcast === "accept"
+        ? { result: qrlTxHash(rawTx) }
+        : { error: { code: -32000, message: "captured by test" } };
+    case "qrl_getTransactionReceipt":
+      if (!mined) return { result: null };
+      receiptsServed += 1;
+      return {
+        result: {
+          transactionHash: params[0],
+          transactionIndex: "0x0",
+          blockHash: `0x${"ab".repeat(64)}`,
+          blockNumber: "0x11",
+          cumulativeGasUsed: "0x186a0",
+          gasUsed: "0x186a0",
+          effectiveGasPrice: "0x9502f907",
+          logs: [],
+          logsBloom: `0x${"00".repeat(256)}`,
+          status: "0x1",
+          type: "0x2",
+        },
+      };
     default:
       return { error: { code: -32601, message: `unexpected ${method}` } };
   }
@@ -199,6 +245,57 @@ describe("QrlLeg fee inputs", () => {
     faults = {};
     methods = [];
     rawTx = undefined;
+    broadcast = "refuse";
+    mined = false;
+    receiptsServed = 0;
+  });
+
+  /** Send with an `onSent` that may throw. The node mines only once the
+   *  hash came out, so a leg that reports late (or never) cannot finish. */
+  async function sendReporting(throwInCallback: boolean): Promise<{
+    reported: string[];
+    hash: string;
+    failure: unknown;
+  }> {
+    broadcast = "accept";
+    const reported: string[] = [];
+    let hash = "";
+    let failure: unknown;
+    try {
+      hash = await newLeg().send("0x", 0n, undefined, {
+        onSent: (sent) => {
+          reported.push(sent);
+          mined = true;
+          if (throwInCallback) throw new Error("the book is down");
+        },
+      });
+    } catch (err) {
+      failure = err;
+    } finally {
+      // A send that never reported leaves the library polling for a
+      // receipt; mining lets that poll end before the next test.
+      mined = true;
+      await until(() => receiptsServed > 0, 3_000);
+    }
+    return { reported, hash, failure };
+  }
+
+  void it("hands the broadcast hash to onSent before the receipt and returns the same hash", async () => {
+    const { reported, hash, failure } = await sendReporting(false);
+    assert.equal(reported.length, 1, `reported once (${String(failure)})`);
+    assert.equal(failure, undefined);
+    assert.deepEqual(reported, [hash], "the hash the send returns");
+    assert.ok(rawTx !== undefined, "the leg broadcast a signed transaction");
+    assert.equal(hash, qrlTxHash(rawTx), "the node's Keccak-512 hash");
+    assert.match(hash, /^0x[0-9a-f]{128}$/);
+  });
+
+  void it("finishes the send when onSent throws", async () => {
+    const { reported, hash, failure } = await sendReporting(true);
+    assert.equal(reported.length, 1, `reported once (${String(failure)})`);
+    assert.equal(failure, undefined, "the send is unaffected");
+    assert.ok(rawTx !== undefined);
+    assert.equal(hash, qrlTxHash(rawTx));
   });
 
   void it("sorts the installed web3's send failures the way the credit cap expects", async () => {
@@ -262,6 +359,183 @@ describe("QrlLeg fee inputs", () => {
     tipAnswer = { result: "0x0" };
     const fees = await signedFees();
     assert.equal(fees.maxPriorityFeePerGas, MIN_QRL_TIP_WEI);
+  });
+});
+
+void describe("EthLeg broadcast report", () => {
+  // A Sepolia node that mines the transaction only once the leg has handed
+  // its hash to the caller. ethers batches calls made within a few
+  // milliseconds, so the node answers single calls and arrays alike.
+  const ETH_KEY = `0x${"42".repeat(32)}`;
+  const HTLC = `0x${"0c".repeat(20)}`;
+  let node: Server;
+  let nodeUrl: string;
+  let raw: string | undefined;
+  let ethMined = false;
+
+  function answerEth(
+    method: string,
+    params: unknown[],
+  ): { result?: unknown; error?: { code: number; message: string } } {
+    switch (method) {
+      case "eth_chainId":
+        return {
+          result: `0x${BigInt(protocolV2Config.ethChainId).toString(16)}`,
+        };
+      case "eth_blockNumber":
+        return { result: "0x10" };
+      case "eth_getTransactionCount":
+        return { result: "0x0" };
+      case "eth_estimateGas":
+        return { result: "0x5208" };
+      case "eth_gasPrice":
+      case "eth_maxPriorityFeePerGas":
+        return { result: "0x3b9aca00" };
+      case "eth_getBlockByNumber":
+        return {
+          result: {
+            hash: `0x${"aa".repeat(32)}`,
+            parentHash: `0x${"bb".repeat(32)}`,
+            number: "0x10",
+            timestamp: "0x6553f100",
+            nonce: "0x0000000000000000",
+            difficulty: "0x0",
+            gasLimit: "0x1c9c380",
+            gasUsed: "0x0",
+            miner: `0x${"00".repeat(20)}`,
+            extraData: "0x",
+            baseFeePerGas: "0x7",
+            transactions: [],
+          },
+        };
+      case "eth_sendRawTransaction":
+        raw = String(params[0]);
+        return { result: keccak256(raw) };
+      case "eth_getTransactionByHash":
+        return { result: null };
+      case "eth_getTransactionReceipt":
+        if (!ethMined) return { result: null };
+        return {
+          result: {
+            transactionHash: params[0],
+            transactionIndex: "0x0",
+            blockHash: `0x${"cd".repeat(32)}`,
+            blockNumber: "0x11",
+            from: new Wallet(ETH_KEY).address.toLowerCase(),
+            to: HTLC,
+            contractAddress: null,
+            cumulativeGasUsed: "0x5208",
+            gasUsed: "0x5208",
+            effectiveGasPrice: "0x3b9aca07",
+            logs: [],
+            logsBloom: `0x${"00".repeat(256)}`,
+            status: "0x1",
+            type: "0x2",
+          },
+        };
+      default:
+        return { error: { code: -32601, message: `unexpected ${method}` } };
+    }
+  }
+
+  before(async () => {
+    node = createServer((req, res) => {
+      readBody(req)
+        .then((body) => {
+          const reply = (call: unknown): Record<string, unknown> => {
+            if (!isRecord(call) || typeof call.method !== "string") {
+              throw new Error("malformed JSON-RPC call");
+            }
+            return {
+              jsonrpc: "2.0",
+              id: call.id,
+              ...answerEth(
+                call.method,
+                isArray(call.params) ? call.params : [],
+              ),
+            };
+          };
+          const parsed: unknown = JSON.parse(body);
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify(isArray(parsed) ? parsed.map(reply) : reply(parsed)),
+          );
+        })
+        .catch((err: unknown) => {
+          res.writeHead(500);
+          res.end(String(err));
+        });
+    });
+    await new Promise<void>((resolve) => node.listen(0, "127.0.0.1", resolve));
+    const address = node.address();
+    if (address === null || typeof address === "string") {
+      throw new Error("the fake node has no port");
+    }
+    nodeUrl = `http://127.0.0.1:${address.port}`;
+  });
+
+  after(() => {
+    node.closeAllConnections();
+    return new Promise<void>((resolve) =>
+      node.close(() => {
+        resolve();
+      }),
+    );
+  });
+
+  beforeEach(() => {
+    raw = undefined;
+    ethMined = false;
+  });
+
+  const ethLeg = (): EthLeg =>
+    new EthLeg({
+      ethRpcUrl: nodeUrl,
+      ethPrivateKey: ETH_KEY,
+      ethHtlc: HTLC,
+      ethChainId: protocolV2Config.ethChainId,
+      netTimeoutMs: 5_000,
+      txTimeoutMs: 3_000,
+    });
+
+  async function sendReporting(throwInCallback: boolean): Promise<{
+    reported: string[];
+    hash: string;
+    failure: unknown;
+  }> {
+    const reported: string[] = [];
+    let hash = "";
+    let failure: unknown;
+    try {
+      hash = await ethLeg().send("0x", 1n, undefined, {
+        onSent: (sent) => {
+          reported.push(sent);
+          ethMined = true; // the receipt exists only after the hash came out
+          if (throwInCallback) throw new Error("the book is down");
+        },
+      });
+    } catch (err) {
+      failure = err;
+    }
+    return { reported, hash, failure };
+  }
+
+  void it("hands the broadcast hash to onSent before the receipt and returns the same hash", async () => {
+    const { reported, hash, failure } = await sendReporting(false);
+    assert.equal(reported.length, 1, `reported once (${String(failure)})`);
+    assert.equal(failure, undefined);
+    assert.deepEqual(reported, [hash], "the hash the send returns");
+    assert.ok(raw !== undefined, "the leg broadcast a signed transaction");
+    assert.equal(hash, keccak256(raw));
+    assert.match(hash, /^0x[0-9a-f]{64}$/);
+  });
+
+  void it("finishes the send when onSent throws", async () => {
+    const { reported, hash, failure } = await sendReporting(true);
+    assert.equal(reported.length, 1, `reported once (${String(failure)})`);
+    assert.equal(failure, undefined, "the send is unaffected");
+    assert.ok(raw !== undefined);
+    assert.equal(hash, keccak256(raw));
   });
 });
 

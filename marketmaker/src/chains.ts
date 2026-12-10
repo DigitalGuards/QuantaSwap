@@ -54,6 +54,11 @@ export type QrlLegConfig = Pick<
  *  credit move sets it; locks and approvals do not. */
 export interface SendOptions {
   settlement?: boolean;
+  /** Called once with the transaction hash as soon as the node holds the
+   *  transaction, before its receipt is awaited. The send never waits on
+   *  it, and a callback that throws is ignored, because the transaction is
+   *  already on its way. Only the maker's initiator locks pass one. */
+  onSent?: (hash: string) => void;
 }
 
 /** Transaction sender surface shared by both legs, so callers and tests
@@ -147,6 +152,18 @@ export const txHashHex = (value: unknown): string => {
   throw new TypeError("QRL transaction response has a malformed hash");
 };
 
+/** Hand a broadcast transaction's hash to the caller's `onSent`. The node
+ *  already holds the transaction, so nothing the callback does may change
+ *  the send: an error it throws is dropped. */
+function reportSent(options: SendOptions, hash: () => string): void {
+  if (options.onSent === undefined) return;
+  try {
+    options.onSent(hash());
+  } catch {
+    // See SendOptions.onSent.
+  }
+}
+
 export class EthLeg implements LegSender {
   readonly address: string;
   private readonly wallet: Wallet;
@@ -211,6 +228,9 @@ export class EthLeg implements LegSender {
       chainId: this.chainId,
       ...(gasLimit === undefined ? {} : { gasLimit }),
     });
+    // ethers resolves once the node took the transaction and answered with
+    // the hash the signed bytes give.
+    reportSent(options, () => tx.hash);
     // Bound the confirmation wait: a stuck tx throws instead of hanging the
     // tick forever, and decide() reconciles from chain state next tick.
     await tx.wait(1, this.txTimeoutMs);
@@ -301,12 +321,20 @@ export class QrlLeg implements LegSender {
         ? settlementGasLimit(qrlUint(estimated))
         : (qrlUint(estimated) * 13n) / 10n;
     await assertQrlRuntime(this.rpc);
+    const sending = this.web3.qrl.sendTransaction({
+      ...base,
+      gas,
+      maxPriorityFeePerGas: tip,
+    });
+    // The library emits the hash once the node took the raw transaction and
+    // answered with its Keccak-512 hash, before it polls for the receipt. The
+    // send starts on the next turn of the event loop, so a listener attached
+    // here is in time.
+    sending.on("transactionHash", (hash: unknown) => {
+      reportSent(options, () => txHashHex(hash));
+    });
     const receipt: unknown = await withTimeout(
-      this.web3.qrl.sendTransaction({
-        ...base,
-        gas,
-        maxPriorityFeePerGas: tip,
-      }),
+      sending,
       this.txTimeoutMs,
       "qrl sendTransaction",
     );
