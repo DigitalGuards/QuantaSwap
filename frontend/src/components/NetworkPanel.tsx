@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { FileCode2 } from "lucide-react";
 import { ETH_LEG, QRL_LEG } from "@/config";
 import { getBlockNumber } from "@/lib/htlc";
 import { AddressFingerprint } from "@/components/AddressFingerprint";
@@ -69,15 +70,18 @@ export function NetworkPanel() {
 
   return (
     <Card>
-      <CardHeader className="pb-4">
-        <CardTitle className="text-xl">Live contracts</CardTitle>
+      <CardHeader className="pb-3">
+        <CardTitle className="flex items-center gap-2 text-base">
+          <FileCode2 className="h-5 w-5 text-secondary" />
+          Live contracts
+        </CardTitle>
       </CardHeader>
       <CardContent className="space-y-4">
         <div className="grid gap-3 sm:grid-cols-2">
           {cell(QRL_LEG, heights.qrl, `https://shorscan.com/address/${QRL_LEG.htlc}`)}
           {cell(ETH_LEG, heights.eth, `https://sepolia.etherscan.io/address/${ETH_LEG.htlc}`)}
         </div>
-        <p className="text-xs leading-relaxed text-muted-foreground">
+        <p className="text-sm leading-relaxed text-muted-foreground">
           One reviewed Hyperion source, compiled for each chain. The contracts settle every claim
           and refund on their own and cannot be upgraded or paused.
         </p>
