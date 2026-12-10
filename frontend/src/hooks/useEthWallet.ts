@@ -5,6 +5,7 @@ import { BrowserProvider } from "ethers";
 import { approvalWalletFor, type ApprovalWallet } from "@qrlwallet/connect-ui/wallets";
 import { createApprovalRequests, isApprovalMethod } from "@qrlwallet/connect-ui/flow";
 import { ETH_LEG } from "@/config";
+import { rememberInjectedWallet, rememberedInjectedWallet } from "@/lib/injectedWalletMemory";
 import { getMetaMaskClient, type MetaMaskClient } from "@/lib/metaMask";
 import {
   getWalletConnectClient,
@@ -51,9 +52,24 @@ function walletConnectDetail(client: WalletConnectClient): ProviderDetail {
   };
 }
 
+/** The rdns a reload of this tab finds the wallet by: set for wallets that
+ *  announce themselves over EIP-6963. WalletConnect and MetaMask mobile keep
+ *  their sessions elsewhere, and the window.ethereum fallback has no rdns. */
+function restorableRdns(detail: ProviderDetail): string | null {
+  const { uuid, rdns } = detail.info;
+  if (uuid === "walletconnect" || uuid === "metamask-mobile" || uuid === "window.ethereum") {
+    return null;
+  }
+  return rdns === "" ? null : rdns;
+}
+
 /** Longest wait for a remembered WalletConnect session before the chooser
  *  is usable again. */
 const WALLETCONNECT_RESTORE_TIMEOUT_MS = 15_000;
+
+/** Longest wait for a remembered browser wallet's account check before the
+ *  chooser is usable again. */
+const INJECTED_RESTORE_TIMEOUT_MS = 5_000;
 
 /** eth_chainId as hex string (EIP-1193) or number (WalletConnect). */
 function onEthLegChain(chainId: unknown): boolean {
@@ -90,6 +106,13 @@ export function useEthWallet() {
   const cleanupRef = useRef<(() => void) | null>(null);
   const metaMaskRef = useRef<MetaMaskClient | null>(null);
   const walletConnectRef = useRef<WalletConnectClient | null>(null);
+  // The browser wallet this tab had connected before a reload, read once. A
+  // remembered WalletConnect pairing goes first through its own restore, so
+  // the two restores never run side by side.
+  const [injectedRestore] = useState(() =>
+    shouldRestoreWalletConnect() ? null : rememberedInjectedWallet("ethereum"),
+  );
+  const injectedRestoreDoneRef = useRef(false);
 
   useEffect(() => {
     const onAnnounce = (event: CustomEvent<unknown>) => {
@@ -169,6 +192,7 @@ export function useEthWallet() {
       detach();
       activeRef.current = detail.provider;
       rememberWalletConnect(detail.info.uuid === "walletconnect");
+      rememberInjectedWallet("ethereum", restorableRdns(detail));
       // Choosing another wallet ends any WalletConnect pairing, so a later
       // WalletConnect choice starts a fresh QR instead of silently resuming
       // the previous phone and account.
@@ -187,6 +211,7 @@ export function useEthWallet() {
         setError(null);
         if (!nextAccount) {
           rememberWalletConnect(false);
+          rememberInjectedWallet("ethereum", null);
           setSelected(null);
           detach();
         }
@@ -195,6 +220,7 @@ export function useEthWallet() {
         if (activeRef.current !== detail.provider) return;
         generationRef.current += 1;
         rememberWalletConnect(false);
+        rememberInjectedWallet("ethereum", null);
         detach();
         setSelected(null);
         setAccount(null);
@@ -260,6 +286,47 @@ export function useEthWallet() {
       generationRef.current += 1;
     };
   }, [attach]);
+
+  // Reconnects the browser wallet this tab had connected before a reload, once
+  // it announces itself. eth_accounts never opens a prompt: it answers with the
+  // accounts the wallet already shares with this site, and with none while the
+  // wallet is locked or the site's access is gone. The page then stays
+  // disconnected and forgets the wallet without a message.
+  useEffect(() => {
+    if (injectedRestore === null || injectedRestoreDoneRef.current) return;
+    const detail = announced.find((wallet) => wallet.info.rdns === injectedRestore);
+    if (!detail) return;
+    injectedRestoreDoneRef.current = true;
+    // A wallet the user is choosing or connecting goes first.
+    if (pickerOpen || busyRef.current || activeRef.current !== null) return;
+    const generation = ++generationRef.current;
+    busyRef.current = true;
+    restoringRef.current = generation;
+    setPendingId(detail.info.uuid);
+    const restore = async () => {
+      try {
+        const accounts = await detail.provider.request({ method: "eth_accounts" });
+        if (generation === generationRef.current) attach(detail, accounts);
+      } catch {
+        // No shared account, or a failed check.
+        if (generation === generationRef.current) rememberInjectedWallet("ethereum", null);
+      }
+    };
+    // A wallet that never answers must not lock the chooser. A later answer
+    // still connects unless the user chose a wallet meanwhile.
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<void>((done) => {
+      timer = setTimeout(done, INJECTED_RESTORE_TIMEOUT_MS);
+    });
+    void Promise.race([restore(), timeout]).finally(() => {
+      clearTimeout(timer);
+      if (restoringRef.current === generation) {
+        restoringRef.current = 0;
+        busyRef.current = false;
+        setPendingId((id) => (id === detail.info.uuid ? null : id));
+      }
+    });
+  }, [announced, attach, injectedRestore, pickerOpen]);
 
   const connect = useCallback(
     async (choice: ProviderDetail) => {
@@ -382,6 +449,7 @@ export function useEthWallet() {
     const isMetaMask = selected?.info.uuid === "metamask-mobile";
     const isWalletConnect = selected?.info.uuid === "walletconnect";
     rememberWalletConnect(false);
+    rememberInjectedWallet("ethereum", null);
     detach();
     setSelected(null);
     setAccount(null);

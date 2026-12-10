@@ -2,6 +2,7 @@
 
 import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { rememberInjectedWallet, rememberedInjectedWallet } from "@/lib/injectedWalletMemory";
 import { getMetaMaskClient, type MetaMaskClient } from "@/lib/metaMask";
 import {
   getWalletConnectClient,
@@ -67,6 +68,10 @@ function deferred<T>() {
   return { promise, resolve };
 }
 
+function requestedMethods(provider: FakeProvider): string[] {
+  return provider.request.mock.calls.map(([args]) => args.method);
+}
+
 function mockMobile() {
   const provider = new FakeProvider();
   const client = {
@@ -84,6 +89,7 @@ afterEach(() => {
   Reflect.deleteProperty(window, "ethereum");
   vi.clearAllMocks();
   localStorage.clear();
+  sessionStorage.clear();
   vi.unstubAllEnvs();
 });
 
@@ -407,6 +413,121 @@ describe("Ethereum wallet selection", () => {
       .mockResolvedValueOnce(null)
       .mockResolvedValueOnce(1);
     await expect(result.current.ensureSepolia()).rejects.toThrow("Switch your wallet");
+  });
+});
+
+describe("Browser wallet restore after a reload", () => {
+  it("reconnects the wallet this tab had connected with eth_accounts and no prompt", async () => {
+    const detail = wallet();
+    discover([detail]);
+    const before = renderHook(useEthWallet);
+    await act(() => before.result.current.connect(detail));
+    expect(rememberedInjectedWallet("ethereum")).toBe("io.metamask");
+    before.unmount();
+    detail.provider.request.mockClear();
+
+    const { result } = renderHook(useEthWallet);
+    await waitFor(() => expect(result.current.account).toBe(accountA));
+    expect(result.current.walletName).toBe("MetaMask");
+    expect(result.current.pendingId).toBeNull();
+    expect(result.current.error).toBeNull();
+    expect(requestedMethods(detail.provider)).toEqual(["eth_accounts"]);
+  });
+
+  it.each([
+    ["answers no account", () => Promise.resolve([])],
+    ["fails the check", () => Promise.reject(new Error("Wallet unavailable"))],
+  ])("forgets a remembered wallet that %s, without an error", async (_case, answer) => {
+    rememberInjectedWallet("ethereum", "io.metamask");
+    const detail = wallet();
+    detail.provider.request.mockImplementationOnce(answer);
+    discover([detail]);
+    const { result } = renderHook(useEthWallet);
+    await waitFor(() => {
+      expect(rememberedInjectedWallet("ethereum")).toBeNull();
+      expect(result.current.pendingId).toBeNull();
+    });
+    expect(requestedMethods(detail.provider)).toEqual(["eth_accounts"]);
+    expect(result.current.account).toBeNull();
+    expect(result.current.error).toBeNull();
+    expect(result.current.pickerOpen).toBe(false);
+  });
+
+  it("forgets the wallet on an explicit disconnect, so the next reload stays disconnected", async () => {
+    const detail = wallet();
+    discover([detail]);
+    const before = renderHook(useEthWallet);
+    await act(() => before.result.current.connect(detail));
+    expect(rememberedInjectedWallet("ethereum")).toBe("io.metamask");
+    await act(() => before.result.current.disconnect());
+    expect(rememberedInjectedWallet("ethereum")).toBeNull();
+    before.unmount();
+    detail.provider.request.mockClear();
+
+    const { result } = renderHook(useEthWallet);
+    expect(result.current.providers).toHaveLength(1);
+    expect(result.current.account).toBeNull();
+    expect(result.current.pendingId).toBeNull();
+    expect(detail.provider.request).not.toHaveBeenCalled();
+  });
+
+  it.each(["accountsChanged", "disconnect"])(
+    "forgets the wallet after wallet-side %s",
+    async (event) => {
+      const detail = wallet();
+      const { result } = renderHook(useEthWallet);
+      await act(() => result.current.connect(detail));
+      expect(rememberedInjectedWallet("ethereum")).toBe("io.metamask");
+      act(() => detail.provider.emit(event, []));
+      expect(result.current.account).toBeNull();
+      expect(rememberedInjectedWallet("ethereum")).toBeNull();
+    },
+  );
+
+  it("lets a wallet the user chooses during a slow restore win", async () => {
+    vi.useFakeTimers();
+    try {
+      rememberInjectedWallet("ethereum", "io.metamask");
+      const metamask = wallet();
+      const rabby = wallet("Rabby", "io.rabby");
+      const late = deferred<unknown>();
+      metamask.provider.request.mockReturnValueOnce(late.promise);
+      discover([metamask, rabby]);
+      const { result } = renderHook(useEthWallet);
+      expect(requestedMethods(metamask.provider)).toEqual(["eth_accounts"]);
+      expect(result.current.pendingId).toBe("MetaMask");
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(5_000);
+      });
+      expect(result.current.pendingId).toBeNull();
+      act(() => result.current.openPicker());
+      await act(() => result.current.connect(rabby));
+      expect(result.current.walletName).toBe("Rabby");
+      await act(async () => {
+        late.resolve([accountB]);
+        await late.promise;
+      });
+      expect(result.current.walletName).toBe("Rabby");
+      expect(result.current.account).toBe(accountA);
+      expect(rememberedInjectedWallet("ethereum")).toBe("io.rabby");
+      expect(metamask.provider.handlers.size).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("leaves a remembered WalletConnect pairing to its own restore", async () => {
+    vi.stubEnv("VITE_WALLETCONNECT_PROJECT_ID", "0".repeat(32));
+    const client = mockWalletConnect();
+    rememberWalletConnect(true);
+    rememberInjectedWallet("ethereum", "io.metamask");
+    const metamask = wallet();
+    discover([metamask]);
+    const { result } = renderHook(useEthWallet);
+    await waitFor(() => expect(result.current.walletName).toBe("WalletConnect"));
+    expect(client.request).toHaveBeenCalledWith({ method: "eth_accounts" });
+    expect(metamask.provider.request).not.toHaveBeenCalled();
+    expect(rememberedInjectedWallet("ethereum")).toBeNull();
   });
 });
 
