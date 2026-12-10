@@ -31,7 +31,13 @@ const TOKEN = "b".repeat(64);
 describe("write admission lanes", () => {
   it("puts a maker write behind the capability it presents", () => {
     const matches = capabilityFor(ORDER, TOKEN);
-    for (const action of ["cancel", "cancel/signed", "fill", "hashlock"]) {
+    for (const action of [
+      "cancel",
+      "cancel/signed",
+      "fill",
+      "hashlock",
+      "lock-sent",
+    ]) {
       const path = `/api/orders/${ORDER}/${action}`;
       assert.equal(admissionLane(path, TOKEN, matches), "maker");
       // A maker path is not a maker: without the token, with a wrong one, and
@@ -73,6 +79,7 @@ describe("write admission lanes", () => {
       `/api/orders/${ORDER}/release`,
       `/api/orders/${ORDER}/heartbeat`,
       `/api/orders/${ORDER}/cancel/extra`,
+      `/api/orders/${ORDER}/lock-sent/extra`,
     ]) {
       assert.equal(admissionLane(path, TOKEN, matches), "taker");
     }

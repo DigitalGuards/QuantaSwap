@@ -13,6 +13,7 @@ import { authenticateDirectOrder, federatedOrderBook, type MirrorBookResult } fr
 import {
   OrderGoneError,
   type FillIntentView,
+  type LockSentView,
   type PortableReleaseRequest,
   type SignedOrderCreateRequest,
 } from "./orderbookClient";
@@ -444,6 +445,7 @@ export interface CreateOrderBody {
 }
 
 export { OrderGoneError };
+export type { LockSentView };
 export { summarizeMirrorAvailability } from "./mirrorBook";
 export type {
   MirrorAvailability,
@@ -482,6 +484,16 @@ export const getOrder = async (
   now?: number,
 ): Promise<OrderView> =>
   authenticateDirectOrder(await federatedOrderBook.client(bookId).get(id, shareToken), bookId, now);
+
+/** The maker's broadcast initiator lock of one order, as the order's book
+ *  reports it, or null. Display only: the swap page links it as a pending
+ *  transaction, and every step still waits for the chain. A private order
+ *  needs its share token, as for getOrder. */
+export const getLockSent = async (
+  id: string,
+  shareToken?: string,
+  bookId = PRIMARY_ORDERBOOK_ID,
+): Promise<LockSentView | null> => federatedOrderBook.client(bookId).lockSent(id, shareToken);
 
 /** The primary book's answer for one private order, as received: the network
  *  call only. The caller authenticates it with `authenticateOrder`. */
