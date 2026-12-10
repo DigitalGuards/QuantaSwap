@@ -8,7 +8,6 @@ export const FILLED_ORDER_LINGER_S = 24 * 3600;
 export const DEFAULT_ORDER_LIFETIME_S = 5 * 60;
 /** Signed life left at which an idle ladder rung is withdrawn and reposted. */
 export const DEFAULT_ORDER_REFRESH_LEAD_S = 90;
-export const MIN_ORDER_REFRESH_LEAD_S = 75;
 
 export interface AdmissionRecord {
   id: string;

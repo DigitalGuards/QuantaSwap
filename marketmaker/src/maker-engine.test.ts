@@ -283,21 +283,22 @@ async function postLadder(h: MakerHarness): Promise<Rung[]> {
 }
 
 void describe("maker engine replaces a rung before its signed expiry", () => {
-  void it("keeps an idle rung at exactly the lead time and replaces it one second later", async () => {
+  void it("keeps an idle rung at the lead plus one tick and replaces it one second later", async () => {
     const h = await makerHarness();
     try {
       assert.equal(h.cfg.orderRefreshLeadS, 90);
+      assert.equal(h.cfg.tickMs, 15_000);
       const posted = await postLadder(h);
       const level0 = posted.filter((r) => r.level === 0);
       const level1 = posted.filter((r) => r.level === 1);
       const expiresAt = level0[0]?.expiresAt ?? 0;
 
-      h.advance(expiresAt - h.now - 90);
+      h.advance(expiresAt - h.now - 105);
       await h.engine.tick();
       assert.deepEqual(
         rungs(h).map((r) => r.id),
         posted.map((r) => r.id),
-        "90 s left: every rung stays",
+        "105 s left: every rung stays",
       );
 
       h.advance(1);
@@ -310,7 +311,7 @@ void describe("maker engine replaces a rung before its signed expiry", () => {
         assert.ok(
           h.logs.some((l) =>
             l.includes(
-              `order ${old.id.slice(0, 8)} refreshed off the book with 89s`,
+              `order ${old.id.slice(0, 8)} refreshed off the book with 104s`,
             ),
           ),
         );
@@ -318,7 +319,7 @@ void describe("maker engine replaces a rung before its signed expiry", () => {
         assert.notEqual(fresh.id, old.id);
         assert.equal(fresh.expiresAt, h.now + h.cfg.orderLifetimeS);
       }
-      // Level 1 was posted a tick later and still has 104 s left.
+      // Level 1 was posted a tick later and still has 119 s left.
       for (const r of level1) {
         assert.equal(openRung(h, r.direction, 1).id, r.id);
       }
@@ -341,9 +342,9 @@ void describe("maker engine replaces a rung before its signed expiry", () => {
       );
       assert.ok(ask !== undefined && bid !== undefined);
 
-      // The taker clicks with 95 s left; the next tick runs with 80 s left,
-      // below the 90 s lead.
-      h.advance(ask.expiresAt - h.now - 95);
+      // The taker clicks with 110 s left; the next tick runs with 95 s left,
+      // below the 90 s lead plus the 15 s tick.
+      h.advance(ask.expiresAt - h.now - 110);
       await h.engine.tick();
       propose(h, ask.id);
       h.advance(15);
@@ -355,7 +356,7 @@ void describe("maker engine replaces a rung before its signed expiry", () => {
       assert.equal(taken.cancel, null);
       const stored = h.state.all().find((o) => o.id === ask.id);
       assert.equal(stored?.protocol?.cancelProof, undefined);
-      // The taker gets the rung's remaining 80 s to respond.
+      // The taker gets the rung's remaining 95 s to respond.
       assert.equal(stored?.protocol?.fillProof?.auth.expiresAt, ask.expiresAt);
       assert.equal(
         h.logs.some((l) => l.includes("expiry is too near")),
@@ -407,7 +408,7 @@ void describe("maker engine replaces a rung before its signed expiry", () => {
       const retained = h.state.retainedAdmissionCount(h.now);
       assert.equal(retained, 4);
 
-      h.advance((level0[0]?.expiresAt ?? 0) - h.now - 89);
+      h.advance((level0[0]?.expiresAt ?? 0) - h.now - 104);
       const callsBefore = h.book.calls.length;
       const createsBefore = createCalls(h);
       await h.engine.tick();
@@ -455,7 +456,7 @@ void describe("maker engine replaces a rung before its signed expiry", () => {
       const level0 = posted.filter((r) => r.level === 0);
 
       h.book.failCancel = true;
-      h.advance((level0[0]?.expiresAt ?? 0) - h.now - 89);
+      h.advance((level0[0]?.expiresAt ?? 0) - h.now - 104);
       const createsBefore = createCalls(h);
       await h.engine.tick();
 
@@ -470,7 +471,8 @@ void describe("maker engine replaces a rung before its signed expiry", () => {
       });
       assert.ok(h.logs.some((l) => l.includes("refresh cancel failed")));
 
-      // One second later, while level 1 still has more than the lead left.
+      // One second later, while level 1 still has more than the lead plus
+      // one tick left.
       h.book.failCancel = false;
       h.advance(1);
       await h.engine.tick();
@@ -511,6 +513,135 @@ void describe("maker engine replaces a rung before its signed expiry", () => {
         h.logs.some((l) => l.includes("expiry is too near")),
         false,
       );
+    } finally {
+      await h.close();
+    }
+  });
+
+  // The timer skips a tick that falls while the previous one still runs, so a
+  // proposal can wait two ticks. With the lead at its floor of 60 s plus one
+  // tick, a rung kept at 75 s left would have 45 s at that tick.
+  void it("fills a take served after a skipped tick with the lead at its floor", async () => {
+    const h = await makerHarness({ env: { MM_ORDER_REFRESH_LEAD_S: "75" } });
+    try {
+      await h.engine.tick();
+      const first = openRung(h, "eth->qrl", 0);
+      h.advance(first.expiresAt - h.now - 75);
+      await h.engine.tick();
+      const open = openRung(h, "eth->qrl", 0);
+      propose(h, open.id);
+      h.advance((2 * h.cfg.tickMs) / 1000);
+      await h.engine.tick();
+
+      assert.equal(h.book.orders.get(open.id)?.status, "locking");
+      assert.equal(
+        h.logs.some((l) => l.includes("expiry is too near")),
+        false,
+      );
+    } finally {
+      await h.close();
+    }
+  });
+
+  void it("drops a withdrawn rung whose cancellation never landed once it expired and the book dropped its row", async () => {
+    const h = await makerHarness();
+    try {
+      await h.engine.tick();
+      const level0 = rungs(h);
+      assert.equal(level0.length, 2);
+      const expiresAt = level0[0]?.expiresAt ?? 0;
+      h.book.failCancel = true;
+      h.advance(expiresAt - h.now - 89);
+      await h.engine.tick();
+      for (const old of level0) {
+        const stored = h.state.all().find((o) => o.id === old.id);
+        assert.ok(stored?.protocol?.cancelProof !== undefined);
+      }
+
+      // The book takes no cancellation until past the signed expiry, and
+      // prunes the expired rows 300 s after it.
+      h.advance(expiresAt + 301 - h.now);
+      for (const old of level0) h.book.dropOrder(old.id);
+      h.book.failCancel = false;
+      await h.engine.tick();
+
+      for (const old of level0) {
+        assert.equal(
+          h.state.all().some((o) => o.id === old.id),
+          false,
+        );
+        assert.ok(
+          h.logs.some((l) =>
+            l.includes(
+              `order ${old.id.slice(0, 8)} expired before its signed cancellation landed`,
+            ),
+          ),
+        );
+        assert.notEqual(openRung(h, old.direction, 0).id, old.id);
+      }
+    } finally {
+      await h.close();
+    }
+  });
+
+  void it("drops a withdrawn rung once the book refuses its cancellation as expired", async () => {
+    const h = await makerHarness();
+    try {
+      await h.engine.tick();
+      const level0 = rungs(h);
+      assert.equal(level0.length, 2);
+      const expiresAt = level0[0]?.expiresAt ?? 0;
+      h.book.failCancel = true;
+      h.advance(expiresAt - h.now - 89);
+      await h.engine.tick();
+
+      // The book is back one second after the signed expiry: it still lists
+      // the row when read and refuses the cancellation as expired.
+      h.book.failCancel = false;
+      h.book.refuseExpiredCancel = true;
+      h.advance(expiresAt + 1 - h.now);
+      await h.engine.tick();
+
+      for (const old of level0) {
+        assert.equal(
+          h.state.all().some((o) => o.id === old.id),
+          false,
+        );
+        assert.equal(h.book.orders.get(old.id)?.cancel, null);
+        assert.notEqual(openRung(h, old.direction, 0).id, old.id);
+      }
+      assert.equal(
+        h.logs.some((l) => l.includes("referenced order is expired")),
+        false,
+        "the refusal ends the record without a tick error",
+      );
+    } finally {
+      await h.close();
+    }
+  });
+
+  void it("keeps an expired cancelled order that holds a selected proposal", async () => {
+    const h = await makerHarness();
+    try {
+      await h.engine.tick();
+      const order = openRung(h, "eth->qrl", 0);
+      h.advance(order.expiresAt - h.now - 120);
+      await h.engine.tick();
+      propose(h, order.id);
+      // Selected with 50 s left, too near the expiry to fill, and the
+      // cancellation does not reach the book.
+      h.advance(70);
+      h.book.failCancel = true;
+      await h.engine.tick();
+      const held = h.state.all().find((o) => o.id === order.id);
+      assert.ok(held?.protocol?.selectedIntent !== undefined);
+      assert.ok(held.protocol.cancelProof !== undefined);
+
+      h.advance(order.expiresAt + 301 - h.now);
+      h.book.dropOrder(order.id);
+      h.book.failCancel = false;
+      await h.engine.tick();
+      assert.ok(h.state.all().some((o) => o.id === order.id));
     } finally {
       await h.close();
     }
