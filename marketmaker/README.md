@@ -12,7 +12,7 @@ swaps end to end without a browser. Full guide:
 [`.env.taker.example`](.env.taker.example).
 
 **Testnet only.** QuantaSwap has not completed a real-value deployment review.
-Use only Sepolia ETH/tokens and private QRL v3 testnet funds until that milestone is
+Use only Sepolia ETH/tokens and QRL 2.0 test network funds until that milestone is
 explicitly closed in the project release notes.
 
 ## Quote admission and retained proofs
@@ -228,15 +228,16 @@ coordination service and must never be trusted as proof of on-chain state.
 With the defaults (ETH pair only, two rungs per direction, 0.02 ETH rung-0
 size, rung n sized n+1 times), quoting the full ladder in both directions needs
 about 0.11 Sepolia ETH (0.06 listed plus the 0.05 gas reserve) and the QRL
-value of 0.06 ETH plus the 5 QRL reserve (roughly 260 QRL at 4,200 QRL/ETH). A
+value of 0.06 ETH plus the 5 QRL reserve (roughly 60 QRL at 900 QRL/ETH, the
+December 2026 rate). A
 smaller trial profile such as `MM_ORDERS_PER_DIRECTION=1` with
 `MM_ETH_ORDER_WEI=5000000000000000` (0.005 ETH) needs about 0.055 ETH and
-26 QRL. The maker logs one line per pair and direction when inventory or gas
+10 QRL. The maker logs one line per pair and direction when inventory or gas
 keeps a rung unlisted, and another when quoting resumes.
 
 Testnet sources: QRL from the [ShorScan faucet](https://shorscan.com/faucet)
-(100 QRL per address per 24 hours, so the default ladder takes about three
-days of claims; start with the trial profile), Sepolia ETH from any public
+(100 QRL per address per 24 hours; at the December 2026 rate one claim covers
+the default ladder), Sepolia ETH from any public
 Sepolia faucet, and Sepolia USDC from [faucet.circle.com](https://faucet.circle.com).
 
 ## Verified image releases
@@ -257,7 +258,7 @@ and carry OCI 1.1 referrer bundles: cosign 2.x reports `no signatures found`,
 and `gh attestation` needs GitHub CLI 2.49 or newer.
 
 ```bash
-release=0.4.1
+release=0.5.0
 image=ghcr.io/digitalguards/quantaswap-marketmaker
 identity="https://github.com/DigitalGuards/QuantaSwap/.github/workflows/marketmaker-release.yml@refs/tags/marketmaker-v${release}"
 issuer=https://token.actions.githubusercontent.com

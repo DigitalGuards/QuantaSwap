@@ -48,7 +48,7 @@ outside the shared vectors (`marketmaker/src/protocol-signing.test.ts`). Update 
 commit as the address, to the values the failing assertions print after `npm test` in
 `marketmaker`. The first failing assertion stops the test, so run it again after the first fix.
 
-## HTLCv3, deployed 2026-09-27, current
+## HTLCv3, deployed 2026-09-27 (Sepolia leg current, QRL leg superseded on 2026-12-08)
 
 Live on quantaswap.io and dev.quantaswap.io since 2026-09-27 (staging 17:17 UTC,
 production 17:26 UTC). Verified after the flip with scripted-taker swaps in both
