@@ -37,6 +37,11 @@ identities and canonical message bytes. Old V1 proofs and persisted wire state
 are rejected. Preserve legacy recovery files and begin with a separate state
 volume after settling existing swaps on their original contracts.
 
+`GET /api/prices` serves cached ETH and QRL spot prices for the page ticker. The
+book fetches them on demand from MEXC, Biconomy, CoinGecko, CoinPaprika and
+ShorScan over HTTPS. The onion-only profile gives the book no direct internet
+access, so there the route answers without prices.
+
 The Compose build uses the repository root context. Direct Node deployments
 must preserve `config/protocol-v2.json` as a sibling of `server/`.
 

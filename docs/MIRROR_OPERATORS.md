@@ -899,6 +899,16 @@ For an update:
 5. verify health, status, feed, SSE, and logs through public HTTPS;
 6. retain the prior image digest and backup until the observation window ends.
 
+**Updating from 0.4.x to 0.5.0.** Order book 0.5.0 serves the QRL 2.0 test network
+with 512-bit hashes (chain 3151910). The orders and federation data that 0.4.x
+wrote belong to the previous network, and 0.5.0 stops at startup on them with
+`maker signature is invalid`. For this update, step 4 starts 0.5.0 on a new,
+empty named volume: after the encrypted snapshot, set `ORDERBOOK_STATE_VOLUME`
+to a new name. The old volume stays untouched beside the snapshot, and a
+rollback restores the previous `.env` (image digest and volume name). Federate
+only with peers on 0.5.0 or later: a 0.4.x book refuses every order signed for
+the new network.
+
 If startup rejects state, stop. Preserve the exact file and use the prior image
 for recovery. Never erase or replace state merely to make a new binary boot.
 

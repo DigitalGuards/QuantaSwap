@@ -198,13 +198,13 @@ The QRL 2.0 test network uses chain ID `3151910`, 64-byte Q-prefixed addresses,
 64-byte Keccak-512 block and transaction hashes, and `@theqrl/web3` 6.0.0. Its
 exact block 0 hash and the HTLC addresses are pinned in
 `config/protocol-v2.json`. RPC reads and signing verify the network identity.
-The same extended seed derives a different full-length account, so fund its v3
-address explicitly with testnet inventory.
+Balances from the previous test network do not carry over: fund the maker's
+addresses on chain 3151910 with testnet inventory.
 
 Portable V2 uses canonical, deployment-bound message bytes through SDK 5 message
 signing. Legacy V1 proofs and deployment-bound recovery state are rejected.
 Drain an old maker and preserve its original recovery environment before starting
-with fresh v3 state. Existing locks must settle on their original contracts.
+with fresh state. Existing locks must settle on their original contracts.
 If your environment pins `MM_ETH_HTLC` / `MM_QRL_HTLC`, point them at the new
 contracts (or remove them) before starting the new profile; a pin naming another
 contract stops the daemon at boot.
@@ -312,7 +312,7 @@ untracked files:
 It refuses to overwrite either file. Back them up before funding the addresses.
 A QRL seed written by hand, in the file or in `MM_QRL_HEXSEED`, may use the bare
 102-digit hex or a `0x` or `0X` prefix; the maker signs with the lowercase `0x`
-spelling that `@theqrl/web3` 2.0.0 requires.
+spelling that `@theqrl/web3` requires.
 Edit `.env` and review every endpoint, chain id, HTLC address, asset, reserve,
 order size, price source, and timeout. The example points to the current public
 testnet services, but an independent operator should use RPC infrastructure it

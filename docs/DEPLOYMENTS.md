@@ -73,11 +73,15 @@ Deploy with `HTLC_CONTRACT=HTLCv3 npm run deploy:eth` and
 
 [`config/protocol-v2.json`](../config/protocol-v2.json) carries the whole cutover:
 
-| Field | HTLCv2 (history) | HTLCv3 (current) |
+| Field | HTLCv2 (history) | HTLCv3 (September 2026) |
 |---|---|---|
 | `htlcInterface` | absent | `"v3"` |
 | `ethHtlc` | `0x4D9D3adAe3e479CA8a9e13c6E5eE4E4E7Bc4f9B5` | `0xCD5Aa74452cC29e73C6e52591b3b54D775C683e4` |
 | `qrlHtlc` | `Q71D5194Eaa...580D05405` | `QBFe6834059...ea2274437` |
+
+The QRL escrow in this table is the September deployment on chain 3151909. The
+current QRL escrow, on chain 3151910 since 2026-12-08, is in the first section of
+this file and in `config/protocol-v2.json`.
 
 `htlcInterface` is the marker every client asserts at load: the browser, the order
 book, the market maker and the scripted taker all refuse to start against a profile
@@ -139,8 +143,8 @@ Drain first, then flip. Per component, in order:
    - **Update any maker environment that pins the contracts.** A maker started
      with `MM_ETH_HTLC` or `MM_QRL_HTLC` naming the HTLCv2 addresses refuses to
      start ("configured deployment does not match the portable protocol signing
-     domain"). Point both at the HTLCv3 addresses above, or remove them so the
-     pinned configuration applies.
+     domain"). Point both at the addresses in `config/protocol-v2.json`, or remove
+     them so the pinned configuration applies.
 5. **Confirm the maker's boot check.** It reads `deliveryGasPolicy()` on both
    legs and refuses to start if either answers anything but the budget it was
    built for, so a clean boot is itself the check that the addresses are the
