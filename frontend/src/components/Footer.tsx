@@ -3,12 +3,12 @@ import { GITHUB_URL, LEGACY_RELEASE_PATH } from "@/config";
 
 export function Footer() {
   return (
-    <footer className="mt-auto border-t border-border/60">
+    <footer className="mt-auto border-t border-border bg-card/90">
       <div className="mx-auto flex max-w-5xl flex-col items-center justify-between gap-3 px-4 py-6 text-xs text-muted-foreground sm:flex-row">
         <span>QuantaSwap: trustless atomic swaps between ETH and QRL 2.0</span>
         <div className="flex flex-wrap items-center justify-center gap-x-6 gap-y-3">
           <a
-            href="https://qrlwallet.com"
+            href="https://myqrlwallet.com"
             target="_blank"
             rel="noreferrer"
             className="hover:text-foreground"

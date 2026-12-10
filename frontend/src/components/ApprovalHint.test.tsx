@@ -35,4 +35,24 @@ describe("ApprovalHint", () => {
     unmount();
     expect(document.querySelector("qrl-approval-hint")).toBeNull();
   });
+
+  it("syncs the light and dark theme attribute onto the hint element", () => {
+    const { rerender } = render(
+      <ApprovalHint
+        wallet={{ name: "MyQRLWallet", icon: null, kind: "extension" }}
+        pending={true}
+        theme="light"
+      />,
+    );
+    expect(hint().getAttribute("theme")).toBe("light");
+
+    rerender(
+      <ApprovalHint
+        wallet={{ name: "MyQRLWallet", icon: null, kind: "extension" }}
+        pending={true}
+        theme="dark"
+      />,
+    );
+    expect(hint().getAttribute("theme")).toBe("dark");
+  });
 });

@@ -9,7 +9,6 @@ const DEFAULT_TITLE = "QuantaSwap | Cross-chain atomic swaps between ETH and QRL
 const TITLES: Record<string, string> = {
   "/": DEFAULT_TITLE,
   "/how-it-works": "How it works | QuantaSwap",
-  "/sandbox": "Sandbox | QuantaSwap",
   "/legal": "Legal notice | QuantaSwap",
 };
 

@@ -5,7 +5,12 @@
 import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { resolve } from "node:path";
 import { protocolV2Config } from "./protocol-v2-config.js";
-import { DEFAULT_ORDER_LIFETIME_S } from "./admission.js";
+import {
+  DEFAULT_ORDER_LIFETIME_S,
+  DEFAULT_ORDER_REFRESH_LEAD_S,
+  LOCAL_RETAINED_ORDER_BUDGET,
+  SIGNED_ORDER_RETENTION_GRACE_S,
+} from "./admission.js";
 import { DEFAULT_LOG_CHUNK_BLOCKS } from "./htlc.js";
 import {
   assetInfo,
@@ -89,6 +94,10 @@ export interface Config {
   ordersPerLevel: number;
   /** Short quote authorization bounds retained cancellation artifacts. */
   orderLifetimeS: number;
+  /** An idle ladder rung with less signed life left than this plus one tick
+   *  is withdrawn and reposted, so a take served after a skipped tick still
+   *  has the 60 s a fill needs. */
+  orderRefreshLeadS: number;
   /** Max orders simultaneously past `open` (accepted/locking). Caps how
    *  much inventory a griefer can tie up in half-open swaps at once. */
   maxInflight: number;
@@ -96,8 +105,9 @@ export interface Config {
   /** Static mid (QRL/ETH integer milli); only used when the feed is off,
    *  and only for the ETH pair (token pairs never quote without a feed). */
   midPriceMilli: bigint;
-  /** "coingecko" tracks the live cross rate; "off" pins midPriceMilli. */
-  priceFeed: "coingecko" | "off";
+  /** "mexc" tracks MEXC (Biconomy, CoinGecko, CoinPaprika fallback);
+   *  "coingecko" starts at CoinGecko; "off" pins midPriceMilli. */
+  priceFeed: "mexc" | "coingecko" | "off";
   priceRefreshS: number;
   /** Minimum gap between CoinPaprika fallback attempts, at least 900 (budget
    *  is 20,000 calls a month; each attempt costs up to three). */
@@ -469,13 +479,57 @@ export function loadConfig(): Config {
       "MM_STATE_FILE must not be the ladder maker's default state file",
     );
   }
+  const tickMs = envInt("MM_TICK_MS", requestMode === null ? 15_000 : 5_000);
+  const ordersPerLevel = envInt("MM_ORDERS_PER_LEVEL", 1);
+  const assetPolicies = loadAssetPolicies(assets, {
+    baseUnits: ethOrderWei,
+    reserveUnits: ethReserveWei,
+    ordersPerDirection,
+  });
+  // A rung is replaced at the first tick with less than the lead plus one
+  // tick of signed life left. A tick that falls while the previous one still
+  // runs is skipped, so a take can be served two ticks after the last check,
+  // with the lead minus one tick left: the floor keeps that at the fill's
+  // 60 s. The ceiling keeps every rung listed for at least 60 s.
+  const tickS = Math.ceil(tickMs / 1000);
+  const orderRefreshLeadS = Number(
+    env("MM_ORDER_REFRESH_LEAD_S", String(DEFAULT_ORDER_REFRESH_LEAD_S)),
+  );
+  const minOrderRefreshLeadS = 60 + tickS;
+  const maxOrderRefreshLeadS = orderLifetimeS - 60 - tickS;
+  if (
+    !Number.isSafeInteger(orderRefreshLeadS) ||
+    orderRefreshLeadS < minOrderRefreshLeadS ||
+    orderRefreshLeadS > maxOrderRefreshLeadS
+  ) {
+    throw new Error(
+      `MM_ORDER_REFRESH_LEAD_S must be an integer between ${minOrderRefreshLeadS} and ${maxOrderRefreshLeadS} (60 plus the ${tickS} s MM_TICK_MS, up to MM_ORDER_LIFETIME_S minus 60 and the tick)`,
+    );
+  }
+  // Each replacement is one more signed order, retained until its expiry
+  // plus the grace (orderRetentionUntil). A listing is replaced at most once
+  // per (lifetime - lead - tick + 1) s, so this is the most records the
+  // ladder's own turnover keeps at once. Refill posts nothing while the
+  // budget is full, so a ladder that could fill it would thin out by itself.
+  if (requestMode === null) {
+    let listings = 0;
+    for (const policy of assetPolicies.values()) {
+      listings += 2 * policy.ordersPerDirection * ordersPerLevel;
+    }
+    const perListing =
+      Math.floor(
+        (orderLifetimeS + SIGNED_ORDER_RETENTION_GRACE_S) /
+          (orderLifetimeS - orderRefreshLeadS - tickS + 1),
+      ) + 1;
+    if (listings * perListing > LOCAL_RETAINED_ORDER_BUDGET) {
+      throw new Error(
+        `the ladder's ${listings} listings can retain ${listings * perListing} signed orders at once, above the budget of ${LOCAL_RETAINED_ORDER_BUDGET}: list fewer, raise MM_ORDER_LIFETIME_S or lower MM_ORDER_REFRESH_LEAD_S`,
+      );
+    }
+  }
   return {
     assets,
-    assetPolicies: loadAssetPolicies(assets, {
-      baseUnits: ethOrderWei,
-      reserveUnits: ethReserveWei,
-      ordersPerDirection,
-    }),
+    assetPolicies,
     orderbookUrl: env("MM_ORDERBOOK_URL", "http://127.0.0.1:8091/api"),
     ethRpcUrl: env(
       "MM_ETH_RPC_URL",
@@ -492,14 +546,19 @@ export function loadConfig(): Config {
     ethPrivateKey: readRequiredSecret("MM_ETH_PRIVATE_KEY"),
     qrlHexseed: readQrlHexseed("MM_QRL_HEXSEED"),
     ordersPerDirection,
-    ordersPerLevel: envInt("MM_ORDERS_PER_LEVEL", 1),
+    ordersPerLevel,
     orderLifetimeS,
+    orderRefreshLeadS,
     maxInflight: envInt("MM_MAX_INFLIGHT", 2),
     ethOrderWei,
     // Fallback for MM_PRICE_FEED=off (roughly the mid-2026 cross rate).
     midPriceMilli: envWei("MM_MID_PRICE_MILLI", 1_700_000n), // 1700 QRL/ETH
-    priceFeed:
-      env("MM_PRICE_FEED", "coingecko") === "off" ? "off" : "coingecko",
+    priceFeed: (() => {
+      const raw = env("MM_PRICE_FEED", "mexc");
+      if (raw === "off") return "off";
+      if (raw === "coingecko") return "coingecko";
+      return "mexc";
+    })(),
     priceRefreshS: envInt("MM_PRICE_REFRESH_S", 300),
     priceFallbackIntervalS,
     priceMaxAgeS: envInt("MM_PRICE_MAX_AGE_S", 1800),
@@ -508,7 +567,7 @@ export function loadConfig(): Config {
     ethReserveWei,
     qrlReserveWei: envWei("MM_QRL_RESERVE_WEI", 5n * 10n ** 18n),
     confirmations: envInt("MM_CONFIRMATIONS", 3),
-    tickMs: envInt("MM_TICK_MS", requestMode === null ? 15_000 : 5_000),
+    tickMs,
     netTimeoutMs: envInt("MM_NET_TIMEOUT_MS", 20_000),
     logChunkBlocks: envInt("MM_LOG_CHUNK_BLOCKS", DEFAULT_LOG_CHUNK_BLOCKS),
     txTimeoutMs: envInt("MM_TX_TIMEOUT_MS", 180_000),

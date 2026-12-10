@@ -153,6 +153,12 @@ export class FakeMakerBook extends OrderBookClient {
   failCreate = false;
   /** Fail the publication of a fill as an unreachable book does. */
   failFill = false;
+  /** Fail the publication of a signed cancellation as an unreachable book
+   *  does, leaving every other route working. */
+  failCancel = false;
+  /** Refuse a signed cancellation once the order's signed life is over, with
+   *  the real book's 400. */
+  refuseExpiredCancel = false;
   /** Answer the quote of this asset with a plain error (a 400). */
   rejectQuoteFor: string | null = null;
   /** Reject every quote with 409. */
@@ -372,7 +378,16 @@ export class FakeMakerBook extends OrderBookClient {
       return { order: this.view(row) };
     }
     if (method === "POST" && action === "cancel/signed") {
+      if (this.failCancel) {
+        throw new OrderBookUnavailableError("order book is down");
+      }
       const row = this.find(id, headers, true);
+      if (
+        this.refuseExpiredCancel &&
+        this.clock() >= row.signed.auth.expiresAt
+      ) {
+        throw new Error("referenced order is expired");
+      }
       if (!isCancelBody(body)) throw new Error("malformed cancel body");
       const cancel = body;
       row.cancel = { cancel: cancel.cancel, auth: cancel.auth };

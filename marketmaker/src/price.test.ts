@@ -4,11 +4,15 @@
 import { strict as assert } from "node:assert";
 import { describe, it } from "node:test";
 import {
+  BICONOMY_TICKERS_URL,
   COINPAPRIKA_TICKER_URL,
   PriceFeed,
+  biconomySource,
   coingeckoSource,
   coingeckoUrl,
   coinpaprikaSource,
+  mexcSource,
+  mexcUrl,
   midMilliFromUsd,
   needsReprice,
   type FetchFn,
@@ -343,6 +347,121 @@ const ticker = (
 ): unknown => ({
   last_updated: lastUpdated,
   quotes: { USD: { price } },
+});
+
+void describe("mexcSource", () => {
+  void it("fetches QRL plus each requested asset from live book mids with closeTime", async () => {
+    const fetchFn = fakeFetch({
+      [mexcUrl("QRLUSDT")]: {
+        status: 200,
+        body: {
+          bidPrice: "1.56",
+          askPrice: "1.58",
+          closeTime: 1_700_000_100_000,
+        },
+      },
+      [mexcUrl("ETHUSDT")]: {
+        status: 200,
+        body: {
+          bidPrice: "1450.0",
+          askPrice: "1450.2",
+          closeTime: 1_700_000_110_000,
+        },
+      },
+      [mexcUrl("USDCUSDT")]: {
+        status: 200,
+        body: {
+          bidPrice: "1.0004",
+          askPrice: "1.0006",
+          closeTime: 1_700_000_120_000,
+        },
+      },
+    });
+    const quotes = await mexcSource(fetchFn).fetch(["ETH", "USDC"], 1000);
+    assert.deepEqual(quotes, {
+      qrl: { usd: 1.57, atS: 1_700_000_100 },
+      assets: {
+        ETH: { usd: 1450.1, atS: 1_700_000_110 },
+        USDC: { usd: 1.0005, atS: 1_700_000_120 },
+      },
+    });
+    assert.equal(fetchFn.urls.length, 3);
+  });
+
+  void it("rejects crossed or excessive QRL spreads without spending asset calls", async () => {
+    const wide = fakeFetch({
+      [mexcUrl("QRLUSDT")]: {
+        status: 200,
+        body: { bidPrice: "1.00", askPrice: "1.70" },
+      },
+    });
+    await assert.rejects(
+      mexcSource(wide).fetch(["ETH"], 1000),
+      /wide-spread ticker/,
+    );
+    assert.deepEqual(wide.urls, [mexcUrl("QRLUSDT")]);
+  });
+
+  void it("drops an unusable asset ticker and keeps the rest", async () => {
+    const fetchFn = fakeFetch({
+      [mexcUrl("QRLUSDT")]: {
+        status: 200,
+        body: { bidPrice: "1.50", askPrice: "1.50" },
+      },
+      [mexcUrl("ETHUSDT")]: {
+        status: 200,
+        body: { bidPrice: "1500", askPrice: "1400" },
+      },
+      [mexcUrl("USDCUSDT")]: {
+        status: 200,
+        body: { bidPrice: "0.9999", askPrice: "1.0001" },
+      },
+    });
+    const quotes = await mexcSource(fetchFn).fetch(["ETH", "USDC"], 1000);
+    assert.deepEqual(quotes.assets, { USDC: { usd: 1 } });
+  });
+});
+
+void describe("biconomySource", () => {
+  void it("parses QRL, ETH, and USDC mids in one request with top-level timestamp", async () => {
+    const fetchFn = fakeFetch({
+      [BICONOMY_TICKERS_URL]: {
+        status: 200,
+        body: {
+          timestamp: 1_700_000_200_000,
+          ticker: [
+            { symbol: "QRL_USDT", buy: "1.56", sell: "1.64" },
+            { symbol: "ETH_USDT", buy: "1457.90", sell: "1458.10" },
+            { symbol: "USDC_USDT", buy: "1.0002", sell: "1.0004" },
+          ],
+        },
+      },
+    });
+    const quotes = await biconomySource(fetchFn).fetch(["ETH", "USDC"], 1000);
+    assert.equal(quotes.qrl.atS, 1_700_000_200);
+    assert.ok(Math.abs(quotes.qrl.usd - 1.6) < 1e-9);
+    assert.deepEqual(quotes.assets.ETH, { usd: 1458, atS: 1_700_000_200 });
+    assert.ok(
+      quotes.assets.USDC !== undefined &&
+        Math.abs(quotes.assets.USDC.usd - 1.0003) < 1e-9,
+    );
+    assert.equal(fetchFn.urls.length, 1);
+  });
+
+  void it("rejects empty or wide-spread QRL books", async () => {
+    const fetchFn = fakeFetch({
+      [BICONOMY_TICKERS_URL]: {
+        status: 200,
+        body: {
+          ticker: [{ symbol: "QRL_USDT", buy: "1.00", sell: "2.00" }],
+        },
+      },
+    });
+    await assert.rejects(
+      biconomySource(fetchFn).fetch(["ETH"], 1000),
+      /missing or wide-spread ticker/,
+    );
+  });
 });
 
 describe("coingeckoSource", () => {

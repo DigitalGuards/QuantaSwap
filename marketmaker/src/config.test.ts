@@ -47,6 +47,145 @@ describe("bounded signed quote lifetime", () => {
   });
 });
 
+void describe("order refresh lead", () => {
+  const keys = [
+    "MM_ORDER_LIFETIME_S",
+    "MM_ORDER_REFRESH_LEAD_S",
+    "MM_TICK_MS",
+    "MM_ASSETS",
+    "MM_ORDERS_PER_DIRECTION",
+    "MM_ORDERS_PER_LEVEL",
+    "MM_USDC_ORDERS_PER_DIRECTION",
+    "MM_REQUEST_MODE",
+    "MM_STATE_FILE",
+    "MM_ETH_PRIVATE_KEY",
+    "MM_ETH_PRIVATE_KEY_FILE",
+    "MM_QRL_HEXSEED",
+    "MM_QRL_HEXSEED_FILE",
+  ];
+  const leadWith = (values: Record<string, string>): number => {
+    let lead = Number.NaN;
+    withEnv(
+      keys,
+      {
+        MM_ETH_PRIVATE_KEY: "test-only-unused-key",
+        MM_QRL_HEXSEED: "test-only-unused-seed",
+        ...values,
+      },
+      () => {
+        lead = loadConfig().orderRefreshLeadS;
+      },
+    );
+    return lead;
+  };
+
+  void it("defaults to 90 s and accepts 60 s plus one tick through the lifetime minus 60 s and one tick", () => {
+    assert.equal(leadWith({}), 90);
+    assert.equal(leadWith({ MM_ORDER_REFRESH_LEAD_S: "75" }), 75);
+    assert.equal(leadWith({ MM_ORDER_REFRESH_LEAD_S: "225" }), 225);
+    assert.equal(leadWith({ MM_ORDER_LIFETIME_S: "180" }), 90);
+    assert.equal(
+      leadWith({ MM_ORDER_LIFETIME_S: "180", MM_ORDER_REFRESH_LEAD_S: "105" }),
+      105,
+    );
+    assert.equal(
+      leadWith({ MM_TICK_MS: "60000", MM_ORDER_REFRESH_LEAD_S: "120" }),
+      120,
+    );
+    assert.equal(
+      leadWith({ MM_TICK_MS: "60000", MM_ORDER_REFRESH_LEAD_S: "180" }),
+      180,
+    );
+  });
+
+  void it("refuses to start on a lead outside that range", () => {
+    const refused: [Record<string, string>, RegExp][] = [
+      [{ MM_ORDER_REFRESH_LEAD_S: "74" }, /between 75 and 225/],
+      [{ MM_ORDER_REFRESH_LEAD_S: "226" }, /between 75 and 225/],
+      [
+        { MM_ORDER_LIFETIME_S: "180", MM_ORDER_REFRESH_LEAD_S: "106" },
+        /between 75 and 105 \(60 plus the 15 s MM_TICK_MS, up to MM_ORDER_LIFETIME_S minus 60 and the tick\)/,
+      ],
+      ...["0", "-90", "90.5", "1e400", "NaN", "Infinity", "ninety"].map(
+        (value): [Record<string, string>, RegExp] => [
+          { MM_ORDER_REFRESH_LEAD_S: value },
+          /^Error: MM_ORDER_REFRESH_LEAD_S must be an integer between 75 and 225/,
+        ],
+      ),
+    ];
+    for (const [values, message] of refused) {
+      assert.throws(() => leadWith(values), message, JSON.stringify(values));
+    }
+  });
+
+  // With a one-minute tick, a rung kept at 90 s left has 30 s at the next tick.
+  void it("refuses a lead below 60 s plus one MM_TICK_MS", () => {
+    const refused: [Record<string, string>, RegExp][] = [
+      [{ MM_TICK_MS: "60000" }, /between 120 and 180 \(60 plus the 60 s/],
+      [
+        { MM_TICK_MS: "60000", MM_ORDER_REFRESH_LEAD_S: "119" },
+        /between 120 and 180/,
+      ],
+      [
+        { MM_TICK_MS: "60001", MM_ORDER_REFRESH_LEAD_S: "120" },
+        /between 121 and 179/,
+      ],
+    ];
+    for (const [values, message] of refused) {
+      assert.throws(() => leadWith(values), message, JSON.stringify(values));
+    }
+  });
+
+  // At the defaults a listing is replaced every 196 s at the most and each
+  // signed order is retained 601 s from issuance, so a listing keeps up to
+  // four records at once.
+  void it("refuses a ladder whose replacements could fill the retained-order budget", () => {
+    assert.equal(leadWith({ MM_ORDERS_PER_DIRECTION: "7" }), 90);
+    assert.equal(
+      leadWith({
+        MM_ORDER_LIFETIME_S: "1800",
+        MM_ORDER_REFRESH_LEAD_S: "1645",
+      }),
+      1645,
+    );
+    const refused: [Record<string, string>, RegExp][] = [
+      [
+        { MM_ORDERS_PER_DIRECTION: "8" },
+        /^Error: the ladder's 16 listings can retain 64 signed orders at once, above the budget of 60/,
+      ],
+      [
+        { MM_ASSETS: "ETH,USDC", MM_ORDERS_PER_LEVEL: "2" },
+        /16 listings can retain 64 signed orders/,
+      ],
+      [
+        { MM_ORDER_LIFETIME_S: "1800", MM_ORDER_REFRESH_LEAD_S: "1646" },
+        /4 listings can retain 64 signed orders/,
+      ],
+      [
+        { MM_ORDER_LIFETIME_S: "1800", MM_ORDER_REFRESH_LEAD_S: "1725" },
+        /4 listings can retain 140 signed orders/,
+      ],
+    ];
+    for (const [values, message] of refused) {
+      assert.throws(() => leadWith(values), message, JSON.stringify(values));
+    }
+    // A request maker posts no ladder.
+    const dir = mkdtempSync(join(tmpdir(), "quantaswap-config-"));
+    try {
+      assert.equal(
+        leadWith({
+          MM_REQUEST_MODE: "true",
+          MM_STATE_FILE: join(dir, "state.json"),
+          MM_ORDERS_PER_DIRECTION: "8",
+        }),
+        90,
+      );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
 function withSecretEnv(run: () => void): void {
   const direct = process.env.TEST_SIGNING_SECRET;
   const file = process.env.TEST_SIGNING_SECRET_FILE;
