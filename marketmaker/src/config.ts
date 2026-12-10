@@ -5,7 +5,11 @@
 import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { resolve } from "node:path";
 import { protocolV2Config } from "./protocol-v2-config.js";
-import { DEFAULT_ORDER_LIFETIME_S } from "./admission.js";
+import {
+  DEFAULT_ORDER_LIFETIME_S,
+  DEFAULT_ORDER_REFRESH_LEAD_S,
+  MIN_ORDER_REFRESH_LEAD_S,
+} from "./admission.js";
 import { DEFAULT_LOG_CHUNK_BLOCKS } from "./htlc.js";
 import {
   assetInfo,
@@ -89,6 +93,9 @@ export interface Config {
   ordersPerLevel: number;
   /** Short quote authorization bounds retained cancellation artifacts. */
   orderLifetimeS: number;
+  /** An idle ladder rung with less signed life left than this is withdrawn
+   *  and reposted, ahead of the last 60 s in which a fill no longer fits. */
+  orderRefreshLeadS: number;
   /** Max orders simultaneously past `open` (accepted/locking). Caps how
    *  much inventory a griefer can tie up in half-open swaps at once. */
   maxInflight: number;
@@ -439,6 +446,22 @@ export function loadConfig(): Config {
       "MM_ORDER_LIFETIME_S must be an integer between 180 and 1800",
     );
   }
+  // The floor is the fill's 60 s minimum response window plus one default
+  // 15 s ladder tick, so a proposal served in the refresh tick still fills.
+  // The ceiling keeps every rung listed for at least 60 s between refreshes.
+  const orderRefreshLeadS = Number(
+    env("MM_ORDER_REFRESH_LEAD_S", String(DEFAULT_ORDER_REFRESH_LEAD_S)),
+  );
+  const maxOrderRefreshLeadS = orderLifetimeS - 60;
+  if (
+    !Number.isSafeInteger(orderRefreshLeadS) ||
+    orderRefreshLeadS < MIN_ORDER_REFRESH_LEAD_S ||
+    orderRefreshLeadS > maxOrderRefreshLeadS
+  ) {
+    throw new Error(
+      `MM_ORDER_REFRESH_LEAD_S must be an integer between ${MIN_ORDER_REFRESH_LEAD_S} and ${maxOrderRefreshLeadS} (MM_ORDER_LIFETIME_S minus 60)`,
+    );
+  }
   if (healthPort > 65_535)
     throw new Error("MM_HEALTH_PORT must be at most 65535");
   const priceFallbackIntervalS = envInt(
@@ -495,6 +518,7 @@ export function loadConfig(): Config {
     ordersPerDirection,
     ordersPerLevel: envInt("MM_ORDERS_PER_LEVEL", 1),
     orderLifetimeS,
+    orderRefreshLeadS,
     maxInflight: envInt("MM_MAX_INFLIGHT", 2),
     ethOrderWei,
     // Fallback for MM_PRICE_FEED=off (roughly the mid-2026 cross rate).

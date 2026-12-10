@@ -9,6 +9,7 @@ import { encodeLock, SwapStatus, getSwapState } from "./htlc.js";
 import {
   TAKER_ETH,
   makerHarness,
+  propose,
   randomBytes32,
   type MakerHarness,
 } from "./maker-test-harness.js";
@@ -72,6 +73,306 @@ void describe("maker engine on the injected seam", () => {
     const h = await makerHarness();
     try {
       await settleLadderSwap(h);
+    } finally {
+      await h.close();
+    }
+  });
+});
+
+// --- early replacement of a rung before its signed expiry -------------------
+
+interface Rung {
+  id: string;
+  direction: string;
+  level: number;
+  expiresAt: number;
+}
+
+function rungs(h: MakerHarness): Rung[] {
+  return h.state.all().map((o) => {
+    const expiresAt = o.protocol?.orderAuth.expiresAt;
+    assert.ok(expiresAt !== undefined, "a ladder rung carries a signed order");
+    return { id: o.id, direction: o.direction, level: o.level, expiresAt };
+  });
+}
+
+/** The one stored rung of a direction and level that is open on the book. */
+function openRung(h: MakerHarness, direction: string, level: number): Rung {
+  const open = rungs(h).filter(
+    (r) =>
+      r.direction === direction &&
+      r.level === level &&
+      h.book.orders.get(r.id)?.status === "open",
+  );
+  assert.equal(open.length, 1, `one open ${direction} rung at level ${level}`);
+  const [rung] = open;
+  assert.ok(rung !== undefined);
+  return rung;
+}
+
+/** Every open book row is a stored rung, and each direction and level holds
+ *  at most one of them. */
+function assertOneListingPerLevel(h: MakerHarness, expected: number): void {
+  const stored = new Map(h.state.all().map((o) => [o.id, o]));
+  const levels = new Set<string>();
+  let open = 0;
+  for (const row of h.book.orders.values()) {
+    if (row.status !== "open") continue;
+    open += 1;
+    const managed = stored.get(row.id);
+    assert.ok(managed !== undefined, `open row ${row.id} has no stored rung`);
+    const key = `${managed.direction} level ${managed.level}`;
+    assert.equal(levels.has(key), false, `two open rows for ${key}`);
+    levels.add(key);
+  }
+  assert.equal(open, expected, "open rows on the book");
+}
+
+const createCalls = (h: MakerHarness): number =>
+  h.book.calls.filter((c) => c.method === "POST" && c.path === "/orders/signed")
+    .length;
+
+/** Level 0 in both directions, then level 1 one tick later, as a fresh
+ *  ladder fills up: four rungs whose expiries are one tick apart. */
+async function postLadder(h: MakerHarness): Promise<Rung[]> {
+  await h.engine.tick();
+  h.advance(15);
+  await h.engine.tick();
+  const posted = rungs(h);
+  assert.equal(posted.length, 4);
+  assertOneListingPerLevel(h, 4);
+  return posted;
+}
+
+void describe("maker engine replaces a rung before its signed expiry", () => {
+  void it("keeps an idle rung at exactly the lead time and replaces it one second later", async () => {
+    const h = await makerHarness();
+    try {
+      assert.equal(h.cfg.orderRefreshLeadS, 90);
+      const posted = await postLadder(h);
+      const level0 = posted.filter((r) => r.level === 0);
+      const level1 = posted.filter((r) => r.level === 1);
+      const expiresAt = level0[0]?.expiresAt ?? 0;
+
+      h.advance(expiresAt - h.now - 90);
+      await h.engine.tick();
+      assert.deepEqual(
+        rungs(h).map((r) => r.id),
+        posted.map((r) => r.id),
+        "90 s left: every rung stays",
+      );
+
+      h.advance(1);
+      await h.engine.tick();
+      for (const old of level0) {
+        const row = h.book.orders.get(old.id);
+        assert.ok(row !== undefined);
+        assert.equal(row.status, "cancelled");
+        assert.ok(row.cancel !== null, "withdrawn with a signed cancellation");
+        assert.ok(
+          h.logs.some((l) =>
+            l.includes(
+              `order ${old.id.slice(0, 8)} refreshed off the book with 89s`,
+            ),
+          ),
+        );
+        const fresh = openRung(h, old.direction, 0);
+        assert.notEqual(fresh.id, old.id);
+        assert.equal(fresh.expiresAt, h.now + h.cfg.orderLifetimeS);
+      }
+      // Level 1 was posted a tick later and still has 104 s left.
+      for (const r of level1) {
+        assert.equal(openRung(h, r.direction, 1).id, r.id);
+      }
+      assertOneListingPerLevel(h, 4);
+      assert.equal(h.state.all().length, 4);
+    } finally {
+      await h.close();
+    }
+  });
+
+  void it("serves a proposal that arrived before the refresh tick and replaces only the idle rung", async () => {
+    const h = await makerHarness();
+    try {
+      const posted = await postLadder(h);
+      const ask = posted.find(
+        (r) => r.direction === "eth->qrl" && r.level === 0,
+      );
+      const bid = posted.find(
+        (r) => r.direction === "qrl->eth" && r.level === 0,
+      );
+      assert.ok(ask !== undefined && bid !== undefined);
+
+      // The taker clicks with 95 s left; the next tick runs with 80 s left,
+      // below the 90 s lead.
+      h.advance(ask.expiresAt - h.now - 95);
+      await h.engine.tick();
+      propose(h, ask.id);
+      h.advance(15);
+      await h.engine.tick();
+
+      const taken = h.book.orders.get(ask.id);
+      assert.ok(taken !== undefined);
+      assert.equal(taken.status, "locking");
+      assert.equal(taken.cancel, null);
+      const stored = h.state.all().find((o) => o.id === ask.id);
+      assert.equal(stored?.protocol?.cancelProof, undefined);
+      // The taker gets the rung's remaining 80 s to respond.
+      assert.equal(stored?.protocol?.fillProof?.auth.expiresAt, ask.expiresAt);
+      assert.equal(
+        h.logs.some((l) => l.includes("expiry is too near")),
+        false,
+      );
+
+      // The idle rung of the other direction was replaced in the same tick.
+      assert.equal(h.book.orders.get(bid.id)?.status, "cancelled");
+      assert.notEqual(openRung(h, "qrl->eth", 0).id, bid.id);
+    } finally {
+      await h.close();
+    }
+  });
+
+  void it("fills a proposal that arrives right after a refresh on the fresh rung", async () => {
+    const h = await makerHarness();
+    try {
+      await h.engine.tick();
+      const old = openRung(h, "eth->qrl", 0);
+      h.advance(old.expiresAt - h.now - 89);
+      await h.engine.tick();
+      const fresh = openRung(h, "eth->qrl", 0);
+      assert.notEqual(fresh.id, old.id);
+
+      h.advance(1);
+      propose(h, fresh.id);
+      await h.engine.tick();
+
+      const taken = h.book.orders.get(fresh.id);
+      assert.equal(taken?.status, "locking");
+      const stored = h.state.all().find((o) => o.id === fresh.id);
+      // The fresh rung's whole remaining life is the response window.
+      assert.equal(
+        stored?.protocol?.fillProof?.auth.expiresAt,
+        fresh.expiresAt,
+      );
+      assert.equal(h.book.orders.get(old.id)?.fill, null);
+      assert.equal(h.book.orders.get(old.id)?.status, "cancelled");
+    } finally {
+      await h.close();
+    }
+  });
+
+  void it("keeps one listing per direction and level and counts every signed order across a refresh", async () => {
+    const h = await makerHarness();
+    try {
+      const posted = await postLadder(h);
+      const level0 = posted.filter((r) => r.level === 0);
+      const retained = h.state.retainedAdmissionCount(h.now);
+      assert.equal(retained, 4);
+
+      h.advance((level0[0]?.expiresAt ?? 0) - h.now - 89);
+      const callsBefore = h.book.calls.length;
+      const createsBefore = createCalls(h);
+      await h.engine.tick();
+
+      // Both withdrawals reached the book before either replacement.
+      const calls = h.book.calls.slice(callsBefore);
+      const cancels = calls.flatMap((c, i) =>
+        c.path.endsWith("/cancel/signed") ? [i] : [],
+      );
+      const creates = calls.flatMap((c, i) =>
+        c.method === "POST" && c.path === "/orders/signed" ? [i] : [],
+      );
+      assert.equal(cancels.length, 2);
+      assert.equal(creates.length, 2);
+      assert.ok(Math.max(...cancels) < Math.min(...creates));
+      assert.equal(createCalls(h), createsBefore + 2);
+
+      assertOneListingPerLevel(h, 4);
+      assert.equal(h.state.all().length, 4);
+      // A withdrawn order stays retained until its signed expiry plus the
+      // grace, and each replacement is one more signed order.
+      assert.equal(h.state.retainedAdmissionCount(h.now), retained + 2);
+      for (const old of level0) {
+        assert.equal(h.state.knows(old.id, h.now), true);
+      }
+
+      // A proposal on a withdrawn order is never served.
+      const old = level0[0];
+      assert.ok(old !== undefined);
+      propose(h, old.id);
+      await h.engine.tick();
+      assert.equal(h.book.orders.get(old.id)?.fill, null);
+      assert.equal(h.book.orders.get(old.id)?.status, "cancelled");
+      assertOneListingPerLevel(h, 4);
+      assert.equal(createCalls(h), createsBefore + 2);
+    } finally {
+      await h.close();
+    }
+  });
+
+  void it("keeps a rung whose refresh cancel fails and its level until the same cancel lands", async () => {
+    const h = await makerHarness();
+    try {
+      const posted = await postLadder(h);
+      const level0 = posted.filter((r) => r.level === 0);
+
+      h.book.failCancel = true;
+      h.advance((level0[0]?.expiresAt ?? 0) - h.now - 89);
+      const createsBefore = createCalls(h);
+      await h.engine.tick();
+
+      assert.equal(createCalls(h), createsBefore, "no rung posted beside it");
+      assertOneListingPerLevel(h, 4);
+      const proofs = level0.map((old) => {
+        assert.equal(h.book.orders.get(old.id)?.status, "open");
+        const proof = h.state.all().find((o) => o.id === old.id)
+          ?.protocol?.cancelProof;
+        assert.ok(proof !== undefined, "the signed cancellation is persisted");
+        return proof;
+      });
+      assert.ok(h.logs.some((l) => l.includes("refresh cancel failed")));
+
+      // One second later, while level 1 still has more than the lead left.
+      h.book.failCancel = false;
+      h.advance(1);
+      await h.engine.tick();
+      for (const [i, old] of level0.entries()) {
+        const row = h.book.orders.get(old.id);
+        assert.ok(row !== undefined);
+        assert.equal(row.status, "cancelled");
+        assert.deepEqual(row.cancel, proofs[i], "the persisted proof landed");
+        assert.notEqual(openRung(h, old.direction, 0).id, old.id);
+      }
+      assert.equal(createCalls(h), createsBefore + 2);
+      assertOneListingPerLevel(h, 4);
+      assert.equal(h.state.all().length, 4);
+    } finally {
+      await h.close();
+    }
+  });
+
+  // Staging, 10 Dec 2026: a rung posted at 08:22:41Z was taken at once by a
+  // taker who loaded the page at 08:27:36Z, 295 s after the post, and the
+  // maker cancelled it because its signed expiry was too near.
+  void it("fills a take made 295 s after the post, the staging timeline", async () => {
+    const h = await makerHarness();
+    try {
+      await h.engine.tick();
+      const postedAt = h.now;
+      while (h.now + 15 < postedAt + 295) {
+        h.advance(15);
+        await h.engine.tick();
+      }
+      h.advance(postedAt + 295 - h.now);
+      const open = openRung(h, "eth->qrl", 0);
+      propose(h, open.id);
+      await h.engine.tick();
+
+      assert.equal(h.book.orders.get(open.id)?.status, "locking");
+      assert.equal(
+        h.logs.some((l) => l.includes("expiry is too near")),
+        false,
+      );
     } finally {
       await h.close();
     }

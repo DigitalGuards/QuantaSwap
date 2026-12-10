@@ -47,6 +47,70 @@ describe("bounded signed quote lifetime", () => {
   });
 });
 
+void describe("order refresh lead", () => {
+  const keys = [
+    "MM_ORDER_LIFETIME_S",
+    "MM_ORDER_REFRESH_LEAD_S",
+    "MM_ETH_PRIVATE_KEY",
+    "MM_ETH_PRIVATE_KEY_FILE",
+    "MM_QRL_HEXSEED",
+    "MM_QRL_HEXSEED_FILE",
+  ];
+  const leadWith = (values: Record<string, string>): number => {
+    let lead = Number.NaN;
+    withEnv(
+      keys,
+      {
+        MM_ETH_PRIVATE_KEY: "test-only-unused-key",
+        MM_QRL_HEXSEED: "test-only-unused-seed",
+        ...values,
+      },
+      () => {
+        lead = loadConfig().orderRefreshLeadS;
+      },
+    );
+    return lead;
+  };
+
+  void it("defaults to 90 s and accepts 75 through the order lifetime minus 60", () => {
+    assert.equal(leadWith({}), 90);
+    assert.equal(leadWith({ MM_ORDER_REFRESH_LEAD_S: "75" }), 75);
+    assert.equal(leadWith({ MM_ORDER_REFRESH_LEAD_S: "240" }), 240);
+    assert.equal(leadWith({ MM_ORDER_LIFETIME_S: "180" }), 90);
+    assert.equal(
+      leadWith({ MM_ORDER_LIFETIME_S: "180", MM_ORDER_REFRESH_LEAD_S: "120" }),
+      120,
+    );
+    assert.equal(
+      leadWith({
+        MM_ORDER_LIFETIME_S: "1800",
+        MM_ORDER_REFRESH_LEAD_S: "1740",
+      }),
+      1740,
+    );
+  });
+
+  void it("refuses to start on a lead outside 75 through the lifetime minus 60", () => {
+    const refused: [Record<string, string>, RegExp][] = [
+      [{ MM_ORDER_REFRESH_LEAD_S: "74" }, /between 75 and 240/],
+      [{ MM_ORDER_REFRESH_LEAD_S: "241" }, /between 75 and 240/],
+      [
+        { MM_ORDER_LIFETIME_S: "180", MM_ORDER_REFRESH_LEAD_S: "121" },
+        /between 75 and 120 \(MM_ORDER_LIFETIME_S minus 60\)/,
+      ],
+      ...["0", "-90", "90.5", "1e400", "NaN", "Infinity", "ninety"].map(
+        (value): [Record<string, string>, RegExp] => [
+          { MM_ORDER_REFRESH_LEAD_S: value },
+          /^Error: MM_ORDER_REFRESH_LEAD_S must be an integer between 75 and 240/,
+        ],
+      ),
+    ];
+    for (const [values, message] of refused) {
+      assert.throws(() => leadWith(values), message, JSON.stringify(values));
+    }
+  });
+});
+
 function withSecretEnv(run: () => void): void {
   const direct = process.env.TEST_SIGNING_SECRET;
   const file = process.env.TEST_SIGNING_SECRET_FILE;

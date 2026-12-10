@@ -708,7 +708,36 @@ export function createMakerEngine(deps: EngineDeps): MakerEngine {
               },
             ),
         );
-        if (selectedNow === null) return view;
+        if (selectedNow === null) {
+          // Proposals are served above, so this runs only when none is
+          // valid. A ladder rung near its signed expiry is withdrawn here and
+          // refill reposts its level in this tick: a take in the rung's last
+          // minute would meet the expiry check below and be cancelled.
+          const lifeLeftS = protocol.orderAuth.expiresAt - nowS();
+          if (
+            managed.request !== undefined ||
+            lifeLeftS >= cfg.orderRefreshLeadS
+          )
+            return view;
+          try {
+            await cancelManaged(managed);
+          } catch (err) {
+            if (!(err instanceof OrderGoneError)) {
+              // Keep the record with its persisted cancellation for the next
+              // tick. Its level stays reserved, so no second rung is posted.
+              log(
+                `order ${short(managed.id)} refresh cancel failed, keeping to retry:`,
+                err instanceof Error ? err.message : err,
+              );
+              return view;
+            }
+          }
+          state.delete(managed.id);
+          log(
+            `order ${short(managed.id)} refreshed off the book with ${lifeLeftS}s of signed life left`,
+          );
+          return view;
+        }
 
         // The fill gate runs before the selection reaches disk: a declined
         // proposal leaves no selected intent behind, which a stored
