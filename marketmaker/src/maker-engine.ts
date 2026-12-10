@@ -1110,10 +1110,31 @@ export function createMakerEngine(deps: EngineDeps): MakerEngine {
             `order ${short(managed.id)} claimed ${iLeg} leg for the taker (sponsored gas), tx ${hash}`,
           );
         } catch (err) {
-          log(
-            `order ${short(managed.id)} sponsored claim skipped:`,
-            err instanceof Error ? err.message : err,
-          );
+          // The usual cause is benign: the taker's own claim was already in
+          // flight when the preflight passed, and it landed first. The send
+          // also throws when the receipt wait times out after the broadcast,
+          // and the maker's own claim can still be mined after that. Re-read
+          // the escrow so a claimed leg is not logged as a failure, and name
+          // no claimer, because the read cannot tell the two cases apart. A
+          // read error falls back to the original message; nothing here is
+          // retried or decided.
+          let claimedAlready = false;
+          try {
+            const now = await getSwapState(legRpc[iLeg], managed.hashlock);
+            claimedAlready = now.status === SwapStatus.Claimed;
+          } catch {
+            // Unknown state: keep the original message.
+          }
+          if (claimedAlready) {
+            log(
+              `order ${short(managed.id)} sponsored claim not needed: the ${iLeg} leg is already claimed`,
+            );
+          } else {
+            log(
+              `order ${short(managed.id)} sponsored claim skipped:`,
+              err instanceof Error ? err.message : err,
+            );
+          }
         }
         break;
       }

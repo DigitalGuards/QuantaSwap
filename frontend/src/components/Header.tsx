@@ -89,7 +89,7 @@ export function Header(props: Props) {
   const isDark = props.theme === "dark";
   return (
     <header className="sticky top-0 z-20 border-b border-border bg-card/90 backdrop-blur">
-      <div className="mx-auto flex min-h-16 max-w-5xl flex-wrap items-center justify-between gap-x-4 gap-y-3 px-4 py-2.5 sm:flex-nowrap sm:py-0">
+      <div className="mx-auto flex min-h-14 max-w-5xl flex-wrap items-center justify-between gap-x-4 gap-y-3 px-4 py-2.5 sm:flex-nowrap sm:py-0">
         <div className="flex items-center gap-6">
           <Link to="/" aria-label="QuantaSwap home">
             <Logo className="[&>span]:hidden sm:[&>span]:inline" />

@@ -1,4 +1,5 @@
 import type { SpotPrices, SpotQuote } from "@/hooks/useSpotPrices";
+import qrlMark from "@/assets/qrl-mark.png";
 import { cn } from "@/utils/cn";
 
 function formatUsd(usd: number): string {
@@ -68,22 +69,9 @@ export function SpotPriceStrip({ prices }: { prices: SpotPrices | null }) {
         <SpotChip
           symbol="QRL"
           quote={prices.qrl}
-          title="Reference QRL USD price (ShorScan)"
-          badgeClass="bg-primary/15 text-primary"
-          icon={
-            <svg
-              width="12"
-              height="12"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="2.4"
-              strokeLinecap="round"
-            >
-              <path d="M12 3a7 7 0 1 0 5.3 11.6L20 18" />
-              <circle cx="12" cy="10" r="2.2" fill="currentColor" stroke="none" />
-            </svg>
-          }
+          title="Reference QRL USD price"
+          badgeClass=""
+          icon={<img src={qrlMark} alt="" width={20} height={20} className="h-5 w-5" />}
         />
       ) : null}
       {prices.eth !== null ? (

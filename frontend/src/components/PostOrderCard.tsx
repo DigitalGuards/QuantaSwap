@@ -993,7 +993,7 @@ export function PostOrderCard({
   ) => {
     const usdHint = usdHintFor(side, value);
     return (
-      <div className="space-y-1.5 rounded-lg border border-border/60 bg-muted/40 p-3 transition-colors focus-within:border-ring focus-within:ring-1 focus-within:ring-ring">
+      <div className="space-y-1 rounded-lg border border-border/60 bg-muted/40 px-3 py-2 transition-colors focus-within:border-ring focus-within:ring-1 focus-within:ring-ring">
         <div className="flex items-center justify-between text-xs text-muted-foreground">
           <span>{kind}</span>
           <span>{side === "eth" ? ETH_LEG.name : QRL_LEG.name}</span>
@@ -1010,7 +1010,7 @@ export function PostOrderCard({
               const next = e.target.value.replace(",", ".");
               if (next === "" || /^\d*\.?\d*$/.test(next)) setValue(next);
             }}
-            className="font-numeric h-10 border-0 bg-transparent px-0 pr-24 text-2xl font-semibold focus-visible:ring-0"
+            className="font-numeric h-9 border-0 bg-transparent px-0 pr-24 text-2xl font-semibold focus-visible:ring-0"
           />
           {side === "eth" ? (
             assetPicker
@@ -1037,7 +1037,7 @@ export function PostOrderCard({
 
   return (
     <Card className="surface-ember">
-      <CardHeader className="pb-4">
+      <CardHeader className="p-4 pb-3">
         <div className="flex items-center justify-between gap-2">
           <CardTitle className="text-xl">{showMakerButton ? "Swap" : "Post an order"}</CardTitle>
           {makerOffered ? (
@@ -1087,7 +1087,7 @@ export function PostOrderCard({
           )}
         </div>
       </CardHeader>
-      <CardContent className="space-y-4">
+      <CardContent className="space-y-3 p-4 pt-0">
         {signedStage && !activePost ? (
           <div className="space-y-2 rounded-md border border-amber-400/40 bg-amber-400/10 p-3">
             <p className="text-xs leading-relaxed text-amber-400">
@@ -1173,6 +1173,7 @@ export function PostOrderCard({
           <Button
             variant="outline"
             size="icon"
+            className="h-8 w-8"
             aria-label="switch direction"
             disabled={makerBusy || busy}
             onClick={() => {
@@ -1201,7 +1202,7 @@ export function PostOrderCard({
           </p>
         ) : null}
 
-        <div className="space-y-1.5 rounded-md border border-border/60 bg-muted/35 p-3 text-sm">
+        <div className="space-y-1 rounded-md border border-border/60 bg-muted/35 px-3 py-2 text-sm">
           <div className="flex items-start justify-between gap-4">
             <span className="text-muted-foreground">Receive {toSymbol} to</span>
             <span className="min-w-0 text-right text-xs break-all text-identity-accent">
@@ -1239,7 +1240,7 @@ export function PostOrderCard({
         </div>
 
         {showMakerButton ? null : (
-          <div className="space-y-2">
+          <div className="space-y-1.5">
             <label className="flex cursor-pointer items-center gap-2 text-sm">
               <input
                 type="checkbox"

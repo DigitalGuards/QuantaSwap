@@ -71,7 +71,7 @@ export default function App() {
       {developmentDeployment ? (
         <div
           role="status"
-          className="border-b border-accent/40 bg-accent/10 px-4 py-2 text-center text-sm text-foreground"
+          className="border-b border-accent/40 bg-accent/10 px-4 py-1 text-center text-sm text-foreground"
         >
           Development deployment · portable OrderV2 · Testnet v3
         </div>
