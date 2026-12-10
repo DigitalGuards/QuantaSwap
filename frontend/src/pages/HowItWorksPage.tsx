@@ -10,6 +10,7 @@ import {
   Repeat,
   ShieldCheck,
 } from "lucide-react";
+import { NetworkPanel } from "@/components/NetworkPanel";
 import { Button } from "@/components/UI/Button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/UI/Card";
 import { INITIATOR_TIMEOUT_S, RESPONDER_TIMEOUT_S } from "@/config";
@@ -170,6 +171,8 @@ export function HowItWorksPage() {
           today, so do not swap value you cannot afford to lose.
         </p>
       </Section>
+
+      <NetworkPanel />
 
       <Section icon={RefreshCcw} title="QuantaSwap and MyQRLWallet" accent="blue">
         <p>

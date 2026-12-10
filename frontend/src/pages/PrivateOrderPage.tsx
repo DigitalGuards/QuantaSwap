@@ -21,7 +21,6 @@ import { takeSignedOrder } from "@/components/signedOrderFlow";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/UI/Card";
 import { ChainAddressPair } from "@/components/AddressFingerprint";
 import { Button } from "@/components/UI/Button";
-import { NetworkPanel } from "@/components/NetworkPanel";
 import { errorMessage } from "@/utils/errorMessage";
 
 interface Props {
@@ -483,7 +482,6 @@ export function PrivateOrderPage({ eth, qrl, swap, setSwap }: Props) {
           {body()}
         </CardContent>
       </Card>
-      <NetworkPanel />
     </div>
   );
 }
