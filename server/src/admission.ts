@@ -26,7 +26,7 @@ export type AdmissionLane = "maker" | "signed-create" | "taker";
 export const SIGNED_CREATE_PATH = "/api/orders/signed";
 /** The write routes that name one order and can present its capability. */
 export const MAKER_ORDER_PATH_RE =
-  /^\/api\/orders\/([^/]+)\/(?:cancel|cancel\/signed|fill|hashlock)$/;
+  /^\/api\/orders\/([^/]+)\/(?:cancel|cancel\/signed|fill|hashlock|lock-sent)$/;
 
 /**
  * Decides the lane from the path and the presented capability alone, so the

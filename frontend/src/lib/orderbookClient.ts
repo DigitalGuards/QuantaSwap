@@ -289,6 +289,49 @@ function isIntentsEnvelope(value: unknown): value is { intents: FillIntentView[]
   return isRecord(value) && isArray(value.intents) && value.intents.every(isFillIntentView);
 }
 
+/** The maker's broadcast initiator lock as its book reports it. Display only:
+ *  the chain decides when the lock counts. */
+export interface LockSentView {
+  leg: "eth" | "qrl";
+  txHash: string;
+  /** When the book took the report, in seconds since the epoch. */
+  sentAt: number;
+}
+
+/** Lowercase hex only. QRL: 64 bytes on a network with Keccak-512
+ *  transaction hashes, 32 bytes on one from before them. */
+const LOCK_TX_HASH_RE: Readonly<Record<LockSentView["leg"], RegExp>> = {
+  eth: /^0x[0-9a-f]{64}$/,
+  qrl: /^0x(?:[0-9a-f]{64}|[0-9a-f]{128})$/,
+};
+
+function hasExactKeys(value: Record<string, unknown>, keys: readonly string[]): boolean {
+  const actual = Object.keys(value).sort();
+  const expected = [...keys].sort();
+  return actual.length === expected.length && actual.every((key, i) => key === expected[i]);
+}
+
+function isLockSentView(value: unknown): value is LockSentView {
+  if (!isRecord(value) || !hasExactKeys(value, ["leg", "txHash", "sentAt"])) return false;
+  const { leg, txHash, sentAt } = value;
+  return (
+    (leg === "eth" || leg === "qrl") &&
+    typeof txHash === "string" &&
+    LOCK_TX_HASH_RE[leg].test(txHash) &&
+    typeof sentAt === "number" &&
+    Number.isSafeInteger(sentAt) &&
+    sentAt >= 0
+  );
+}
+
+function isLockSentEnvelope(value: unknown): value is { lockSent: LockSentView | null } {
+  return (
+    isRecord(value) &&
+    hasExactKeys(value, ["lockSent"]) &&
+    (value.lockSent === null || isLockSentView(value.lockSent))
+  );
+}
+
 function parseOrderList(raw: unknown): OrderView[] {
   if (!isArray(raw)) throw new Error("order book returned an invalid order list");
   if (raw.length > MAX_LIST_ORDERS) {
@@ -430,6 +473,21 @@ export class OrderbookClient {
         privateHeader(shareToken),
       )
     ).order;
+  }
+
+  /** The maker's broadcast initiator lock of one order, or null while the
+   *  book holds none. A private order needs its share token, as for `get`.
+   *  A book from before the route answers 404, which throws OrderGoneError. */
+  async lockSent(id: string, shareToken?: string): Promise<LockSentView | null> {
+    return (
+      await this.api(
+        isLockSentEnvelope,
+        "GET",
+        `/orders/${encodeURIComponent(id)}/lock-sent`,
+        undefined,
+        privateHeader(shareToken),
+      )
+    ).lockSent;
   }
 
   async create(

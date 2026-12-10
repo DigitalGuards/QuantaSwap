@@ -291,7 +291,8 @@ What the bound covers and what it does not:
   one, so the batch latency a mutation can inherit is two commits.
 
 A share of the bound is reachable only by the maker write routes, which are
-`POST /orders/signed`, `/cancel`, `/cancel/signed`, `/fill` and `/hashlock`:
+`POST /orders/signed`, `/cancel`, `/cancel/signed`, `/fill`, `/hashlock` and
+`/lock-sent`:
 
 ```dotenv
 ORDERBOOK_RESERVED_MAKER_MUTATIONS=8
@@ -312,8 +313,9 @@ body-read share, the same as any other caller.
 
 A request reaches the reserved lane by presenting the order's maker token in
 `X-Maker-Token`, checked against the stored commitment before the body is read.
-The header works on `/cancel` and `/hashlock` as well as on `/cancel/signed` and
-`/fill`, and on those two legacy routes it also authorises the request, so the
+The header works on `/cancel` and `/hashlock` as well as on `/cancel/signed`,
+`/fill` and `/lock-sent`, and on those two legacy routes it also authorises the
+request, so the
 admission decision and the authorisation agree about who is calling. A request
 to a maker path without a valid token is a taker-lane request: keying the
 reservation on the path alone would let anyone reach it by naming a maker route.

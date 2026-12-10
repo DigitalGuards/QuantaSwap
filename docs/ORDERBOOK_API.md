@@ -463,10 +463,10 @@ request is refused with `503`, `Retry-After: 1` and
 applied, so retry after the named delay. A share of the bound
 (`ORDERBOOK_RESERVED_MAKER_MUTATIONS`, default 8) is reachable only by a caller
 that presents the order's maker token in `X-Maker-Token`, on `/cancel`,
-`/cancel/signed`, `/fill` and `/hashlock`, so a taker rush cannot stop a maker
-from withdrawing or filling an order.
+`/cancel/signed`, `/fill`, `/hashlock` and `/lock-sent`, so a taker rush cannot
+stop a maker from withdrawing or filling an order.
 
-**Makers: send the token in the header on those four routes.** The book reads
+**Makers: send the token in the header on those five routes.** The book reads
 `X-Maker-Token` before it reads the body, so a client that carries its
 capability only in the body is admitted through the ordinary lane and can be
 refused while the reserved one sits empty. Send it in both places: the header
@@ -969,6 +969,43 @@ For a private order, also send `X-Maker-Token` or `token`. →
 `200 {"order": Order}` with status `cancelled`. The proof is a permanent
 tombstone through OrderV2 validity and exact retries are idempotent. The
 returned order includes `cancelProof`, `cancelAuth`, and `cancelDigest`.
+
+### `POST /orders/:id/lock-sent`: report the broadcast initiator lock (maker)
+
+```jsonc
+{
+  "leg": "qrl",
+  "txHash": "0x<128 lowercase hex>",
+}
+```
+
+Send `X-Maker-Token`, or `token` in the body; the header wins. The order must
+stand at `locking` under a maker-signed FillV2. `leg` is the leg the maker locks
+first (`eth` for `eth->qrl`, `qrl` for `qrl->eth`) and `txHash` must fit it:
+`0x` and 64 lowercase hex on `eth`, `0x` and 64 or 128 lowercase hex on `qrl`.
+→ `200 {"lockSent": {"leg": "qrl", "txHash": "0x...", "sentAt": 1752300000}}`,
+where `sentAt` is when the book took the report, in seconds. `404` for an
+unknown id, `403` for a missing or wrong maker token, `409` when no maker-signed
+fill holds the order in `locking` (an open, cancelled or legacy row), `400` for
+the other leg, a hash that does not fit, or any other field.
+
+A QRL block can take a minute, so the maker sends this as soon as its node holds
+the lock, and the swap page links the transaction as pending until the chain
+shows the lock. The report is display only: the page still reads the chain
+before the taker may lock. The book keeps one report per order, in memory only.
+A later report replaces the earlier one, the same report again keeps its first
+`sentAt`, and a report is dropped after 6 h or once its order leaves `locking`;
+at most 512 are held and the oldest goes first. A report never reaches the
+orders file, the federation feed, `/status` or any order view, and a restart
+forgets it. Mirrors do not receive it, so a taker who reads the order through
+another mirror sees no pending link.
+
+### `GET /orders/:id/lock-sent`: the maker's broadcast lock
+
+→ `200 {"lockSent": {"leg", "txHash", "sentAt"}}`, or `200 {"lockSent": null}`
+while the book holds no report. Gated exactly like `GET /orders/:id`: a private
+order needs `X-Share-Token`, and without a valid one the answer is the same
+`404` as an unknown id.
 
 ### `POST /orders/take`: take by terms (taker)
 

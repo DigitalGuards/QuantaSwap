@@ -3,6 +3,7 @@ import { isRecord, isArray, hasStringFields } from "./guards.js";
 // returned here is trusted for fund movement.
 
 import { isAssetSymbol, type AssetSymbol } from "./assets.js";
+import type { LegKey } from "./htlc.js";
 import {
   parseMakerOrderAuth,
   parseProtocolAuth,
@@ -1047,6 +1048,26 @@ export class OrderBookClient {
           makerTokenHeader(token),
         )
       ).order,
+    );
+  }
+
+  /**
+   * Tell the book which transaction carries this order's initiator lock, as
+   * soon as the node holds it, so the swap page can link it before a block
+   * includes it. The book keeps the report in memory and shows it for
+   * display only. The capability rides in the header and the body, as on the
+   * signed cancel and the fill.
+   */
+  async lockSent(
+    id: string,
+    token: string,
+    report: { leg: LegKey; txHash: string },
+  ): Promise<void> {
+    await this.api(
+      "POST",
+      `/orders/${id}/lock-sent`,
+      { leg: report.leg, txHash: report.txHash, token },
+      makerTokenHeader(token),
     );
   }
 
