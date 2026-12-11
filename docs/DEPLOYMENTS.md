@@ -1,5 +1,21 @@
 # Deployments
 
+## OrderRegistry on the QRL 2.0 test network, deployed 2026-12-11
+
+`contracts/hyperion/OrderRegistry.hyp` from dev `dd18cba` (#176), model in
+`docs/ORDER_REGISTRY.md`. Clients do not read it yet.
+
+- QRL target: Hyperion `0.4.0+commit.52ac0409`, `viaIR: true`, optimizer 200 runs. QRVM-512
+  runtime 2,393 bytes, SHA-256 `ad2e3a4391ebc9d0aed7cace1786915f198cef682542ed58203e92df24be597b`.
+- Deployed in block 3827 of chain `3151910` by the faucet account (`Q6153D37f...be3298`), with
+  `scripts/smoke-registry-qrl.js`:
+  `QBFe68340591f82a68C2258FA2cE7C02Be21E5fc7Bb71615B56a509db4985e863D9243B74da6335C065e257A01d40354653E551907338DBDc7A6b342ea2274437`.
+- `getCode` equals the artifact built from dev `dd18cba`. The smoke passed: post, intent, fill,
+  cancel and announce, each event found by its 64-byte topics, and accounts sharing only the
+  poster's low 20, low 32 or high 32 bytes read an empty record.
+- An earlier instance from the pre-review source (block 3817, `Q5BB1d238...Aca0065`) has a
+  different `fill` signature. Do not use it.
+
 ## QRL 2.0 test network with 512-bit hashes, QRL leg deployed 2026-12-08
 
 The QRL leg moves to chain `3151910`, block 0
