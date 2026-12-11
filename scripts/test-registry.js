@@ -193,7 +193,7 @@ async function main() {
     assertEq((await status(reg, bob.address, orderId)).s, CANCELLED, "bob's own record cancelled");
     const other = id();
     await (await as(reg, alice).post(other, t, "0xcc")).wait();
-    await (await as(reg, bob).fill(other, id(), id(), "0x01")).wait();
+    await (await as(reg, bob).fill(other, id(), carol.address, id(), "0x01")).wait();
     assertEq((await status(reg, alice.address, other)).s, OPEN, "alice still Open after bob's fill");
     assertEq((await status(reg, bob.address, other)).s, FILLED, "bob filled only his namespace");
   });
@@ -217,7 +217,7 @@ async function main() {
       "AlreadyExists",
       "post after pre-emptive cancel"
     );
-    await reverts(as(reg, alice).fill(offChain, id(), id(), "0x01"), "AlreadyFinal", "fill after pre-emptive cancel");
+    await reverts(as(reg, alice).fill(offChain, id(), carol.address, id(), "0x01"), "AlreadyFinal", "fill after pre-emptive cancel");
     await reverts(as(reg, alice).cancel(ethers.ZeroHash), "InvalidParams", "zero id");
   });
 
@@ -259,16 +259,17 @@ async function main() {
     const intentId = id();
     const hashlock = id();
     const fillData = payload(700);
-    const r = await (await as(reg, alice).fill(orderId, intentId, hashlock, fillData)).wait();
+    const r = await (await as(reg, alice).fill(orderId, intentId, carol.address, hashlock, fillData)).wait();
     gas.fill700 = r.gasUsed;
     const [ev] = eventsOf(r, "OrderFilled");
     assertEq(ev.args.maker, alice.address, "maker");
+    assertEq(ev.args.taker, carol.address, "the fill names its taker");
     assertEq(ev.args.intentId, intentId, "intentId");
     assertEq(ev.args.hashlock, hashlock, "hashlock");
     // args.fill would hit ethers Result.fill(); read the field by position.
-    assertEq(ev.args[4], fillData, "payload");
+    assertEq(ev.args[5], fillData, "payload");
     assertEq((await status(reg, alice.address, orderId)).s, FILLED, "Filled");
-    await reverts(as(reg, alice).fill(orderId, id(), id(), "0x01"), "AlreadyFinal", "second fill");
+    await reverts(as(reg, alice).fill(orderId, id(), carol.address, id(), "0x01"), "AlreadyFinal", "second fill");
     await reverts(as(reg, alice).cancel(orderId), "AlreadyFinal", "cancel after fill");
     await reverts(as(reg, carol).intent(alice.address, orderId, id(), t, "0x01"), "NotOpen", "intent after fill");
     for (const [o, i, h, d, label] of [
@@ -277,11 +278,12 @@ async function main() {
       [id(), id(), ethers.ZeroHash, "0x01", "zero hashlock"],
       [id(), id(), id(), "0x", "empty fill"],
     ]) {
-      await reverts(as(reg, alice).fill(o, i, h, d), "InvalidParams", label);
+      await reverts(as(reg, alice).fill(o, i, carol.address, h, d), "InvalidParams", label);
     }
-    await reverts(as(reg, alice).fill(id(), id(), id(), payload(MAX_PAYLOAD + 1)), "PayloadTooLarge", "oversized");
+    await reverts(as(reg, alice).fill(id(), id(), ethers.ZeroAddress, id(), "0x01"), "InvalidParams", "zero taker");
+    await reverts(as(reg, alice).fill(id(), id(), carol.address, id(), payload(MAX_PAYLOAD + 1)), "PayloadTooLarge", "oversized");
     const offChain = id();
-    await (await as(reg, alice).fill(offChain, id(), id(), "0x01")).wait();
+    await (await as(reg, alice).fill(offChain, id(), carol.address, id(), "0x01")).wait();
     assertEq((await status(reg, alice.address, offChain)).s, FILLED, "fill of an order published elsewhere");
   });
 
@@ -297,7 +299,7 @@ async function main() {
       "Expired",
       "intent on expired order"
     );
-    await reverts(as(reg, alice).fill(orderId, id(), id(), "0x01"), "Expired", "fill on expired order");
+    await reverts(as(reg, alice).fill(orderId, id(), carol.address, id(), "0x01"), "Expired", "fill on expired order");
     await (await as(reg, alice).cancel(orderId)).wait();
     assertEq((await status(reg, alice.address, orderId)).s, CANCELLED, "expired order can still be cancelled");
   });

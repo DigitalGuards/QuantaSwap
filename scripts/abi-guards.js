@@ -35,6 +35,7 @@ const EXPECTED_ADDRESS_SURFACE = {
   ],
   // Explicit views keyed by the maker account; no generated getters.
   OrderRegistry: [
+    "fill(bytes32,bytes32,address,bytes32,bytes)",
     "intent(address,bytes32,bytes32,uint64,bytes)",
     "isLive(address,bytes32)",
     "statusOf(address,bytes32)",

@@ -125,8 +125,24 @@ async function main() {
   if (!sameAccount(p.maker, acc.address)) throw new Error(`OrderPosted maker ${p.maker} lost bytes of the account`);
   if (!same(p.order, order)) throw new Error("OrderPosted payload differs");
   if (BigInt(p.expiresAt) !== expiresAt) throw new Error("OrderPosted expiry differs");
-  const other = await statusOf(`Q${"1".repeat(128)}`, orderId);
-  if (other.status !== 0n) throw new Error("another account's namespace is not empty");
+  // Namespace keys are full 64-byte accounts. Accounts that share the poster's
+  // low 20 or 32 bytes, or only its high 32 bytes, must see an empty record:
+  // a key truncated by QRVM-512 codegen would show the poster's order to them.
+  const body = acc.address.slice(1).toLowerCase();
+  const flip = (h) => h.replace(/./g, (c) => ((parseInt(c, 16) ^ 0xf).toString(16)));
+  const probes = {
+    "low 20 bytes shared": `Q${flip(body.slice(0, 88))}${body.slice(88)}`,
+    "low 32 bytes shared": `Q${flip(body.slice(0, 64))}${body.slice(64)}`,
+    "high 32 bytes shared": `Q${body.slice(0, 64)}${flip(body.slice(64))}`,
+    "no byte shared": `Q${flip(body)}`,
+  };
+  for (const [label, probe] of Object.entries(probes)) {
+    if (probe.length !== 129 || probe.slice(1).toLowerCase() === body) throw new Error(`bad probe ${label}`);
+    const other = await statusOf(probe, orderId);
+    if (other.status !== 0n || other.expiresAt !== 0n) throw new Error(`namespace leak: ${label} sees the poster's record`);
+    if (await registry.methods.isLive(probe, orderId).call()) throw new Error(`namespace leak: ${label} isLive`);
+  }
+  console.log(`[smoke-registry] full 64-byte namespace keys: ${Object.keys(probes).length} near-miss accounts see nothing`);
 
   // 2. intent (the tooling account plays the taker)
   const intentId = hex(32);
@@ -145,9 +161,11 @@ async function main() {
   // 3. fill
   const hashlock = hex(32);
   const fillData = hex(700);
-  const filled = await send("fill(700 B)", registry.methods.fill(orderId, intentId, hashlock, fillData));
-  const f = await findOne("OrderFilled", [accountTopic(acc.address), bytes32Topic(orderId), bytes32Topic(intentId)], filled);
-  if (!same(f.hashlock, hashlock) || !same(f.fill, fillData)) throw new Error("OrderFilled fields differ");
+  const filled = await send("fill(700 B)", registry.methods.fill(orderId, intentId, acc.address, hashlock, fillData));
+  const f = await findOne("OrderFilled", [accountTopic(acc.address), bytes32Topic(orderId), accountTopic(acc.address)], filled);
+  if (!sameAccount(f.taker, acc.address) || !same(f.intentId, intentId) || !same(f.hashlock, hashlock) || !same(f.fill, fillData)) {
+    throw new Error("OrderFilled fields differ");
+  }
   st = await statusOf(acc.address, orderId);
   if (st.status !== FILLED) throw new Error("statusOf after fill is not Filled");
 

@@ -38,20 +38,25 @@ tests and a live smoke exist. Clients do not read it yet.
 | `post(orderId, expiresAt, order)` | maker | None -> Open, `OrderPosted` |
 | `cancel(orderId)` | maker | None or Open -> Cancelled, `OrderCancelled` |
 | `intent(maker, orderId, intentId, expiresAt, intent)` | taker | no state change; requires an Open, unexpired order; `IntentPosted` |
-| `fill(orderId, intentId, hashlock, fill)` | maker | None or unexpired Open -> Filled, `OrderFilled` binds the hashlock |
+| `fill(orderId, intentId, taker, hashlock, fill)` | maker | None or unexpired Open -> Filled; `OrderFilled` names the taker and binds the hashlock |
 | `announce(expiresAt, endpoint)` | maker | `MakerEndpoint`: where the maker answers quote requests; the newest per maker wins |
 | `statusOf(maker, orderId)`, `isLive(maker, orderId)` | anyone | views |
 
-An intent is a proposal only. The maker accepts by calling `fill` and then
-locking its HTLC leg; the taker locks only after it sees both. The maker
+An intent is a proposal only, and intent ids are not unique: anyone can post
+an intent with any id. The maker accepts by calling `fill`, which names the
+taker, and then locking its HTLC leg to that taker; the taker locks only after
+it sees both. `fill` does not require an on-chain intent (intents may reach the
+maker off-chain), so readers take the counterparty from the fill's `taker`.
+For an order id never posted here the contract cannot check expiry; readers
+check it from the signed order. The maker
 re-checks its price at fill time, so a resting order that is a block or two
 old gives takers no free option.
 
 ## Gas (QRL test network, chain 3151910)
 
-From `scripts/smoke-registry-qrl.js`: post with an 800-byte order 68,538;
-intent with 600 bytes 46,533; fill with 700 bytes 50,320; cancel 28,992;
-announce 26,469; deployment 576,414.
+From `scripts/smoke-registry-qrl.js`: post with an 800-byte order 68,574;
+intent with 600 bytes 46,479; fill with 700 bytes 51,843; cancel 28,992;
+announce 26,469; deployment 570,196.
 
 ## Tests
 
@@ -61,4 +66,6 @@ announce 26,469; deployment 576,414.
   QRL target.
 - `QRL_RPC_URL=<url> node scripts/smoke-registry-qrl.js [<address>] --seed-file <path>`:
   deploys (when no address is given) and drives every call on the QRL network,
-  finding each event by its 64-byte topics.
+  finding each event by its 64-byte topics. It also reads the record through
+  accounts that share only the poster's low 20, low 32 or high 32 bytes, which
+  must see nothing (no truncated 64-byte keys).
