@@ -1,0 +1,184 @@
+// SPDX-License-Identifier: GPL-3.0
+pragma hyperion >=0.0;
+
+/**
+ * @title QuantaSwap OrderRegistry
+ * @notice Public, ownerless publication and ordering layer for portable
+ *         QuantaSwap orders. It replaces what an order book server does for
+ *         discovery (publish, cancel, one fill per order) and nothing more.
+ *
+ * @dev Settlement authority stays with the HTLCs. This contract holds no
+ *      funds, calls no other contract, and cannot move value. It has no
+ *      owner, no pause and no upgrade path: what is deployed is final.
+ *
+ * Model:
+ *   - Every maker has its own namespace: records are keyed by
+ *     (maker = msg.sender, orderId). Nobody can post, cancel or fill inside
+ *     another maker's namespace, so an order id cannot be squatted.
+ *   - Order, intent and fill payloads are opaque bytes (the canonical
+ *     OrderV2 / FillIntentV2 / FillV2 wire forms). They live only in event
+ *     logs. Clients decode and verify them, and ignore a record whose payload
+ *     names a maker account other than the poster or whose derived id differs
+ *     from `orderId`.
+ *   - Status is a one-way machine: None -> Open -> (Cancelled | Filled), plus
+ *     None -> Cancelled (pre-emptive cancel of an order published elsewhere)
+ *     and None -> Filled (finalising an order published elsewhere; the
+ *     contract never saw that order's expiry, so readers check it from the
+ *     signed payload). A record never reopens; a maker that still wants to
+ *     quote posts a new order.
+ *   - At most one fill per (maker, orderId), enforced here: this is the
+ *     on-chain form of "two distinct fills are equivocation". The fill names
+ *     its taker; intents are proposals and intent ids are not unique, so a
+ *     reader never resolves the counterparty through an intent id.
+ *   - Expiry is data: an Open record at or past `expiresAt` is expired for
+ *     every reader, and intent() refuses it. No transaction is needed to
+ *     retire an expired order.
+ *   - Spam control is the transaction fee. Payload sizes are bounded so a
+ *     single call cannot bloat logs beyond a known ceiling.
+ */
+contract OrderRegistry {
+    enum Status {
+        None,
+        Open,
+        Cancelled,
+        Filled
+    }
+
+    struct Record {
+        Status status;
+        uint64 expiresAt;
+    }
+
+    /// @notice Largest accepted order, intent or fill payload in bytes.
+    uint256 public constant MAX_PAYLOAD_BYTES = 8192;
+    /// @notice Largest accepted maker endpoint descriptor in bytes.
+    uint256 public constant MAX_ENDPOINT_BYTES = 512;
+
+    mapping(address => mapping(bytes32 => Record)) private _records;
+
+    event OrderPosted(address indexed maker, bytes32 indexed orderId, uint64 expiresAt, bytes order);
+    event OrderCancelled(address indexed maker, bytes32 indexed orderId);
+    event IntentPosted(
+        address indexed maker,
+        bytes32 indexed orderId,
+        address indexed taker,
+        bytes32 intentId,
+        uint64 expiresAt,
+        bytes intent
+    );
+    event OrderFilled(
+        address indexed maker,
+        bytes32 indexed orderId,
+        address indexed taker,
+        bytes32 intentId,
+        bytes32 hashlock,
+        bytes fill
+    );
+    event MakerEndpoint(address indexed maker, uint64 expiresAt, bytes endpoint);
+
+    error InvalidParams();
+    error PayloadTooLarge();
+    error AlreadyExists();
+    error NotOpen();
+    error Expired();
+    error AlreadyFinal();
+
+    /// @notice Publish an order in the caller's namespace.
+    /// @param orderId   the order's derived id (clients recompute it from `order`)
+    /// @param expiresAt unix seconds; must be in the future
+    /// @param order     canonical OrderV2 bytes
+    function post(bytes32 orderId, uint64 expiresAt, bytes calldata order) external {
+        if (orderId == bytes32(0) || order.length == 0) revert InvalidParams();
+        if (order.length > MAX_PAYLOAD_BYTES) revert PayloadTooLarge();
+        if (expiresAt <= block.timestamp) revert Expired();
+        Record storage r = _records[msg.sender][orderId];
+        if (r.status != Status.None) revert AlreadyExists();
+        r.status = Status.Open;
+        r.expiresAt = expiresAt;
+        emit OrderPosted(msg.sender, orderId, expiresAt, order);
+    }
+
+    /// @notice Cancel an order in the caller's namespace. Also accepts an id
+    ///         that was never posted here, so an order published elsewhere can
+    ///         be withdrawn for every reader of this registry.
+    function cancel(bytes32 orderId) external {
+        if (orderId == bytes32(0)) revert InvalidParams();
+        Record storage r = _records[msg.sender][orderId];
+        if (r.status == Status.Cancelled || r.status == Status.Filled) revert AlreadyFinal();
+        r.status = Status.Cancelled;
+        emit OrderCancelled(msg.sender, orderId);
+    }
+
+    /// @notice Propose to take an open order. A proposal only: nothing is
+    ///         reserved, and the maker decides with fill(). The taker is the
+    ///         caller.
+    function intent(
+        address maker,
+        bytes32 orderId,
+        bytes32 intentId,
+        uint64 expiresAt,
+        bytes calldata intentData
+    ) external {
+        if (maker == address(0) || intentId == bytes32(0) || intentData.length == 0) revert InvalidParams();
+        if (intentData.length > MAX_PAYLOAD_BYTES) revert PayloadTooLarge();
+        Record storage r = _records[maker][orderId];
+        if (r.status != Status.Open) revert NotOpen();
+        if (r.expiresAt <= block.timestamp || expiresAt <= block.timestamp) revert Expired();
+        emit IntentPosted(maker, orderId, msg.sender, intentId, expiresAt, intentData);
+    }
+
+    /// @notice Record the maker's one terminal fill for an order in the
+    ///         caller's namespace. Names the taker it fills for and binds the
+    ///         hashlock both HTLC legs will use. Refuses a cancelled, already
+    ///         filled or expired Open record.
+    /// @dev The registry does not require or check an on-chain intent: intents
+    ///      may reach the maker off-chain, and `intentId` is a reference only.
+    ///      The taker is protected by the HTLCs (it never locks unless it
+    ///      agrees), and readers match the fill to its counterparty through
+    ///      `taker`. For an id never posted here the contract has no expiry to
+    ///      check; readers verify the signed order in `fillData`.
+    function fill(
+        bytes32 orderId,
+        bytes32 intentId,
+        address taker,
+        bytes32 hashlock,
+        bytes calldata fillData
+    ) external {
+        if (
+            orderId == bytes32(0) ||
+            intentId == bytes32(0) ||
+            taker == address(0) ||
+            hashlock == bytes32(0) ||
+            fillData.length == 0
+        ) {
+            revert InvalidParams();
+        }
+        if (fillData.length > MAX_PAYLOAD_BYTES) revert PayloadTooLarge();
+        Record storage r = _records[msg.sender][orderId];
+        if (r.status == Status.Cancelled || r.status == Status.Filled) revert AlreadyFinal();
+        if (r.status == Status.Open && r.expiresAt <= block.timestamp) revert Expired();
+        r.status = Status.Filled;
+        emit OrderFilled(msg.sender, orderId, taker, intentId, hashlock, fillData);
+    }
+
+    /// @notice Announce where the caller answers quote requests (RFQ), until
+    ///         `expiresAt`. The newest announcement per maker wins; an
+    ///         announcement with `expiresAt` in the past withdraws it.
+    function announce(uint64 expiresAt, bytes calldata endpoint) external {
+        if (endpoint.length > MAX_ENDPOINT_BYTES) revert PayloadTooLarge();
+        emit MakerEndpoint(msg.sender, expiresAt, endpoint);
+    }
+
+    /// @notice Raw record of (maker, orderId). An Open record at or past
+    ///         `expiresAt` counts as expired.
+    function statusOf(address maker, bytes32 orderId) external view returns (Status status, uint64 expiresAt) {
+        Record storage r = _records[maker][orderId];
+        return (r.status, r.expiresAt);
+    }
+
+    /// @notice True only for an Open, unexpired record.
+    function isLive(address maker, bytes32 orderId) external view returns (bool) {
+        Record storage r = _records[maker][orderId];
+        return r.status == Status.Open && r.expiresAt > block.timestamp;
+    }
+}
