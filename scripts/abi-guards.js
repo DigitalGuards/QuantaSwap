@@ -33,6 +33,12 @@ const EXPECTED_ADDRESS_SURFACE = {
     "withdraw(address,address,uint256)",
     "withdrawAll(address,address)",
   ],
+  // Explicit views keyed by the maker account; no generated getters.
+  OrderRegistry: [
+    "intent(address,bytes32,bytes32,uint64,bytes)",
+    "isLive(address,bytes32)",
+    "statusOf(address,bytes32)",
+  ],
   // contracts/testnet
   TestStable: [
     "allowance(address,address)",
