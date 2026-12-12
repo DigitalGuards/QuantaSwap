@@ -1,6 +1,6 @@
 # QuantaSwap Architecture
 
-Status: September 2026 private v3 release. Fresh target-bound HTLCs are deployed on Sepolia and private QRL v3. The portable V2 order book, frontend flow, and self-hosted LP kit share one pinned deployment profile. Solver mode (Phase 3) is planned.
+Status: testnet. HTLCv3 is deployed on Sepolia and on the QRL v2.0 RC1 Testnet (the September 2026 release ran on private QRL v3). The portable V2 order book, frontend flow, and self-hosted LP kit share one pinned deployment profile. Solver mode (Phase 3) is planned.
 
 ## 1. Goal and constraints
 
