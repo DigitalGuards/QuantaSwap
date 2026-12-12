@@ -1,6 +1,6 @@
 # Deployments
 
-## QRL v2.0 RC1 Testnet, QRL leg since 2026-12-12, current
+## QRL v2.0 RC1 Testnet, HTLCv3 deployed 2026-12-12, current profile
 
 The QRL leg moves to the QRL Foundation's QRL v2.0 RC1 Testnet: chain `32382` (`0x7e7e`),
 block 0
@@ -54,7 +54,7 @@ Deployed on chain 3151910 only; there is no RC1 deployment.
 - An earlier instance from the pre-review source (block 3817, `Q5BB1d238...Aca0065`) has a
   different `fill` signature. Do not use it.
 
-## QRL 2.0 test network with 512-bit hashes, QRL leg deployed 2026-12-08 (previous network, superseded by RC1 on 2026-12-12)
+## QRL 2.0 test network with 512-bit hashes, QRL leg deployed 2026-12-08 (previous network, superseded by RC1)
 
 The QRL leg moves to chain `3151910`, block 0
 `0xf0866f8b77f56b0cc5e179300fd361a97e066df706f131a57dbb062f6f8a05ad3ccb7c4b3373565e75a8e5efff0d7d3fe06c6f3484058945d885e18b71089d10`.
@@ -134,8 +134,8 @@ Deploy with `HTLC_CONTRACT=HTLCv3 npm run deploy:eth` and
 | `qrlHtlc` | `Q71D5194Eaa...580D05405` | `QBFe6834059...ea2274437` |
 
 The QRL escrow in this table is the September deployment on chain 3151909. It moved
-to chain 3151910 on 2026-12-08 and to the QRL v2.0 RC1 Testnet (chain 32382) on
-2026-12-12; the current QRL escrow is in the first section of this file and in
+to chain 3151910 on 2026-12-08 and then to the QRL v2.0 RC1 Testnet (chain 32382);
+the current QRL escrow is in the first section of this file and in
 `config/protocol-v2.json`.
 
 `htlcInterface` is the marker every client asserts at load: the browser, the order
