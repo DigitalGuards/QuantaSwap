@@ -7,7 +7,8 @@ per order. It does nothing else. The HTLCs stay the only settlement authority.
 The registry holds no funds, calls no other contract and cannot move value.
 
 Status: stage 1 of moving discovery off the book server. The contract, its
-tests and a live smoke exist. Clients do not read it yet.
+tests and a live smoke exist. Clients do not read it yet. It is deployed only on
+chain 3151910, the network before the QRL v2.0 RC1 Testnet, and not on RC1.
 
 ## Model
 

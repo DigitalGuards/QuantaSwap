@@ -1,6 +1,44 @@
 # Deployments
 
-## OrderRegistry on the QRL 2.0 test network, deployed 2026-12-11
+## QRL v2.0 RC1 Testnet, QRL leg since 2026-12-12, current
+
+The QRL leg moves to the QRL Foundation's QRL v2.0 RC1 Testnet: chain `32382` (`0x7e7e`),
+block 0
+`0x880e3f8219e3973925460db9301c8a7c5a749ba112bf53d2cf147753d9a95aab5b9daea6da1e87e9d55ec622db2e98bf71b6728e1b8a65585d7a59b93785b1e7`.
+It runs the same node software family as the network before it, with 64-byte Keccak-512
+block and transaction hashes, the same selectors and 64-byte topics, and blocks about a
+minute apart. RC1 has several validators, so a short reorganisation is possible there.
+Public wallet RPC route: `https://qrlwallet.com/api/qrl-rpc/rc1`. Explorer:
+https://shorscan.com. The Sepolia leg keeps HTLCv3 at
+`0xCD5Aa74452cC29e73C6e52591b3b54D775C683e4`; nothing is redeployed there.
+
+| Contract | Chain ID | Address | Block | Deploy transaction |
+|---|---|---|---|---|
+| HTLCv3 | `32382` | `QcAC6eAf38fce69AbEDbfF7788024e8dA08645f605a05A0097863eFd5b30bE4D3455672e9Fc34741A7A69A64a99Aa2ef426850e8f1A47037ecBB9789B0235552d` | 1269 | `0x14cc4e64eaf8cec9f6777ab3858f883db865a8c35fe0fbed20e9a8cde0380481c5bb82550ea2caff19641fad515ca13ae923ecea02d56bbbacb13d7e9cca2080` |
+| OrderRegistry | `32382` | not deployed | | |
+
+- HTLCv3 was deployed by the same account as on the previous network (`Q6153D37f...be3298`)
+  at the same nonce, so its address is identical to the previous network's HTLCv3. Block 1269
+  is dated 2026-12-12 15:43:52 UTC. The contract is verified on https://shorscan.com.
+- Checked on 2026-12-12 through the rc1 route: `getCode` is empty at block 1268 and returns
+  5,752 bytes from block 1269. At the head those bytes hash (SHA-256) to
+  `c0f7c4763118007b174cc5220a8db970d357fe20a110c63733b3327405d289fc`, the Hyperion 0.4.0
+  QRVM-512 runtime recorded for the previous network below. No contract was recompiled.
+- `config/protocol-v2.json` carries the new chain id and block 0 with an unchanged `qrlHtlc`;
+  `config/protocol-v2-vectors.json` and the maker's pinned fill and cancel digests
+  (`marketmaker/src/protocol-signing.test.ts`) were regenerated from it with
+  `scripts/set-qrl-htlc.mjs --vectors`.
+- Every portable V2 order signs the QRL chain id and block 0 hash, so an order, fill or cancel
+  signed for chain 3151910 does not verify on RC1 although the escrow address is the same. The
+  market maker's state fingerprint and the page's local storage keys carry both values as well:
+  a maker state file or a browser swap record of the previous network is refused or left
+  untouched, and needs fresh state on RC1.
+- The OrderRegistry (#176) exists only on chain 3151910, see below. It is not deployed on RC1,
+  and no client reads it.
+
+## OrderRegistry on the QRL 2.0 test network, deployed 2026-12-11 (previous network)
+
+Deployed on chain 3151910 only; there is no RC1 deployment.
 
 `contracts/hyperion/OrderRegistry.hyp` from dev `dd18cba` (#176), model in
 `docs/ORDER_REGISTRY.md`. Clients do not read it yet.
@@ -16,7 +54,7 @@
 - An earlier instance from the pre-review source (block 3817, `Q5BB1d238...Aca0065`) has a
   different `fill` signature. Do not use it.
 
-## QRL 2.0 test network with 512-bit hashes, QRL leg deployed 2026-12-08
+## QRL 2.0 test network with 512-bit hashes, QRL leg deployed 2026-12-08 (previous network, superseded by RC1 on 2026-12-12)
 
 The QRL leg moves to chain `3151910`, block 0
 `0xf0866f8b77f56b0cc5e179300fd361a97e066df706f131a57dbb062f6f8a05ad3ccb7c4b3373565e75a8e5efff0d7d3fe06c6f3484058945d885e18b71089d10`.
@@ -95,9 +133,10 @@ Deploy with `HTLC_CONTRACT=HTLCv3 npm run deploy:eth` and
 | `ethHtlc` | `0x4D9D3adAe3e479CA8a9e13c6E5eE4E4E7Bc4f9B5` | `0xCD5Aa74452cC29e73C6e52591b3b54D775C683e4` |
 | `qrlHtlc` | `Q71D5194Eaa...580D05405` | `QBFe6834059...ea2274437` |
 
-The QRL escrow in this table is the September deployment on chain 3151909. The
-current QRL escrow, on chain 3151910 since 2026-12-08, is in the first section of
-this file and in `config/protocol-v2.json`.
+The QRL escrow in this table is the September deployment on chain 3151909. It moved
+to chain 3151910 on 2026-12-08 and to the QRL v2.0 RC1 Testnet (chain 32382) on
+2026-12-12; the current QRL escrow is in the first section of this file and in
+`config/protocol-v2.json`.
 
 `htlcInterface` is the marker every client asserts at load: the browser, the order
 book, the market maker and the scripted taker all refuse to start against a profile

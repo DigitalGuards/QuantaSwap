@@ -909,6 +909,15 @@ rollback restores the previous `.env` (image digest and volume name). Federate
 only with peers on 0.5.0 or later: a 0.4.x book refuses every order signed for
 the new network.
 
+**Moving to the QRL v2.0 RC1 Testnet.** A book built from the RC1 profile
+(`config/protocol-v2.json` with chain 32382) serves the QRL Foundation's RC1
+Testnet. The HTLCv3 address is the same as on chain 3151910, but every portable
+order signs the QRL chain id and block 0 hash, so orders and federation data
+written for chain 3151910 do not verify against the RC1 profile. Handle them
+as in the 0.5.0 update above: after the encrypted snapshot, start on a new,
+empty named volume and keep the old one untouched. Federate only with peers on
+the RC1 profile.
+
 If startup rejects state, stop. Preserve the exact file and use the prior image
 for recovery. Never erase or replace state merely to make a new binary boot.
 
