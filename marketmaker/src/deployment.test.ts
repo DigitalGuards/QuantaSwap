@@ -51,7 +51,7 @@ describe("deployment identity", () => {
       }, /signing domain/);
     }
   });
-  it("tells a maker state file of the previous network apart from RC1", () => {
+  void it("tells a maker state file of the previous network apart from RC1", () => {
     const current = makeDeploymentIdentity(protocolV2Config);
     const previous = makeDeploymentIdentity({
       ...protocolV2Config,
