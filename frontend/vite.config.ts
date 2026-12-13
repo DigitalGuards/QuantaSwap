@@ -34,7 +34,7 @@ export default defineConfig({
       "/rpc/qrl": {
         target: "https://qrlwallet.com",
         changeOrigin: true,
-        rewrite: () => "/api/qrl-rpc/testnet",
+        rewrite: () => "/api/qrl-rpc/rc1",
         configure: (proxy) => {
           // This server-side development proxy owns its upstream request.
           proxy.on("proxyReq", (request) => request.removeHeader("origin"));

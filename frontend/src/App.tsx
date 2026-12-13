@@ -74,7 +74,7 @@ export default function App() {
           role="status"
           className="border-b border-accent/40 bg-accent/10 px-4 py-1 text-center text-sm text-foreground"
         >
-          Development deployment · portable OrderV2 · Testnet v3
+          Development deployment · portable OrderV2 · QRL v2.0 RC1 Testnet
         </div>
       ) : null}
 

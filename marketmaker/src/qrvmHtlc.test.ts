@@ -109,6 +109,7 @@ describe("market-maker v3 network identity", () => {
   const leg = { ns: "qrl" as const, url: "https://rpc.example", htlc: a };
   it("checks chain and genesis before v3 reads and refuses a changed endpoint", async () => {
     const original = globalThis.fetch;
+    let chainId = "0x7e7e";
     let genesis = protocolV2Config.qrlGenesisHash;
     try {
       globalThis.fetch = async (_url, init) => {
@@ -116,12 +117,24 @@ describe("market-maker v3 network identity", () => {
         return new Response(
           JSON.stringify({
             result:
-              request.method === "qrl_chainId" ? "0x301826" : { hash: genesis },
+              request.method === "qrl_chainId" ? chainId : { hash: genesis },
           }),
         );
       };
       await assertQrlRuntime(leg);
-      // Block 0 of the network before, a 32-byte hash.
+      // The previous network (chain 3151910) runs the same HTLC address, so
+      // only its chain id and block 0 tell it apart: each one alone refuses.
+      const previousGenesis =
+        "0xf0866f8b77f56b0cc5e179300fd361a97e066df706f131a57dbb062f6f8a05ad3ccb7c4b3373565e75a8e5efff0d7d3fe06c6f3484058945d885e18b71089d10";
+      genesis = previousGenesis;
+      await assert.rejects(assertQrlRuntime(leg), /chain or genesis mismatch/);
+      chainId = "0x301826";
+      await assert.rejects(assertQrlRuntime(leg), /chain or genesis mismatch/);
+      genesis = protocolV2Config.qrlGenesisHash;
+      await assert.rejects(assertQrlRuntime(leg), /chain or genesis mismatch/);
+      chainId = "0x7e7e";
+      await assertQrlRuntime(leg);
+      // Block 0 of the private v3 network, a 32-byte hash.
       genesis =
         "0xd15407991193e6c23b733dc6bf9c628deaff8f9b6e252aa0d60030952b3e3ea4";
       await assert.rejects(assertQrlRuntime(leg), /chain or genesis mismatch/);

@@ -369,7 +369,13 @@ describe("secret-bearing claim preflight", () => {
     const fetchMock = vi.fn();
     vi.stubGlobal("fetch", fetchMock);
     const qrlRequest = vi.fn(async ({ method }: { method: string }) =>
-      method === "qrl_chainId" ? "0x539" : { number: "0x0", hash: QRL_LEG.genesisHash },
+      // Chain 3151910 and its block 0: the network before RC1, same HTLC address.
+      method === "qrl_chainId"
+        ? "0x301826"
+        : {
+            number: "0x0",
+            hash: "0xf0866f8b77f56b0cc5e179300fd361a97e066df706f131a57dbb062f6f8a05ad3ccb7c4b3373565e75a8e5efff0d7d3fe06c6f3484058945d885e18b71089d10",
+          },
     );
     const send = makePreflightedClaimSender({
       browserProvider: null,
@@ -428,7 +434,7 @@ describe("qualified QRL sends", () => {
       });
       const fetchMock = vi.fn(async (_url: unknown, init: RequestInit) => {
         const { method } = JSON.parse(init.body as string);
-        if (method === "qrl_estimateGas" && change) providerChain = "0x539";
+        if (method === "qrl_estimateGas" && change) providerChain = "0x301826";
         return {
           ok: true,
           json: async () => ({

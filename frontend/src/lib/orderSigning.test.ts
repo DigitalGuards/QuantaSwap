@@ -207,10 +207,23 @@ describe("OrderV1 wallet signing", () => {
     );
     expect(payload.domain).toMatchObject({
       version: "2",
-      qrlChainId: "3151910",
+      qrlChainId: "32382",
       qrlGenesisHash:
-        "0xf0866f8b77f56b0cc5e179300fd361a97e066df706f131a57dbb062f6f8a05ad3ccb7c4b3373565e75a8e5efff0d7d3fe06c6f3484058945d885e18b71089d10",
+        "0x880e3f8219e3973925460db9301c8a7c5a749ba112bf53d2cf147753d9a95aab5b9daea6da1e87e9d55ec622db2e98bf71b6728e1b8a65585d7a59b93785b1e7",
     });
+    // The network before RC1 (chain 3151910) has the same HTLC address: its
+    // chain id or its block 0 alone keeps an artifact of it from encoding here.
+    const previousGenesis =
+      "0xf0866f8b77f56b0cc5e179300fd361a97e066df706f131a57dbb062f6f8a05ad3ccb7c4b3373565e75a8e5efff0d7d3fe06c6f3484058945d885e18b71089d10";
+    for (const previous of [
+      { qrlChainId: "3151910" },
+      { qrlGenesisHash: previousGenesis },
+      { qrlChainId: "3151910", qrlGenesisHash: previousGenesis },
+    ]) {
+      expect(() =>
+        protocolMessageBytes({ ...payload, domain: { ...payload.domain, ...previous } }),
+      ).toThrow(/deployment domain mismatch/);
+    }
     expect(new TextDecoder().decode(protocolMessageBytes(payload))).toMatch(
       /^QuantaSwap Protocol V2\u0000\["2","OrderV2"/,
     );
@@ -858,7 +871,7 @@ describe("federated order authorization", () => {
       issuedAt: String(NOW + 1),
       expiresAt: String(NOW + 121),
       ethChainId: "11155111",
-      qrlChainId: "3151910",
+      qrlChainId: "32382",
     });
 
     const signedFill = signedFillFixture(order, signedIntent);
