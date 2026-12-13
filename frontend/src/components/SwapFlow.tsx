@@ -1455,7 +1455,7 @@ export function SwapFlow({
                           </Button>
                           <p className="text-xs leading-relaxed text-muted-foreground">
                             {connectedOn(iLeg) === null
-                              ? `Connect a ${iCfg.name} wallet to send the taker's payout.`
+                              ? `Connect a wallet on ${iCfg.name} to send the taker's payout.`
                               : `Send their ${iPlan.symbol} payout now. You pay the fee; the funds go only to the taker.`}
                           </p>
                         </div>

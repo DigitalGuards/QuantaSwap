@@ -92,7 +92,8 @@ describe("v3 RPC identity and HTLC reads", () => {
   });
 
   it("refuses reads from a mismatched chain before sending contract calldata", async () => {
-    const fetchMock = networkFetch("0x", "0x539");
+    // Chain 3151910, the network before RC1, with the same HTLC address.
+    const fetchMock = networkFetch("0x", "0x301826");
     vi.stubGlobal("fetch", fetchMock);
     await expect(getLegState("qrl", hash)).rejects.toThrow(/identity mismatch/);
     expect(fetchMock).toHaveBeenCalledTimes(2);
@@ -102,6 +103,11 @@ describe("v3 RPC identity and HTLC reads", () => {
     for (const genesis of [
       { number: "0x0", hash: `0x${"0".repeat(64)}` },
       { number: "0x1", hash: QRL_LEG.genesisHash },
+      // Block 0 of chain 3151910, the network before RC1.
+      {
+        number: "0x0",
+        hash: "0xf0866f8b77f56b0cc5e179300fd361a97e066df706f131a57dbb062f6f8a05ad3ccb7c4b3373565e75a8e5efff0d7d3fe06c6f3484058945d885e18b71089d10",
+      },
     ]) {
       await expect(
         assertQrlNetwork(async (method) =>

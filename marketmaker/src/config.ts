@@ -535,10 +535,7 @@ export function loadConfig(): Config {
       "MM_ETH_RPC_URL",
       "https://ethereum-sepolia-rpc.publicnode.com",
     ),
-    qrlRpcUrl: env(
-      "MM_QRL_RPC_URL",
-      "https://qrlwallet.com/api/qrl-rpc/testnet512",
-    ),
+    qrlRpcUrl: env("MM_QRL_RPC_URL", "https://qrlwallet.com/api/qrl-rpc/rc1"),
     ethChainId: envChainId("MM_ETH_CHAIN_ID", protocolV2Config.ethChainId),
     qrlChainId: envChainId("MM_QRL_CHAIN_ID", protocolV2Config.qrlChainId),
     ethHtlc: env("MM_ETH_HTLC", protocolV2Config.ethHtlc),

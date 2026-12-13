@@ -5,14 +5,15 @@ import deployment from "../../config/protocol-v2.json";
 // `confirmations`: extra block depth a counterparty lock must reach
 // before this client acts on it irreversibly (taker locking, maker
 // revealing the secret). 0 acts as soon as the lock is included at the
-// head block: a deliberate testnet-speed choice that accepts depth-1
-// reorg risk (worst case, the maker's claim broadcast publishes the
-// preimage while the taker's lock reorgs away; see lib/htlc.ts).
+// head block: a testnet-speed choice that accepts depth-1 reorg risk
+// (worst case, the maker's claim broadcast publishes the preimage while the
+// taker's lock reorgs away; see lib/htlc.ts). The QRL leg waits two blocks
+// on RC1; the Sepolia leg keeps 0.
 // Production MUST gate on the `finalized` tag instead (ARCHITECTURE
 // section 2 sizes the timelock margins for full ~13 min finality).
 export const QRL_LEG = {
   key: "qrl" as const,
-  name: "Testnet v3",
+  name: "RC1 Testnet",
   asset: "QRL",
   // Unit label for amount displays. Ecosystem convention: amounts show as
   // "Quanta"; "QRL" stays the ticker in pair labels (QRL/USDC) and the
@@ -22,7 +23,9 @@ export const QRL_LEG = {
   genesisHash: deployment.qrlGenesisHash,
   htlc: deployment.qrlHtlc,
   rpc: "/rpc/qrl",
-  confirmations: 0,
+  // RC1 has several validators, so a short reorganisation is possible there:
+  // wait two blocks (about two minutes) before acting on a QRL lock.
+  confirmations: 2,
   explorerTx: "https://shorscan.com/tx/",
   explorerAddress: "https://shorscan.com/address/",
 };

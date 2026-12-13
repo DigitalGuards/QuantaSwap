@@ -194,12 +194,16 @@ is not lost.
 
 ## QRL network compatibility gate
 
-The QRL 2.0 test network uses chain ID `3151910`, 64-byte Q-prefixed addresses,
+The QRL v2.0 RC1 Testnet uses chain ID `32382`, 64-byte Q-prefixed addresses,
 64-byte Keccak-512 block and transaction hashes, and `@theqrl/web3` 6.0.0. Its
 exact block 0 hash and the HTLC addresses are pinned in
 `config/protocol-v2.json`. RPC reads and signing verify the network identity.
 Balances from the previous test network do not carry over: fund the maker's
-addresses on chain 3151910 with testnet inventory.
+addresses on chain 32382 with testnet inventory. The HTLCv3 address on RC1 is the
+same as on chain 3151910, so `MM_QRL_HTLC` needs no change, but the state file
+still belongs to the previous network by its chain id and block 0: move it as
+in "Moving this maker to a new HTLC deployment" above. An `MM_QRL_CHAIN_ID` or
+`MM_QRL_RPC_URL` that still names chain 3151910 stops the daemon at boot.
 
 Portable V2 uses canonical, deployment-bound message bytes through SDK 5 message
 signing. Legacy V1 proofs and deployment-bound recovery state are rejected.
@@ -258,7 +262,7 @@ and carry OCI 1.1 referrer bundles: cosign 2.x reports `no signatures found`,
 and `gh attestation` needs GitHub CLI 2.49 or newer.
 
 ```bash
-release=0.5.0
+release=0.5.0   # serves the 512-bit test network; the RC1 images follow as 0.6.0 (not published yet)
 image=ghcr.io/digitalguards/quantaswap-marketmaker
 identity="https://github.com/DigitalGuards/QuantaSwap/.github/workflows/marketmaker-release.yml@refs/tags/marketmaker-v${release}"
 issuer=https://token.actions.githubusercontent.com

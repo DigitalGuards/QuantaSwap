@@ -4,6 +4,7 @@
 // could not be reached (fail closed into a partial verdict, never a
 // confident one).
 
+import { QRL_LEG } from "@/config";
 import { SwapStatus, type LegState } from "./htlc";
 
 export type LegSnapshot = LegState | null;
@@ -23,7 +24,7 @@ export function deriveVerdict(qrl: LegSnapshot, eth: LegSnapshot): SwapVerdict {
   const b = statusOf(eth);
 
   if (a === null || b === null) {
-    const down = a === null && b === null ? "either chain" : a === null ? "QRL v3" : "Sepolia";
+    const down = a === null && b === null ? "either chain" : a === null ? QRL_LEG.name : "Sepolia";
     return {
       headline: "Status incomplete",
       detail: `Could not read ${down} right now; this page keeps retrying.`,

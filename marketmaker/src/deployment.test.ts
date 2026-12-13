@@ -16,6 +16,11 @@ const CONFIG = {
   qrlHtlc: `Q${"23".repeat(64)}`,
 };
 
+// Block 0 of the QRL 2.0 test network with 512-bit hashes (chain 3151910),
+// the network before RC1. Its HTLCv3 sits at the same address as on RC1.
+const PREVIOUS_GENESIS =
+  "0xf0866f8b77f56b0cc5e179300fd361a97e066df706f131a57dbb062f6f8a05ad3ccb7c4b3373565e75a8e5efff0d7d3fe06c6f3484058945d885e18b71089d10";
+
 describe("deployment identity", () => {
   it("accepts the real checksummed v3 contract and rejects other deployment identities", () => {
     assert.doesNotThrow(() => {
@@ -34,6 +39,10 @@ describe("deployment identity", () => {
       { ethHtlc: `0x${"11".repeat(20)}` },
       { qrlChainId: "1337" },
       { qrlGenesisHash: `0x${"11".repeat(32)}` },
+      // The previous network: same HTLC addresses, its own chain id and block 0.
+      { qrlChainId: "3151910", qrlGenesisHash: PREVIOUS_GENESIS },
+      { qrlChainId: "3151910" },
+      { qrlGenesisHash: PREVIOUS_GENESIS },
     ]) {
       assert.throws(() => {
         assertPortableDeployment(
@@ -41,6 +50,17 @@ describe("deployment identity", () => {
         );
       }, /signing domain/);
     }
+  });
+  void it("tells a maker state file of the previous network apart from RC1", () => {
+    const current = makeDeploymentIdentity(protocolV2Config);
+    const previous = makeDeploymentIdentity({
+      ...protocolV2Config,
+      qrlChainId: "3151910",
+      qrlGenesisHash: PREVIOUS_GENESIS,
+    });
+    assert.equal(previous.qrlHtlc, current.qrlHtlc);
+    assert.notEqual(previous.configFingerprint, current.configFingerprint);
+    assert.equal(sameDeployment(previous, current), false);
   });
   it("binds the genesis and preserves the legacy identity boundary", () => {
     const identity = makeDeploymentIdentity(CONFIG);

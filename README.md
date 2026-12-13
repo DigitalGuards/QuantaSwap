@@ -20,8 +20,8 @@ Alice (has WETH, wants QRL)                Bob (has QRL, wants WETH)
 
 1. Alice picks secret s, computes h = sha256(s)
 2. Alice locks WETH on Ethereum   -> HTLC(h, recipient: Bob,   timeout: T1)
-3. Bob   locks QRL on private v3  -> HTLC(h, recipient: Alice, timeout: T2), T2 < T1
-4. Alice claims QRL on private v3 by revealing s (s becomes public on-chain)
+3. Bob   locks QRL on QRL RC1     -> HTLC(h, recipient: Alice, timeout: T2), T2 < T1
+4. Alice claims QRL on QRL RC1 by revealing s (s becomes public on-chain)
 5. Bob   claims WETH on Ethereum using s, before T1
    (if anything stalls: Bob refunds after T2, Alice refunds after T1)
 ```
@@ -58,7 +58,7 @@ Raw capabilities stay on the origin path and never enter federation events.
 
 ## Wallet integration
 
-- **QRL side**: MyQRLWallet web wallet via [`@qrlwallet/connect` 5.0.1](https://github.com/DigitalGuards/myqrlwallet-connect) or MyQRLWallet Extension. Portable V2 signs canonical ordered message bytes through `qrl_signMessage` with ML-DSA-87, binding both chains, HTLC addresses, and the private v3 genesis. Every proof derives and verifies the full 64-byte signer address. Typed-data-only wallet providers are unsupported for portable orders. Users keep their own keys; the connected account auto-fills the recipient address.
+- **QRL side**: MyQRLWallet web wallet via [`@qrlwallet/connect` 5.0.1](https://github.com/DigitalGuards/myqrlwallet-connect) or MyQRLWallet Extension. Portable V2 signs canonical ordered message bytes through `qrl_signMessage` with ML-DSA-87, binding both chains, HTLC addresses, and the QRL block 0 hash. Every proof derives and verifies the full 64-byte signer address. Typed-data-only wallet providers are unsupported for portable orders. Users keep their own keys; the connected account auto-fills the recipient address.
 - **Ethereum side**: any EIP-6963 injected wallet (MetaMask, Rabby, etc.).
 - **No generated custodial wallets.** HTLC claims are permissionless with a fixed recipient, so the QRL leg can be claim-sponsored: a WETH-to-QRL swapper does not need a funded QRL gas wallet.
 
@@ -82,7 +82,7 @@ Contracts are Hyperion-only; [QuantaPool](https://github.com/DigitalGuards/Quant
 
 ## Status
 
-The current profile targets Sepolia (11155111) and the QRL 2.0 test network with 512-bit hashes (3151910), with full 64-byte QRL addresses. Its QRL HTLCv3 is compiled with Hyperion 0.4.0 and is deployed by the operator before a build of this profile may be served; the September 2026 release ran on the private QRL v3 testnet (3151909). Deployment addresses and runtime hashes: [docs/DEPLOYMENTS.md](docs/DEPLOYMENTS.md). The shared profile is [config/protocol-v2.json](config/protocol-v2.json). Network v3, the HTLC contract interface (currently HTLCv3, with payout credits) and portable signing wire V2 are distinct versions. Previous testnet records stay separate for recovery. This is testnet software; a real-value launch requires separately reviewed mainnet readiness.
+The current profile targets Sepolia (11155111) and the QRL Foundation's QRL v2.0 RC1 Testnet (32382), with full 64-byte QRL addresses. Its QRL HTLCv3 is compiled with Hyperion 0.4.0 and sits at the same address as on the QRL 2.0 test network with 512-bit hashes (3151910), where the QRL leg ran from 2026-12-08; the September 2026 release ran on the private QRL v3 testnet (3151909). Deployment addresses and runtime hashes: [docs/DEPLOYMENTS.md](docs/DEPLOYMENTS.md). The shared profile is [config/protocol-v2.json](config/protocol-v2.json). Network v3, the HTLC contract interface (currently HTLCv3, with payout credits) and portable signing wire V2 are distinct versions. Previous testnet records stay separate for recovery. This is testnet software; a real-value launch requires separately reviewed mainnet readiness.
 
 | Phase | Scope | Status |
 |---|---|---|

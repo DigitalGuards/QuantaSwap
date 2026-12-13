@@ -201,6 +201,36 @@ describe("legacy testnet preservation", () => {
   });
 });
 
+describe("previous QRL network records", () => {
+  // The HTLCv3 address on RC1 equals the one on the QRL 2.0 test network with
+  // 512-bit hashes (chain 3151910), so the storage keys rely on the chain id
+  // and block 0 to keep that network's swaps apart.
+  const RC1 =
+    "quantaswap.v3.32382.0x880e3f8219e3973925460db9301c8a7c5a749ba112bf53d2cf147753d9a95aab5b9daea6da1e87e9d55ec622db2e98bf71b6728e1b8a65585d7a59b93785b1e7.";
+  const PREVIOUS =
+    "quantaswap.v3.3151910.0xf0866f8b77f56b0cc5e179300fd361a97e066df706f131a57dbb062f6f8a05ad3ccb7c4b3373565e75a8e5efff0d7d3fe06c6f3484058945d885e18b71089d10.";
+  const previousKey = (key: string): string => {
+    expect(key.startsWith(RC1)).toBe(true);
+    return PREVIOUS + key.slice(RC1.length);
+  };
+
+  it("neither resumes nor removes a swap saved on the previous network", () => {
+    const raw = JSON.stringify(swap);
+    localStorage.setItem(previousKey(SWAP_STORAGE_KEY), raw);
+    localStorage.setItem(previousKey(ORDER_STORAGE_KEY), "previous-order");
+    localStorage.setItem(previousKey(PRELOCK_STORAGE_KEY), "previous-stage");
+    expect(loadActiveSwap()).toBeNull();
+    expect(loadMyOrder()).toBeNull();
+    expect(loadPrelockStage()).toBeNull();
+    saveActiveSwap(swap);
+    clearActiveSwap();
+    clearPrelockStage();
+    expect(localStorage.getItem(previousKey(SWAP_STORAGE_KEY))).toBe(raw);
+    expect(localStorage.getItem(previousKey(ORDER_STORAGE_KEY))).toBe("previous-order");
+    expect(localStorage.getItem(previousKey(PRELOCK_STORAGE_KEY))).toBe("previous-stage");
+  });
+});
+
 describe("my-order handle", () => {
   it("rejects incomplete signed artifacts without clearing recovery material", () => {
     const raw = JSON.stringify({ id: "o1", token: "t1", fill: { auth: {} } });
