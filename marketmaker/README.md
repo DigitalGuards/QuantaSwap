@@ -262,7 +262,7 @@ and carry OCI 1.1 referrer bundles: cosign 2.x reports `no signatures found`,
 and `gh attestation` needs GitHub CLI 2.49 or newer.
 
 ```bash
-release=0.5.0
+release=0.5.0   # serves the 512-bit test network; the RC1 images follow as 0.6.0 (not published yet)
 image=ghcr.io/digitalguards/quantaswap-marketmaker
 identity="https://github.com/DigitalGuards/QuantaSwap/.github/workflows/marketmaker-release.yml@refs/tags/marketmaker-v${release}"
 issuer=https://token.actions.githubusercontent.com
