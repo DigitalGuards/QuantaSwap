@@ -12,7 +12,7 @@ swaps end to end without a browser. Full guide:
 [`.env.taker.example`](.env.taker.example).
 
 **Testnet only.** QuantaSwap has not completed a real-value deployment review.
-Use only Sepolia ETH/tokens and QRL 2.0 test network funds until that milestone is
+Use only Sepolia ETH/tokens and QRL v2.0 RC1 Testnet Quanta until that milestone is
 explicitly closed in the project release notes.
 
 ## Quote admission and retained proofs
@@ -205,6 +205,17 @@ still belongs to the previous network by its chain id and block 0: move it as
 in "Moving this maker to a new HTLC deployment" above. An `MM_QRL_CHAIN_ID` or
 `MM_QRL_RPC_URL` that still names chain 3151910 stops the daemon at boot.
 
+**Updating from 0.5.0 to 0.6.0.** LP kit 0.6.0 serves the QRL v2.0 RC1 Testnet
+(chain 32382), and 0.5.0 serves the QRL 2.0 test network with 512-bit hashes
+(chain 3151910). A 0.5.0 state volume belongs to the 512-bit network, and 0.6.0
+refuses it at boot. Drain the 0.5.0 maker with `MM_DRAIN=true` until every swap
+it holds is claimed or refunded, keep its volume as the recovery copy, and start
+0.6.0 on fresh state: set `LP_STATE_VOLUME` to a new name. In `.env`, point
+`MM_QRL_RPC_URL` at a chain 32382 endpoint (the default is
+`https://qrlwallet.com/api/qrl-rpc/rc1`) and remove any `MM_QRL_CHAIN_ID`
+override that names 3151910. The same keys give the same addresses, but their
+RC1 balances start at zero: fund them on RC1 before the maker can quote.
+
 Portable V2 uses canonical, deployment-bound message bytes through SDK 5 message
 signing. Legacy V1 proofs and deployment-bound recovery state are rejected.
 Drain an old maker and preserve its original recovery environment before starting
@@ -232,17 +243,18 @@ coordination service and must never be trusted as proof of on-chain state.
 With the defaults (ETH pair only, two rungs per direction, 0.02 ETH rung-0
 size, rung n sized n+1 times), quoting the full ladder in both directions needs
 about 0.11 Sepolia ETH (0.06 listed plus the 0.05 gas reserve) and the QRL
-value of 0.06 ETH plus the 5 QRL reserve (roughly 60 QRL at 900 QRL/ETH, the
-December 2026 rate). A
+value of 0.06 ETH plus the 5 Quanta reserve (roughly 60 Quanta at 900 QRL/ETH,
+the December 2026 rate). A
 smaller trial profile such as `MM_ORDERS_PER_DIRECTION=1` with
 `MM_ETH_ORDER_WEI=5000000000000000` (0.005 ETH) needs about 0.055 ETH and
-10 QRL. The maker logs one line per pair and direction when inventory or gas
+10 Quanta. The maker logs one line per pair and direction when inventory or gas
 keeps a rung unlisted, and another when quoting resumes.
 
-Testnet sources: QRL from the [ShorScan faucet](https://shorscan.com/faucet)
-(100 QRL per address per 24 hours; at the December 2026 rate one claim covers
-the default ladder), Sepolia ETH from any public
+Testnet sources: QRL v2.0 RC1 Testnet Quanta from the
+[ShorScan faucet](https://shorscan.com/faucet), Sepolia ETH from any public
 Sepolia faucet, and Sepolia USDC from [faucet.circle.com](https://faucet.circle.com).
+RC1 test Quanta is scarce: the faucet gives 1 Quanta per claim, so even the
+trial profile takes about ten claims. Start with the trial profile.
 
 ## Verified image releases
 
@@ -262,7 +274,7 @@ and carry OCI 1.1 referrer bundles: cosign 2.x reports `no signatures found`,
 and `gh attestation` needs GitHub CLI 2.49 or newer.
 
 ```bash
-release=0.5.0   # serves the 512-bit test network; the RC1 images follow as 0.6.0 (not published yet)
+release=0.6.0
 image=ghcr.io/digitalguards/quantaswap-marketmaker
 identity="https://github.com/DigitalGuards/QuantaSwap/.github/workflows/marketmaker-release.yml@refs/tags/marketmaker-v${release}"
 issuer=https://token.actions.githubusercontent.com

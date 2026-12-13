@@ -296,7 +296,7 @@ risk:
   trust choices, policy, monitoring and encrypted backups. Do not clone the
   original operator's secret files, state volume or server access.
 - **Testnet only for now**: real-value production waits on QRL 2.0 mainnet.
-  Current contract addresses: [DEPLOYMENTS.md](DEPLOYMENTS.md). Testnet QRL:
-  the [ShorScan faucet](https://shorscan.com/faucet) (100 QRL per address per
-  24 hours). Funding figures for the reference kit:
+  Current contract addresses: [DEPLOYMENTS.md](DEPLOYMENTS.md). QRL v2.0 RC1
+  Testnet Quanta: the [ShorScan faucet](https://shorscan.com/faucet) (1 Quanta
+  per claim; RC1 test Quanta is scarce). Funding figures for the reference kit:
   [marketmaker/README.md](../marketmaker/README.md#funding).
