@@ -120,8 +120,8 @@ Fund both printed addresses:
   anyway so you can always claim and refund on your own.
 
 Testnet sources: QRL v2.0 RC1 Testnet Quanta from the
-[ShorScan faucet](https://shorscan.com/faucet) (1 Quanta per claim; RC1 test
-Quanta is scarce, so size trial swaps to match), Sepolia ETH from any public
+[ShorScan faucet](https://shorscan.com/faucet) (1 Quanta per claim, once per address and per IP every
+24 hours; RC1 test Quanta is scarce, so size trial swaps to match), Sepolia ETH from any public
 Sepolia faucet, Sepolia USDC from [faucet.circle.com](https://faucet.circle.com).
 
 ## Commands

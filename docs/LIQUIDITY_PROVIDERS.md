@@ -298,5 +298,6 @@ risk:
 - **Testnet only for now**: real-value production waits on QRL 2.0 mainnet.
   Current contract addresses: [DEPLOYMENTS.md](DEPLOYMENTS.md). QRL v2.0 RC1
   Testnet Quanta: the [ShorScan faucet](https://shorscan.com/faucet) (1 Quanta
-  per claim; RC1 test Quanta is scarce). Funding figures for the reference kit:
+  per claim, once per address and per IP every 24 hours; RC1 test Quanta is
+  scarce). Funding figures for the reference kit:
   [marketmaker/README.md](../marketmaker/README.md#funding).

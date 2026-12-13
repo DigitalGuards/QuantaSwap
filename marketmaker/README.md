@@ -208,8 +208,11 @@ in "Moving this maker to a new HTLC deployment" above. An `MM_QRL_CHAIN_ID` or
 **Updating from 0.5.0 to 0.6.0.** LP kit 0.6.0 serves the QRL v2.0 RC1 Testnet
 (chain 32382), and 0.5.0 serves the QRL 2.0 test network with 512-bit hashes
 (chain 3151910). A 0.5.0 state volume belongs to the 512-bit network, and 0.6.0
-refuses it at boot. Drain the 0.5.0 maker with `MM_DRAIN=true` until every swap
-it holds is claimed or refunded, keep its volume as the recovery copy, and start
+refuses it at boot. Drain the 0.5.0 maker with `MM_DRAIN=true` until its health
+shows `managedOrders` 0 and `strandedCredits` 0, and collect any parked payout
+credit under the 0.5.0 config first (see "Moving this maker to a new HTLC
+deployment" above): the 0.6.0 profile will not see it. Keep the old volume as
+the recovery copy, and start
 0.6.0 on fresh state: set `LP_STATE_VOLUME` to a new name. In `.env`, point
 `MM_QRL_RPC_URL` at a chain 32382 endpoint (the default is
 `https://qrlwallet.com/api/qrl-rpc/rc1`) and remove any `MM_QRL_CHAIN_ID`
@@ -253,8 +256,11 @@ keeps a rung unlisted, and another when quoting resumes.
 Testnet sources: QRL v2.0 RC1 Testnet Quanta from the
 [ShorScan faucet](https://shorscan.com/faucet), Sepolia ETH from any public
 Sepolia faucet, and Sepolia USDC from [faucet.circle.com](https://faucet.circle.com).
-RC1 test Quanta is scarce: the faucet gives 1 Quanta per claim, so even the
-trial profile takes about ten claims. Start with the trial profile.
+RC1 test Quanta is scarce: the faucet gives 1 Quanta per claim, once per
+address and per IP every 24 hours, so the trial profile (about 10 Quanta) takes
+about ten days from one faucet and the default ladder far longer. Start with
+the trial profile, and ask in the QRL Discord's testnet channel if you need
+more for a maker.
 
 ## Verified image releases
 
