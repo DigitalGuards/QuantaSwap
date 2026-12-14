@@ -818,7 +818,8 @@ export class RegistryPublisher {
     );
     let fees: { baseFee: bigint; tip: bigint } | undefined;
     for (const { record, op } of queued) {
-      if (inFlight >= MAX_IN_FLIGHT) break;
+      // A shutdown sends nothing more; the queue waits in the journal.
+      if (inFlight >= MAX_IN_FLIGHT || this.stopped) break;
       if (now >= op.deadline) {
         this.finish(op, "skipped", "late");
         continue;
@@ -892,8 +893,8 @@ export class RegistryPublisher {
           op.maxFee = maxFee.toString();
           op.bumps = 0;
           try {
-            // On disk before the node sees it: a restart then follows this
-            // hash instead of sending the action a second time.
+            // On disk before the node sees it, so a restart follows this
+            // hash and never sends the action a second time.
             this.persist();
             await this.opts.chain.sendRaw(signed.raw);
           } catch (error) {
