@@ -182,7 +182,7 @@ function checkIntentPosted(enc, ev, orderBytes) {
   return intent;
 }
 
-function checkOrderFilled(enc, ev, { orderBytes, blockTimestamp }) {
+function checkOrderFilled(enc, ev, { orderBytes, order, intentBytes, intent, blockTimestamp }) {
   const fill = decodeCanonical(enc, "FillV2", fromHex(ev.fillData));
   if (!sameAccount(fill.takerQrlAccount, ev.taker)) throw new Error("OrderFilled taker differs from the FillV2 taker");
   if (!same(fill.intentDigest, ev.intentId)) throw new Error("OrderFilled intentId differs from the FillV2 intent digest");
@@ -191,6 +191,12 @@ function checkOrderFilled(enc, ev, { orderBytes, blockTimestamp }) {
     throw new Error("orderId is not derived from the filling maker and the FillV2 order nonce");
   }
   if (orderBytes && !same(fill.orderDigest, sha256Hex(orderBytes))) throw new Error("FillV2 names another order");
+  if (order && BigInt(fill.respondBy) > BigInt(order.expiresAt)) throw new Error("FillV2 respondBy is after the order's expiry");
+  if (intentBytes) {
+    if (!same(fill.intentDigest, sha256Hex(intentBytes))) throw new Error("FillV2 names another intent");
+    if (!sameAccount(fill.takerQrlAccount, intent.takerQrlAccount)) throw new Error("FillV2 taker differs from the intent's taker");
+    if (!same(fill.releaseCommitment, intent.releaseCommitment)) throw new Error("FillV2 release commitment differs from the intent's");
+  }
   if (BigInt(blockTimestamp) >= BigInt(fill.respondBy)) throw new Error("OrderFilled landed at or after the FillV2 respondBy");
   return fill;
 }
@@ -398,7 +404,13 @@ async function main() {
     throw new Error("OrderFilled fields differ");
   }
   const fillBlock = await web3.qrl.getBlock(filled.blockNumber);
-  checkOrderFilled(enc, f, { orderBytes: order.bytes, blockTimestamp: fillBlock.timestamp });
+  checkOrderFilled(enc, f, {
+    orderBytes: order.bytes,
+    order: decodeCanonical(enc, "OrderV2", order.bytes),
+    intentBytes: intent.bytes,
+    intent: decodeCanonical(enc, "FillIntentV2", intent.bytes),
+    blockTimestamp: fillBlock.timestamp,
+  });
   st = await statusOf(maker.address, order.orderId);
   if (st.status !== FILLED) throw new Error("statusOf after fill is not Filled");
 

@@ -66,8 +66,11 @@ maker off-chain), so readers take the counterparty from the fill's `taker`.
 For an order id never posted here the contract cannot check expiry. The
 order's own expiry is not in the FillV2 bytes, so readers take the deadline
 from the maker's own fill payload, which the maker's transaction
-authenticates: the FillV2 `respondBy`, which the protocol caps at the order's
-expiry. The maker re-checks its price at fill time, so a resting order that is
+authenticates: the FillV2 `respondBy`. The protocol caps `respondBy` at the
+order's expiry, but a reader can check that cap only when it holds the order
+(from `OrderPosted` or from another source). Without the order, the deadline
+is only the maker's own claim, and a reader shows such a fill as unverified.
+The maker re-checks its price at fill time, so a resting order that is
 a block or two old gives takers no free option.
 
 ## Reader checks (mandatory)
@@ -84,17 +87,22 @@ hold, or the reader ignores the record. The maker of a record is the event's
 | `OrderPosted` | OrderV2 `makerQrlAccount` equals `maker` |
 | | `orderId` equals the order id derived from `makerQrlAccount` and the OrderV2 `nonce` (`deriveOrderV2Id`) |
 | | `expiresAt` equals the OrderV2 `expiresAt` |
+| `IntentPosted` | `taker` (the poster) equals the FillIntentV2 `takerQrlAccount` |
+| | `intentId` equals the SHA-256 digest of the intent bytes |
+| | `expiresAt` equals the FillIntentV2 `expiresAt` |
+| | the FillIntentV2 `orderDigest` equals the SHA-256 digest of the bytes of the order posted as (`maker`, `orderId`); an intent for an order the reader does not hold is ignored |
 | `OrderFilled` | `taker` equals the FillV2 `takerQrlAccount` |
 | | `intentId` equals the FillV2 `intentDigest` |
 | | `hashlock` equals the FillV2 `hashlock` |
 | | `orderId` equals the order id derived from `maker` and the FillV2 `orderNonce` |
 | | the block holding the fill is dated before the FillV2 `respondBy` |
+| | when the reader holds the order (an `OrderPosted` for (`maker`, `orderId`), or the order from another source): the FillV2 `orderDigest` equals the SHA-256 digest of its bytes, and `respondBy` is at or before its `expiresAt` |
+| | when the reader holds the intent named by `intentId`: its digest equals the FillV2 `intentDigest`, and its `takerQrlAccount` and `releaseCommitment` equal the FillV2's |
 
 The registry checks none of these: it only sees opaque bytes. A record that
 passes them still settles only through the HTLCs, which check the hashlock,
 the parties and the timeouts on their own. `scripts/smoke-registry-qrl.js`
-applies every check above to the events it reads, and checks its intent and
-fill against the order's digest as well.
+applies every check above to the events it reads.
 
 ## Maker discovery (`MakerEndpoint`)
 

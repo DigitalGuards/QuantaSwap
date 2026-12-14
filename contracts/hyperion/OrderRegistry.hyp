@@ -21,14 +21,17 @@ pragma hyperion >=0.0;
  *     signature travels with them (a signature and public key alone are
  *     7,219 bytes). They live only in event logs. Clients decode and verify
  *     them, and ignore a record whose payload disagrees with its event: the
- *     poster's account, the derived `orderId`, the expiry, and for a fill the
- *     taker, intent id and hashlock (docs/ORDER_REGISTRY.md lists each check).
+ *     poster's account, the derived `orderId`, the expiry, for an intent the
+ *     taker and the order it names, and for a fill the taker, intent id,
+ *     hashlock and, when the reader holds them, the order and the intent
+ *     (docs/ORDER_REGISTRY.md lists each check).
  *   - Status is a one-way machine: None -> Open -> (Cancelled | Filled), plus
  *     None -> Cancelled (pre-emptive cancel of an order published elsewhere)
  *     and None -> Filled (finalising an order published elsewhere; the
  *     contract never saw that order's expiry, so readers take the deadline
  *     from the maker's own fill payload, which the maker's transaction
- *     authenticates). A record never reopens; a maker that still wants to
+ *     authenticates; only a reader that holds the order can check that this
+ *     deadline is within the order's expiry). A record never reopens; a maker that still wants to
  *     quote posts a new order.
  *   - At most one fill per (maker, orderId), enforced here: this is the
  *     on-chain form of "two distinct fills are equivocation". The fill names
@@ -144,7 +147,9 @@ contract OrderRegistry {
     ///      `taker`. For an id never posted here the contract has no expiry to
     ///      check; readers take the deadline (`respondBy`) from the maker's
     ///      own FillV2 payload in `fillData`, which this transaction
-    ///      authenticates.
+    ///      authenticates. Without the order, that deadline is only the
+    ///      maker's claim; readers that hold the order check it against the
+    ///      order's expiry.
     function fill(
         bytes32 orderId,
         bytes32 intentId,
