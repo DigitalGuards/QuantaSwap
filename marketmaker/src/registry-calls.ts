@@ -1,0 +1,299 @@
+// What the LP kit sends to the on-chain OrderRegistry: the QRVM-512 calldata
+// of post, cancel and fill, the unsigned canonical payloads they carry, and
+// the kit's own check of those payloads with the reader checks the book
+// server applies (registry-payload.ts, shared with the server).
+//
+// The payload bytes are the exact message bytes the maker signs off chain
+// for the book: protocolMessageBytes over the same OrderV2 / FillV2 terms.
+// The registry carries them without the ML-DSA-87 proof; the maker's own QRL
+// transaction authenticates them (docs/ORDER_REGISTRY.md).
+
+import { createHash } from "node:crypto";
+import type { ManagedOrder } from "./policy.js";
+import {
+  buildFillV1Payload,
+  buildOrderV1Payload,
+  protocolMessageBytes,
+} from "./protocol-signing.js";
+import { canonicalQip55QrlAddress } from "./qip55.js";
+import { qrvmSelector } from "./qrvmHtlc.js";
+import {
+  bytesToHex,
+  deriveRegistryOrderId,
+  hexToBytes,
+  registryOrderFromBytes,
+  REGISTRY_MAX_PAYLOAD_BYTES,
+  sha256Hex,
+  verifyOrderFilled,
+  verifyOrderPosted,
+  type RegistryOrder,
+  type RegistryTermPolicy,
+} from "./registry-payload.js";
+
+/** SHA-256 of the OrderRegistry runtime this kit speaks to: the QRVM-512
+ *  artifact of dev 910e5b7 deployed on the RC1 testnet (docs/DEPLOYMENTS.md).
+ *  The boot check refuses any other code at MM_REGISTRY_ADDRESS. */
+export const KNOWN_REGISTRY_RUNTIME_SHA256: readonly string[] = [
+  "78916c3e70223f96995552526b0d24e826abb23db28175274a872d9d3a4cf654",
+];
+
+/** One QRL slot. A registry transaction is assumed to land within two. */
+export const REGISTRY_SLOT_S = 60;
+
+/** Amount bounds of the book's own asset table (server/src/assets.ts), so an
+ *  order the kit posts passes the book's registry index. The kit's asset
+ *  table carries only the minimums. */
+const BOOK_BOUNDS: Readonly<Record<string, { min: bigint; max: bigint }>> = {
+  ETH: { min: 10n ** 15n, max: 10n ** 24n },
+  USDC: { min: 10n ** 6n, max: 10n ** 13n },
+  tUSDT: { min: 10n ** 6n, max: 10n ** 13n },
+};
+
+export const kitRegistryPolicy: RegistryTermPolicy = {
+  assetBounds(asset: string) {
+    return Object.hasOwn(BOOK_BOUNDS, asset) ? BOOK_BOUNDS[asset] : undefined;
+  },
+  qrlBounds: { min: 10n ** 15n, max: 10n ** 24n },
+};
+
+// --- QRVM-512 calldata -------------------------------------------------------
+
+const WORD_HEX = 128;
+
+const SIGNATURES = {
+  post: "post(bytes32,uint64,bytes)",
+  cancel: "cancel(bytes32)",
+  fill: "fill(bytes32,bytes32,address,bytes32,bytes)",
+  statusOf: "statusOf(address,bytes32)",
+} as const;
+
+function bytes32Word(value: string): string {
+  if (!/^0x[0-9a-fA-F]{64}$/.test(value)) {
+    throw new Error("registry bytes32 must be 32 bytes");
+  }
+  return value.slice(2).toLowerCase().padEnd(WORD_HEX, "0");
+}
+
+function uintWord(value: bigint, bits: number): string {
+  if (value < 0n || value >= 1n << BigInt(bits)) {
+    throw new Error(`registry uint${bits} is out of range`);
+  }
+  return value.toString(16).padStart(WORD_HEX, "0");
+}
+
+function addressWord(account: string): string {
+  return canonicalQip55QrlAddress(account).slice(1).toLowerCase();
+}
+
+/** The tail of one dynamic `bytes` argument: its length word, then the bytes
+ *  padded with zeros to whole 64-byte words. */
+function bytesTail(bytes: Uint8Array): string {
+  if (bytes.length === 0 || bytes.length > REGISTRY_MAX_PAYLOAD_BYTES) {
+    throw new Error("registry payload size is out of bounds");
+  }
+  const body = bytesToHex(bytes).slice(2);
+  const padded = body.padEnd(Math.ceil(body.length / WORD_HEX) * WORD_HEX, "0");
+  return uintWord(BigInt(bytes.length), 256) + padded;
+}
+
+/** Calldata of `post(orderId, expiresAt, order)`. */
+export function encodeRegistryPost(
+  orderId: string,
+  expiresAt: number,
+  order: Uint8Array,
+): string {
+  const head = [
+    bytes32Word(orderId),
+    uintWord(BigInt(expiresAt), 64),
+    uintWord(3n * 64n, 256),
+  ];
+  return qrvmSelector(SIGNATURES.post) + head.join("") + bytesTail(order);
+}
+
+/** Calldata of `cancel(orderId)`. */
+export function encodeRegistryCancel(orderId: string): string {
+  return qrvmSelector(SIGNATURES.cancel) + bytes32Word(orderId);
+}
+
+/** Calldata of `fill(orderId, intentId, taker, hashlock, fillData)`. */
+export function encodeRegistryFill(args: {
+  orderId: string;
+  intentId: string;
+  taker: string;
+  hashlock: string;
+  fill: Uint8Array;
+}): string {
+  const head = [
+    bytes32Word(args.orderId),
+    bytes32Word(args.intentId),
+    addressWord(args.taker),
+    bytes32Word(args.hashlock),
+    uintWord(5n * 64n, 256),
+  ];
+  return qrvmSelector(SIGNATURES.fill) + head.join("") + bytesTail(args.fill);
+}
+
+/** Calldata of the `statusOf(maker, orderId)` view. */
+export function encodeRegistryStatusOf(maker: string, orderId: string): string {
+  return (
+    qrvmSelector(SIGNATURES.statusOf) +
+    addressWord(maker) +
+    bytes32Word(orderId)
+  );
+}
+
+/** The registry's one-way record status. */
+export const RegistryStatus = {
+  None: 0,
+  Open: 1,
+  Cancelled: 2,
+  Filled: 3,
+} as const;
+
+export interface RegistryRecordStatus {
+  status: number;
+  expiresAt: bigint;
+}
+
+/** Decodes the two words `statusOf` returns. */
+export function decodeRegistryStatus(raw: unknown): RegistryRecordStatus {
+  if (typeof raw !== "string" || !/^0x[0-9a-fA-F]{256}$/.test(raw)) {
+    throw new Error("registry statusOf returned a malformed answer");
+  }
+  const status = BigInt(`0x${raw.slice(2, 2 + WORD_HEX)}`);
+  const expiresAt = BigInt(`0x${raw.slice(2 + WORD_HEX)}`);
+  if (status > 3n || expiresAt >= 1n << 64n) {
+    throw new Error("registry statusOf returned an out-of-range answer");
+  }
+  return { status: Number(status), expiresAt };
+}
+
+// --- payloads ------------------------------------------------------------------
+
+/** The lowercase `Q` spelling the payloads and the reader checks use. */
+export function wireAccount(account: string): string {
+  return `Q${canonicalQip55QrlAddress(account).slice(1).toLowerCase()}`;
+}
+
+/** A public ladder order: the only kind the kit publishes. Private orders of
+ *  the request mode name their taker and stay off chain, and a prelocked
+ *  order is never signed by the ladder. */
+export function isRegistryPublishable(managed: ManagedOrder): boolean {
+  const protocol = managed.protocol;
+  return (
+    protocol !== undefined &&
+    managed.request === undefined &&
+    protocol.order.visibility === "public" &&
+    protocol.order.prelock === undefined
+  );
+}
+
+export interface RegistryPostArgs {
+  orderId: string;
+  expiresAt: number;
+  order: Uint8Array;
+}
+
+/** The `post` arguments for a managed ladder order: its derived id, its
+ *  signed expiry and its unsigned canonical OrderV2 bytes. The bytes must
+ *  hash to the order digest the book holds, and the id must be the one the
+ *  registry readers derive, or nothing is posted. */
+export function registryPostArgs(managed: ManagedOrder): RegistryPostArgs {
+  const protocol = managed.protocol;
+  if (protocol === undefined) throw new Error("order has no portable proof");
+  const order = protocolMessageBytes(
+    buildOrderV1Payload(protocol.order, protocol.orderAuth),
+  );
+  if (sha256Hex(order) !== protocol.orderDigest.toLowerCase()) {
+    throw new Error("canonical order bytes differ from the signed digest");
+  }
+  const orderId = deriveRegistryOrderId(
+    protocol.order.makerQrlAccount,
+    protocol.orderAuth.nonce.toLowerCase(),
+  );
+  if (orderId !== `0x${managed.id.toLowerCase()}`) {
+    throw new Error("registry order id differs from the managed order id");
+  }
+  return { orderId, expiresAt: protocol.orderAuth.expiresAt, order };
+}
+
+export interface RegistryFillArgs {
+  orderId: string;
+  intentId: string;
+  taker: string;
+  hashlock: string;
+  fill: Uint8Array;
+  /** The FillV2 response deadline: the fill must land before it. */
+  respondBy: number;
+}
+
+/** The `fill` arguments for a managed order with a signed FillV2. */
+export function registryFillArgs(managed: ManagedOrder): RegistryFillArgs {
+  const protocol = managed.protocol;
+  const proof = protocol?.fillProof;
+  if (protocol === undefined || proof === undefined) {
+    throw new Error("order has no signed fill");
+  }
+  const fill = protocolMessageBytes(
+    buildFillV1Payload(proof.fill, protocol.orderAuth, proof.auth),
+  );
+  return {
+    orderId: `0x${managed.id.toLowerCase()}`,
+    intentId: proof.fill.intentDigest.toLowerCase(),
+    taker: wireAccount(proof.fill.takerQrlAccount),
+    hashlock: proof.fill.hashlock.toLowerCase(),
+    fill,
+    respondBy: proof.auth.expiresAt,
+  };
+}
+
+/**
+ * The reader checks a post must pass, applied by the kit before it spends
+ * gas: the record as `maker` would publish it, judged at `landsAt`, a
+ * pessimistic block time. Throws RegistryCheckError when a reader would
+ * ignore the record.
+ */
+export function checkOwnPost(
+  maker: string,
+  post: RegistryPostArgs,
+  landsAt: number,
+): RegistryOrder {
+  return verifyOrderPosted(
+    {
+      maker: wireAccount(maker),
+      orderId: post.orderId,
+      expiresAt: BigInt(post.expiresAt),
+      payload: post.order,
+    },
+    kitRegistryPolicy,
+    landsAt,
+  );
+}
+
+/** The reader checks a fill must pass against the order it closes, judged at
+ *  `landsAt`. Throws RegistryCheckError when a reader would refuse it. */
+export function checkOwnFill(
+  maker: string,
+  order: Uint8Array,
+  fill: RegistryFillArgs,
+  landsAt: number,
+): void {
+  const held = registryOrderFromBytes(order, kitRegistryPolicy);
+  verifyOrderFilled(
+    {
+      maker: wireAccount(maker),
+      orderId: fill.orderId,
+      taker: fill.taker,
+      intentId: fill.intentId,
+      hashlock: fill.hashlock,
+      payload: fill.fill,
+    },
+    landsAt,
+    { order: held },
+  );
+}
+
+/** SHA-256 of runtime bytecode given as 0x hex, lowercase without 0x. */
+export function runtimeDigest(code: string): string {
+  return createHash("sha256").update(hexToBytes(code)).digest("hex");
+}

@@ -1,0 +1,750 @@
+// The OrderRegistry publisher against an in-memory chain, driven by the real
+// maker engine and state file: what goes on chain and when, the spend guard,
+// nonce recovery, restarts, and isolation from quoting when the chain fails.
+
+import { strict as assert } from "node:assert";
+import { createHash } from "node:crypto";
+import { writeFileSync } from "node:fs";
+import { after, describe, it } from "node:test";
+import type { RegistryConfig } from "./config.js";
+import {
+  TAKER_ETH,
+  makerHarness,
+  randomBytes32,
+  type MakerHarness,
+} from "./maker-test-harness.js";
+import { protocolV2Config } from "./protocol-v2-config.js";
+import { qrvmSelector } from "./qrvmHtlc.js";
+import { RegistryStatus } from "./registry-calls.js";
+import {
+  RegistryNonceError,
+  RegistryRevertError,
+  type RegistryChain,
+  type RegistryReceipt,
+  type RegistryTxFields,
+  type SignedRegistryTx,
+} from "./registry-chain.js";
+import { LOCAL_NONCE_TRUST_MS, QrlNonceLane } from "./registry-lane.js";
+import {
+  REPLACE_AFTER_S,
+  RegistryPublisher,
+  STALE_SENT_S,
+  type RegistryJournalRecord,
+} from "./registry-publisher.js";
+
+const GAS: Record<string, bigint> = {
+  post: 88_586n,
+  cancel: 28_992n,
+  fill: 74_627n,
+};
+const SELECTORS: Record<string, string> = {
+  [qrvmSelector("post(bytes32,uint64,bytes)")]: "post",
+  [qrvmSelector("cancel(bytes32)")]: "cancel",
+  [qrvmSelector("fill(bytes32,bytes32,address,bytes32,bytes)")]: "fill",
+};
+const TIP = 2_500_000_000n;
+const BASE_FEE = 7n;
+
+interface FakeTx extends RegistryTxFields {
+  hash: string;
+  kind: string;
+}
+
+/** A QRL node and an OrderRegistry in memory. Transactions wait in a pool,
+ *  one per nonce, until `mine()` puts every consecutive one into a block. */
+class FakeRegistryChain implements RegistryChain {
+  head = 100;
+  minedCount = 0n;
+  readonly pool = new Map<bigint, FakeTx>();
+  readonly receipts = new Map<string, RegistryReceipt>();
+  readonly mined: FakeTx[] = [];
+  readonly statuses = new Map<string, { status: number; expiresAt: bigint }>();
+  private readonly signed = new Map<string, FakeTx>();
+  down = false;
+  refuseSends = 0;
+  calls: string[] = [];
+  private counter = 0;
+
+  constructor(
+    readonly account: string,
+    private readonly clock: () => number,
+  ) {}
+
+  private use(method: string): void {
+    this.calls.push(method);
+    if (this.down) throw new Error("connect ECONNREFUSED");
+  }
+
+  pendingCount(): bigint {
+    let next = this.minedCount;
+    while (this.pool.has(next)) next += 1n;
+    return next;
+  }
+
+  blockNumber(): Promise<number> {
+    this.use("blockNumber");
+    return Promise.resolve(this.head);
+  }
+
+  minedNonce(): Promise<bigint> {
+    this.use("minedNonce");
+    return Promise.resolve(this.minedCount);
+  }
+
+  receipt(hash: string): Promise<RegistryReceipt | null> {
+    this.use("receipt");
+    return Promise.resolve(this.receipts.get(hash) ?? null);
+  }
+
+  isKnown(hash: string): Promise<boolean> {
+    this.use("isKnown");
+    return Promise.resolve(
+      this.receipts.has(hash) ||
+        [...this.pool.values()].some((tx) => tx.hash === hash),
+    );
+  }
+
+  estimateGas(data: string): Promise<bigint> {
+    this.use("estimateGas");
+    const kind = this.apply(data, true);
+    if (kind === null) {
+      return Promise.reject(new RegistryRevertError("execution reverted"));
+    }
+    return Promise.resolve(GAS[kind] ?? 0n);
+  }
+
+  statusOf(orderId: string): Promise<{ status: number; expiresAt: bigint }> {
+    this.use("statusOf");
+    return Promise.resolve(
+      this.statuses.get(orderId) ?? { status: 0, expiresAt: 0n },
+    );
+  }
+
+  fees(): Promise<{ baseFee: bigint; tip: bigint }> {
+    this.use("fees");
+    return Promise.resolve({ baseFee: BASE_FEE, tip: TIP });
+  }
+
+  sign(tx: RegistryTxFields): Promise<SignedRegistryTx> {
+    this.use("sign");
+    this.counter += 1;
+    const hash = `0x${createHash("sha512")
+      .update(
+        `${tx.data}:${tx.nonce}:${tx.maxPriorityFeePerGas}:${this.counter}`,
+      )
+      .digest("hex")}`;
+    const raw = `0x${Buffer.from(`raw:${hash}`).toString("hex")}`;
+    this.signed.set(raw, {
+      ...tx,
+      hash,
+      kind: SELECTORS[tx.data.slice(0, 10)] ?? "unknown",
+    });
+    return Promise.resolve({ raw, hash });
+  }
+
+  sendRaw(raw: string): Promise<void> {
+    this.use("sendRaw");
+    if (this.refuseSends > 0) {
+      this.refuseSends -= 1;
+      return Promise.reject(new Error("HTTP 502"));
+    }
+    const tx = this.signed.get(raw);
+    if (tx === undefined) return Promise.reject(new Error("unknown raw"));
+    if (tx.nonce < this.minedCount) {
+      return Promise.reject(new RegistryNonceError("nonce too low"));
+    }
+    const existing = this.pool.get(tx.nonce);
+    if (existing !== undefined && existing.hash !== tx.hash) {
+      if (tx.maxPriorityFeePerGas * 10n < existing.maxPriorityFeePerGas * 11n) {
+        return Promise.reject(
+          new RegistryNonceError("replacement transaction underpriced"),
+        );
+      }
+    }
+    this.pool.set(tx.nonce, tx);
+    return Promise.resolve();
+  }
+
+  /** The contract's effect of `data`, or null when it reverts. */
+  private apply(data: string, dry: boolean): string | null {
+    const kind = SELECTORS[data.slice(0, 10)];
+    const orderId = `0x${data.slice(10, 74)}`;
+    const record = this.statuses.get(orderId) ?? { status: 0, expiresAt: 0n };
+    const now = BigInt(this.clock());
+    let next: { status: number; expiresAt: bigint };
+    if (kind === "post") {
+      const expiresAt = BigInt(`0x${data.slice(138, 266)}`);
+      if (record.status !== RegistryStatus.None || expiresAt <= now)
+        return null;
+      next = { status: RegistryStatus.Open, expiresAt };
+    } else if (kind === "cancel") {
+      if (record.status >= RegistryStatus.Cancelled) return null;
+      next = { ...record, status: RegistryStatus.Cancelled };
+    } else if (kind === "fill") {
+      if (record.status >= RegistryStatus.Cancelled) return null;
+      if (record.status === RegistryStatus.Open && record.expiresAt <= now) {
+        return null;
+      }
+      next = { ...record, status: RegistryStatus.Filled };
+    } else {
+      return null;
+    }
+    if (!dry) this.statuses.set(orderId, next);
+    return kind;
+  }
+
+  /** One block with every transaction that can run in nonce order. */
+  mine(): void {
+    this.head += 1;
+    for (;;) {
+      const tx = this.pool.get(this.minedCount);
+      if (tx === undefined) break;
+      this.pool.delete(this.minedCount);
+      const kind = this.apply(tx.data, false);
+      this.receipts.set(tx.hash, {
+        success: kind !== null,
+        blockNumber: this.head,
+        gasUsed: GAS[tx.kind] ?? 21_000n,
+        effectiveGasPrice: BASE_FEE + tx.maxPriorityFeePerGas,
+      });
+      this.mined.push(tx);
+      this.minedCount += 1n;
+    }
+  }
+
+  /** Blocks with nothing of ours in them. */
+  advanceBlocks(count: number): void {
+    this.head += count;
+  }
+
+  /** Another transaction of the account used the next nonces. */
+  takeNonces(count: number): void {
+    for (let i = 0; i < count; i += 1) {
+      this.pool.delete(this.minedCount);
+      this.minedCount += 1n;
+    }
+  }
+
+  kinds(txs: Iterable<FakeTx>): string[] {
+    return [...txs].map((tx) => tx.kind);
+  }
+}
+
+interface Rig {
+  h: MakerHarness;
+  chain: FakeRegistryChain;
+  lane: QrlNonceLane;
+  publisher: RegistryPublisher;
+  logs: string[];
+  journalFile: string;
+  restart(): void;
+  records(): RegistryJournalRecord[];
+}
+
+const rigs: Rig[] = [];
+
+async function rig(
+  options: {
+    fill?: boolean;
+    maxGasPerHour?: bigint;
+    confirmations?: number;
+    lifetimeS?: number;
+  } = {},
+): Promise<Rig> {
+  const h = await makerHarness({
+    env: { MM_ORDER_LIFETIME_S: String(options.lifetimeS ?? 1800) },
+  });
+  const chain = new FakeRegistryChain(h.maker.address, h.clock);
+  const lane = new QrlNonceLane(() => Promise.resolve(chain.pendingCount()));
+  const journalFile = `${h.stateFile}.registry`;
+  const logs: string[] = [];
+  const cfg: RegistryConfig = {
+    address: protocolV2Config.qrlHtlc,
+    post: true,
+    fill: options.fill ?? true,
+    maxGasPerHour: options.maxGasPerHour ?? 20_000_000n,
+    confirmations: options.confirmations ?? 3,
+  };
+  const make = (): RegistryPublisher =>
+    new RegistryPublisher({
+      cfg,
+      chain,
+      lane,
+      chainId: protocolV2Config.qrlChainId,
+      journalFile,
+      orders: () => h.state.all(),
+      assertOwned: () => undefined,
+      nowS: h.clock,
+      log: (...args: unknown[]) => {
+        logs.push(args.map(String).join(" "));
+      },
+      onHealth: (info) => {
+        h.health.markRegistry(info);
+      },
+    });
+  const r: Rig = {
+    h,
+    chain,
+    lane,
+    publisher: make(),
+    logs,
+    journalFile,
+    restart: () => {
+      r.publisher = make();
+    },
+    records: () => r.publisher.snapshot(),
+  };
+  rigs.push(r);
+  return r;
+}
+
+after(async () => {
+  for (const r of rigs) await r.h.close();
+});
+
+/** Mine one block, then enough empty ones for three confirmations. */
+async function settle(r: Rig): Promise<void> {
+  r.chain.mine();
+  r.chain.advanceBlocks(2);
+  await r.publisher.pump();
+}
+
+function stateOf(r: Rig, orderId: string): RegistryJournalRecord {
+  const record = r.records().find((x) => x.orderId === `0x${orderId}`);
+  assert.ok(record !== undefined, `a record for ${orderId.slice(0, 8)}`);
+  return record;
+}
+
+void describe("registry publishing lifecycle", () => {
+  void it("posts each public ladder order once, follows it to its confirmations, and remembers it across a restart", async () => {
+    const r = await rig();
+    await r.h.engine.tick();
+    const orders = r.h.state.all();
+    assert.equal(orders.length, 2);
+    await r.publisher.pump();
+    assert.deepEqual(r.chain.kinds(r.chain.pool.values()), ["post", "post"]);
+    assert.deepEqual([...r.chain.pool.keys()], [0n, 1n]);
+    for (const order of orders) {
+      const record = stateOf(r, order.id);
+      assert.equal(record.post.state, "sent");
+      assert.equal(record.post.hashes.length, 1);
+    }
+    r.chain.mine();
+    await r.publisher.pump();
+    assert.equal(stateOf(r, orders[0]?.id ?? "").post.state, "mined");
+    r.chain.advanceBlocks(2);
+    await r.publisher.pump();
+    for (const order of orders) {
+      const record = stateOf(r, order.id);
+      assert.equal(record.post.state, "confirmed");
+      assert.equal(record.post.data, undefined, "calldata dropped once final");
+      assert.equal(
+        r.chain.statuses.get(`0x${order.id}`)?.status,
+        RegistryStatus.Open,
+      );
+    }
+    const health = r.h.health.snapshot().registry;
+    assert.equal(health.enabled, true);
+    assert.equal(health.posted, 2);
+    assert.equal(health.gasSpentLastHour, 2 * 88_586);
+    assert.equal(
+      health.weiSpentLastHour,
+      (2n * 88_586n * (BASE_FEE + TIP)).toString(),
+    );
+
+    // A restart reads the journal and posts nothing again.
+    r.restart();
+    const signsBefore = r.chain.calls.filter((c) => c === "sign").length;
+    await r.publisher.pump();
+    await r.h.engine.tick();
+    await r.publisher.pump();
+    const posted = r.chain.mined.length + r.chain.pool.size;
+    assert.ok(posted >= 2);
+    const newOrders = r.h.state
+      .all()
+      .filter((o) => !orders.some((x) => x.id === o.id));
+    assert.equal(
+      r.chain.calls.filter((c) => c === "sign").length - signsBefore,
+      newOrders.length,
+      "only orders the journal does not hold are posted",
+    );
+  });
+
+  void it("cancels a repriced order on chain and posts its replacement", async () => {
+    const r = await rig();
+    await r.h.engine.tick();
+    await r.publisher.pump();
+    await settle(r);
+    const [old] = r.h.state.all();
+    assert.ok(old !== undefined);
+    // A drifted mid makes the next tick withdraw the rung and post anew.
+    old.quotedMidMilli = "1";
+    r.h.state.upsert(old);
+    await r.h.engine.tick();
+    assert.equal(
+      r.h.state.all().some((o) => o.id === old.id),
+      false,
+      "the maker withdrew the old order",
+    );
+    await r.publisher.pump();
+    const pending = [...r.chain.pool.values()];
+    // The cancel of the old order, and posts of its replacement and of the
+    // ladder's next rung.
+    const kinds = r.chain.kinds(pending);
+    assert.equal(kinds.filter((k) => k === "cancel").length, 1);
+    const replacement = r.h.state
+      .all()
+      .find((o) => o.direction === old.direction && o.level === old.level);
+    assert.ok(replacement !== undefined && replacement.id !== old.id);
+    assert.ok(
+      pending.some(
+        (tx) => tx.kind === "post" && tx.data.slice(10, 74) === replacement.id,
+      ),
+      "the replacement is posted",
+    );
+    const cancel = pending.find((tx) => tx.kind === "cancel");
+    assert.equal(cancel?.data.slice(10, 74), old.id);
+    await settle(r);
+    assert.equal(
+      r.chain.statuses.get(`0x${old.id}`)?.status,
+      RegistryStatus.Cancelled,
+    );
+    assert.equal(r.h.health.snapshot().registry.cancelled, 1);
+    // Nothing more is sent for it.
+    await r.publisher.pump();
+    assert.equal(r.chain.pool.size, 0);
+  });
+
+  void it("records an accepted fill on chain ahead of the lock, once, and never cancels a filled order", async () => {
+    const r = await rig();
+    await r.h.engine.tick();
+    await r.publisher.pump();
+    await settle(r);
+    const target = r.h.state.all().find((o) => o.direction === "eth->qrl");
+    assert.ok(target !== undefined);
+    const row = r.h.book.orders.get(target.id);
+    assert.ok(row !== undefined);
+    r.h.book.addIntent(
+      row.id,
+      r.h.taker.signFillIntentV1({
+        order: row.signed,
+        orderDigest: row.digest,
+        takerEthAccount: TAKER_ETH,
+        releaseSecret: randomBytes32(),
+        issuedAt: r.h.now,
+      }),
+    );
+    await r.h.engine.tick(); // signs and publishes the fill
+    const filled = r.h.state.all().find((o) => o.id === target.id);
+    assert.ok(filled?.protocol?.fillProof !== undefined);
+    assert.equal(filled.lockSentAt, null, "the lock is not sent yet");
+    await r.publisher.pump();
+    const fills = [...r.chain.pool.values()].filter((tx) => tx.kind === "fill");
+    assert.equal(fills.length, 1);
+    assert.equal(fills[0]?.data.slice(10, 74), target.id);
+    await settle(r);
+    assert.equal(
+      r.chain.statuses.get(`0x${target.id}`)?.status,
+      RegistryStatus.Filled,
+    );
+    assert.equal(r.h.health.snapshot().registry.filled, 1);
+    // The swap goes on; nothing else is sent for this order, and when the
+    // order leaves the state after settling no cancel follows.
+    r.h.advance(2);
+    await r.h.engine.tick();
+    r.h.state.delete(target.id);
+    await r.publisher.pump();
+    assert.deepEqual(
+      r.chain.kinds(r.chain.pool.values()).filter((k) => k !== "post"),
+      [],
+    );
+  });
+
+  void it("with fills off, records no fill and still never cancels a filled order", async () => {
+    const r = await rig({ fill: false });
+    await r.h.engine.tick();
+    await r.publisher.pump();
+    await settle(r);
+    const target = r.h.state.all().find((o) => o.direction === "eth->qrl");
+    assert.ok(target !== undefined);
+    const row = r.h.book.orders.get(target.id);
+    assert.ok(row !== undefined);
+    r.h.book.addIntent(
+      row.id,
+      r.h.taker.signFillIntentV1({
+        order: row.signed,
+        orderDigest: row.digest,
+        takerEthAccount: TAKER_ETH,
+        releaseSecret: randomBytes32(),
+        issuedAt: r.h.now,
+      }),
+    );
+    await r.h.engine.tick();
+    await r.publisher.pump();
+    r.h.state.delete(target.id);
+    await r.publisher.pump();
+    assert.deepEqual(
+      r.chain.kinds(r.chain.pool.values()).filter((k) => k !== "post"),
+      [],
+    );
+    assert.equal(stateOf(r, target.id).sawFill, true);
+  });
+
+  void it("lets expiry and the refresh near expiry retire orders with no transaction", async () => {
+    const r = await rig({ lifetimeS: 300 });
+    await r.h.engine.tick();
+    await r.publisher.pump();
+    await settle(r);
+    const first = r.h.state.all().map((o) => o.id);
+    // The default refresh withdraws a rung with under 105 s of life left.
+    r.h.advance(200);
+    await r.h.engine.tick();
+    assert.ok(
+      first.every((id) => !r.h.state.all().some((o) => o.id === id)),
+      "the maker refreshed both rungs",
+    );
+    await r.publisher.pump();
+    assert.deepEqual(
+      r.chain.kinds(r.chain.pool.values()).filter((k) => k === "cancel"),
+      [],
+      "no cancel for an order about to expire",
+    );
+    // Expiry itself needs nothing either.
+    await settle(r);
+    r.h.advance(400);
+    await r.h.engine.tick();
+    await r.publisher.pump();
+    assert.deepEqual(
+      r.chain
+        .kinds([...r.chain.mined, ...r.chain.pool.values()])
+        .filter((k) => k === "cancel"),
+      [],
+    );
+  });
+
+  void it("does not post an order the maker withdrew before the post went out", async () => {
+    const r = await rig();
+    r.chain.down = true;
+    await r.h.engine.tick();
+    await r.publisher.pump(); // plans the posts, cannot send
+    const [order] = r.h.state.all();
+    assert.ok(order !== undefined);
+    r.h.state.delete(order.id);
+    r.chain.down = false;
+    r.h.advance(20);
+    await r.publisher.pump();
+    assert.equal(stateOf(r, order.id).post.state, "skipped");
+    assert.equal(stateOf(r, order.id).cancel, undefined);
+    assert.equal(r.chain.pool.size, 1);
+  });
+});
+
+void describe("registry spend guard", () => {
+  void it("stops posts at the hourly limit, logs once, lets cancels through, and resumes after the hour", async () => {
+    const r = await rig({ maxGasPerHour: 250_000n });
+    await r.h.engine.tick();
+    await r.h.engine.tick(); // the second rung of each direction
+    assert.equal(r.h.state.all().length, 4);
+    await r.publisher.pump();
+    // Each post reserves 1.2x its 88,586 gas estimate: two fit, two do not.
+    assert.equal(r.chain.pool.size, 2);
+    const skipped = r.records().filter((x) => x.post.reason === "guard");
+    assert.equal(skipped.length, 2);
+    let health = r.h.health.snapshot().registry;
+    assert.equal(health.guardTripped, true);
+    assert.equal(
+      r.logs.filter((l) => l.includes("spend guard reached")).length,
+      1,
+    );
+    await settle(r);
+    // A posted order the maker withdraws is still cancelled.
+    const posted = r.records().find((x) => x.post.state === "confirmed");
+    assert.ok(posted !== undefined);
+    r.h.state.delete(posted.orderId.slice(2));
+    await r.publisher.pump();
+    assert.deepEqual(r.chain.kinds(r.chain.pool.values()), ["cancel"]);
+    await settle(r);
+    // An hour later the guard lets posts through again.
+    r.h.advance(3_601);
+    await r.h.engine.tick();
+    await r.publisher.pump();
+    assert.ok(r.chain.kinds(r.chain.pool.values()).includes("post"));
+    health = r.h.health.snapshot().registry;
+    assert.equal(health.guardTripped, false);
+    assert.ok(r.logs.some((l) => l.includes("spend guard clear")));
+  });
+});
+
+void describe("registry nonces", () => {
+  void it("hands out consecutive nonces, trusts its own count briefly, and asks the node again after a failure", async () => {
+    let pending = 5n;
+    let nowMs = 1_000_000;
+    const lane = new QrlNonceLane(
+      () => Promise.resolve(pending),
+      () => nowMs,
+    );
+    const seen = await Promise.all(
+      [0, 1, 2].map(() => lane.submit((nonce) => Promise.resolve(nonce))),
+    );
+    assert.deepEqual(seen, [5n, 6n, 7n], "a node that lags the broadcasts");
+    pending = 9n;
+    assert.equal(await lane.submit((n) => Promise.resolve(n)), 9n);
+    pending = 4n; // the node lost transactions 4 to 9
+    nowMs += LOCAL_NONCE_TRUST_MS;
+    assert.equal(await lane.submit((n) => Promise.resolve(n)), 4n);
+    await assert.rejects(
+      lane.submit(() => Promise.reject(new Error("refused"))),
+    );
+    assert.equal(await lane.submit((n) => Promise.resolve(n)), 4n);
+  });
+
+  void it("re-sends a transaction the node lost with its own nonce", async () => {
+    const r = await rig();
+    await r.h.engine.tick();
+    await r.publisher.pump();
+    const before = new Map(
+      [...r.chain.pool.entries()].map(([n, tx]) => [n, tx.hash]),
+    );
+    r.chain.pool.clear();
+    r.h.advance(STALE_SENT_S);
+    await r.publisher.pump();
+    assert.deepEqual([...r.chain.pool.keys()].sort(), [0n, 1n]);
+    for (const [nonce, tx] of r.chain.pool) {
+      assert.notEqual(tx.hash, before.get(nonce), "signed again");
+    }
+    await settle(r);
+    assert.ok(r.records().every((x) => x.post.state === "confirmed"));
+  });
+
+  void it("sends again with a new nonce when another transaction took the old one", async () => {
+    const r = await rig();
+    await r.h.engine.tick();
+    await r.publisher.pump();
+    r.chain.takeNonces(2);
+    r.h.advance(STALE_SENT_S);
+    await r.publisher.pump();
+    assert.deepEqual([...r.chain.pool.keys()].sort(), [2n, 3n]);
+    assert.equal(r.h.health.snapshot().registry.lastError, "dropped");
+    await settle(r);
+    assert.ok(r.records().every((x) => x.post.state === "confirmed"));
+  });
+
+  void it("raises the fee of a transaction stuck in the pool", async () => {
+    const r = await rig();
+    await r.h.engine.tick();
+    await r.publisher.pump();
+    const firstTip = r.chain.pool.get(0n)?.maxPriorityFeePerGas;
+    r.h.advance(REPLACE_AFTER_S);
+    await r.publisher.pump();
+    const bumped = r.chain.pool.get(0n);
+    assert.ok(bumped !== undefined && firstTip !== undefined);
+    assert.ok(bumped.maxPriorityFeePerGas * 4n >= firstTip * 5n);
+    assert.equal(stateOf(r, bumped.data.slice(10, 74)).post.hashes.length, 2);
+    await settle(r);
+    assert.ok(r.records().every((x) => x.post.state === "confirmed"));
+  });
+
+  void it("follows the journal after a restart and sends nothing twice", async () => {
+    const r = await rig();
+    await r.h.engine.tick();
+    await r.publisher.pump();
+    assert.equal(r.chain.pool.size, 2);
+    r.restart();
+    const signs = r.chain.calls.filter((c) => c === "sign").length;
+    await r.publisher.pump();
+    assert.equal(r.chain.calls.filter((c) => c === "sign").length, signs);
+    await settle(r);
+    assert.ok(r.records().every((x) => x.post.state === "confirmed"));
+    assert.equal(r.chain.mined.length, 2);
+  });
+
+  void it("adopts a post that landed before the journal recorded it", async () => {
+    const r = await rig();
+    await r.h.engine.tick();
+    await r.publisher.pump();
+    await settle(r);
+    // The journal is lost: the next publisher plans the posts again, finds
+    // them on chain through the reverting estimate, and sends nothing.
+    writeFileSync(r.journalFile, "{not json");
+    r.restart();
+    assert.ok(r.logs.some((l) => l.includes("not JSON")));
+    const signs = r.chain.calls.filter((c) => c === "sign").length;
+    await r.publisher.pump();
+    assert.equal(r.chain.calls.filter((c) => c === "sign").length, signs);
+    assert.ok(
+      r
+        .records()
+        .every(
+          (x) => x.post.state === "confirmed" && x.post.reason === "on-chain",
+        ),
+    );
+  });
+});
+
+void describe("registry failure isolation", () => {
+  void it("keeps quoting when the registry chain is down, reports it, and catches up later", async () => {
+    const r = await rig();
+    r.chain.down = true;
+    await r.h.engine.tick();
+    await r.publisher.pump();
+    assert.equal(r.h.book.orders.size, 2, "both orders reached the book");
+    const snapshot = r.h.health.snapshot();
+    assert.equal(snapshot.lastTickErrorCount, 0);
+    assert.equal(snapshot.registry.lastError, "rpc");
+    assert.ok(snapshot.registry.failures >= 1);
+    assert.ok(
+      r.logs.some((l) => l.includes("quoting and settlement continue")),
+    );
+    // A tick during the outage is unaffected too.
+    await r.h.engine.tick();
+    assert.equal(r.h.health.snapshot().lastTickErrorCount, 0);
+    // Back up: after the backoff the posts go out.
+    r.chain.down = false;
+    await r.publisher.pump();
+    assert.equal(r.chain.pool.size, 0, "still backing off");
+    r.h.advance(16);
+    await r.publisher.pump();
+    assert.ok(r.chain.pendingCount() >= 2n);
+  });
+
+  void it("returns a refused broadcast to the queue and retries it", async () => {
+    const r = await rig();
+    await r.h.engine.tick();
+    r.chain.refuseSends = 2;
+    await r.publisher.pump();
+    assert.equal(r.chain.pool.size, 0);
+    const queued = r.records().filter((x) => x.post.state === "queued");
+    assert.equal(queued.length, 2);
+    assert.ok(queued.every((x) => x.post.attempts === 1));
+    r.h.advance(16);
+    await r.publisher.pump();
+    assert.deepEqual([...r.chain.pool.keys()].sort(), [0n, 1n]);
+  });
+
+  void it("never throws out of a pump, even when the state cannot be read", async () => {
+    const r = await rig();
+    const publisher = new RegistryPublisher({
+      cfg: {
+        address: protocolV2Config.qrlHtlc,
+        post: true,
+        fill: true,
+        maxGasPerHour: 20_000_000n,
+        confirmations: 3,
+      },
+      chain: r.chain,
+      lane: r.lane,
+      chainId: protocolV2Config.qrlChainId,
+      journalFile: `${r.journalFile}.other`,
+      orders: () => {
+        throw new Error("state poisoned");
+      },
+      assertOwned: () => {
+        throw new Error("lease lost");
+      },
+      nowS: r.h.clock,
+      log: () => undefined,
+    });
+    await publisher.pump();
+    assert.equal(publisher.health().queued, 0);
+  });
+});

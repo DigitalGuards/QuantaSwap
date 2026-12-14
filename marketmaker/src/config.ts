@@ -19,6 +19,7 @@ import {
   type AssetSymbol,
 } from "./assets.js";
 import { MIN_FALLBACK_INTERVAL_S } from "./price.js";
+import { canonicalQip55QrlAddress, isQip55QrlAddress } from "./qip55.js";
 import type { StateMode } from "./state.js";
 
 /** Per-asset limits of the request mode, in the asset's base units. */
@@ -57,6 +58,23 @@ export interface RequestModeConfig {
   sponsorFeeEthWei: bigint;
   /** Rows the maker retains (state plus admissions) before it stops signing. */
   maxRetainedRows: number;
+}
+
+/** On-chain OrderRegistry publishing (docs/ORDER_REGISTRY.md). Absent
+ *  unless MM_REGISTRY_ADDRESS is set; every switch is off by default. */
+export interface RegistryConfig {
+  /** The OrderRegistry on the pinned QRL chain, checksummed. */
+  address: string;
+  /** Post each public ladder order and cancel it when the maker withdraws
+   *  it before its expiry. */
+  post: boolean;
+  /** Record each fill this maker accepts for an order it posted. */
+  fill: boolean;
+  /** Gas the registry may use in any rolling hour. Posts and fills stop at
+   *  the limit; cancels of orders already posted still go out. */
+  maxGasPerHour: bigint;
+  /** Blocks on top of a registry transaction before it counts as done. */
+  confirmations: number;
 }
 
 /** Ladder policy for one ETH-leg asset. */
@@ -159,6 +177,8 @@ export interface Config {
   /** Present when this process is a request maker. A ladder process has
    *  null and behaves as before. */
   requestMode: RequestModeConfig | null;
+  /** Present when MM_REGISTRY_ADDRESS is set. */
+  registry: RegistryConfig | null;
 }
 
 /** Defaults of the request mode per asset, in human units. */
@@ -369,6 +389,84 @@ export function loadRequestModeConfig(
   };
 }
 
+/** Default spend guard: a 28-order ladder that reposts every rung every
+ *  10 minutes posts 168 orders an hour, about 14.9 million gas. */
+export const DEFAULT_REGISTRY_MAX_GAS_PER_HOUR = 20_000_000n;
+/** The guard must leave room for at least one post, one fill and a cancel. */
+const MIN_REGISTRY_MAX_GAS_PER_HOUR = 250_000n;
+
+/** OrderRegistry settings. Off unless MM_REGISTRY_ADDRESS is set; a switch
+ *  without an address, an address without a switch, a fill switch without
+ *  posting and a request maker are refused, so a misread setting never
+ *  starts a maker that does something else than the operator meant. */
+export function loadRegistryConfig(
+  requestMode: RequestModeConfig | null,
+): RegistryConfig | null {
+  const address = env("MM_REGISTRY_ADDRESS", "").trim();
+  const post = envBool("MM_REGISTRY_POST", false);
+  const fill = envBool("MM_REGISTRY_FILL", false);
+  const rawGas = env(
+    "MM_REGISTRY_MAX_GAS_PER_HOUR",
+    DEFAULT_REGISTRY_MAX_GAS_PER_HOUR.toString(),
+  );
+  const rawConfirmations = env("MM_REGISTRY_CONFIRMATIONS", "3");
+  if (address === "") {
+    if (post || fill) {
+      throw new Error(
+        "MM_REGISTRY_POST and MM_REGISTRY_FILL need MM_REGISTRY_ADDRESS",
+      );
+    }
+    return null;
+  }
+  if (!isQip55QrlAddress(address)) {
+    throw new Error(
+      "MM_REGISTRY_ADDRESS must be a 64-byte QRL address (Q and 128 hex digits, valid checksum)",
+    );
+  }
+  if (!post && !fill) {
+    throw new Error(
+      "MM_REGISTRY_ADDRESS is set but MM_REGISTRY_POST and MM_REGISTRY_FILL are both false: set MM_REGISTRY_POST=true, or clear the address",
+    );
+  }
+  if (fill && !post) {
+    throw new Error(
+      "MM_REGISTRY_FILL records fills of orders this maker posted on chain, so it needs MM_REGISTRY_POST=true",
+    );
+  }
+  if (requestMode !== null) {
+    throw new Error(
+      "MM_REGISTRY_* applies to the ladder maker: a request maker signs private orders, which are never published on chain",
+    );
+  }
+  if (!/^[0-9]{1,15}$/.test(rawGas)) {
+    throw new Error("MM_REGISTRY_MAX_GAS_PER_HOUR must be a whole gas amount");
+  }
+  const maxGasPerHour = BigInt(rawGas);
+  if (maxGasPerHour < MIN_REGISTRY_MAX_GAS_PER_HOUR) {
+    throw new Error(
+      `MM_REGISTRY_MAX_GAS_PER_HOUR must be at least ${MIN_REGISTRY_MAX_GAS_PER_HOUR}`,
+    );
+  }
+  const confirmations = Number(rawConfirmations);
+  if (
+    !/^[0-9]+$/.test(rawConfirmations) ||
+    !Number.isSafeInteger(confirmations) ||
+    confirmations < 1 ||
+    confirmations > 64
+  ) {
+    throw new Error(
+      "MM_REGISTRY_CONFIRMATIONS must be a whole number from 1 to 64",
+    );
+  }
+  return {
+    address: canonicalQip55QrlAddress(address),
+    post,
+    fill,
+    maxGasPerHour,
+    confirmations,
+  };
+}
+
 function parseAssets(raw: string): AssetSymbol[] {
   const out: AssetSymbol[] = [];
   for (const part of raw.split(",")) {
@@ -460,6 +558,7 @@ export function loadConfig(): Config {
     );
   }
   const requestMode = loadRequestModeConfig(assets);
+  const registry = loadRegistryConfig(requestMode);
   // A request maker has its own state file: a ladder instance's default path
   // is never picked up by accident.
   const stateFile = env("MM_STATE_FILE", "");
@@ -586,5 +685,6 @@ export function loadConfig(): Config {
     drain: envBool("MM_DRAIN", false),
     sponsorClaims: envBool("MM_SPONSOR_CLAIMS", true),
     requestMode,
+    registry,
   };
 }

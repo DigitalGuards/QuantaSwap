@@ -1,5 +1,9 @@
 import { createServer, type Server } from "node:http";
 import { LOCAL_RETAINED_ORDER_BUDGET } from "./admission.js";
+import {
+  DISABLED_REGISTRY_HEALTH,
+  type RegistryHealth,
+} from "./registry-health.js";
 
 export type MakerStatus = "starting" | "ok" | "degraded";
 
@@ -52,6 +56,10 @@ export interface HealthSnapshot {
   parkedCounterpartyCredits: number;
   /** Present on a request maker only. */
   requestMode?: RequestModeHealth;
+  /** The OrderRegistry publisher. Reported only: it never changes the
+   *  status, because the registry is a second transport and quoting and
+   *  settlement go on without it. */
+  registry: RegistryHealth;
 }
 
 const iso = (value: number | null): string | null =>
@@ -74,6 +82,7 @@ export class MakerHealth {
   private strandedCredits = 0;
   private parkedCounterpartyCredits = 0;
   private requestMode: RequestModeHealth | null = null;
+  private registry: RegistryHealth = DISABLED_REGISTRY_HEALTH;
 
   constructor(
     private readonly opts: {
@@ -106,6 +115,11 @@ export class MakerHealth {
   /** Set by a request maker each tick; a ladder maker never calls it. */
   markRequestMode(info: RequestModeHealth): void {
     this.requestMode = { ...info, lastRefusals: [...info.lastRefusals] };
+  }
+
+  /** Set by the OrderRegistry publisher after each of its passes. */
+  markRegistry(info: RegistryHealth): void {
+    this.registry = { ...info };
   }
 
   markQuoteAdmission(retainedOrders: number, retryAt: number): void {
@@ -177,6 +191,7 @@ export class MakerHealth {
       },
       strandedCredits: this.strandedCredits,
       parkedCounterpartyCredits: this.parkedCounterpartyCredits,
+      registry: { ...this.registry },
       ...(this.requestMode === null
         ? {}
         : {

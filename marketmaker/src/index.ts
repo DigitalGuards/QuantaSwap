@@ -44,12 +44,33 @@ import { AdmissionBackoff } from "./admission.js";
 
 import { createMakerEngine, type EngineControl } from "./maker-engine.js";
 import { RequestMaker, type BalanceReader } from "./request-mode.js";
+import { rpc } from "./htlc.js";
+import { assertRegistryRuntime, Web3RegistryChain } from "./registry-chain.js";
+import { QrlNonceLane } from "./registry-lane.js";
+import { RegistryPublisher } from "./registry-publisher.js";
 
 const cfg: Config = loadConfig();
 const deployment = makeDeploymentIdentity(cfg);
 const book = new OrderBookClient(cfg.orderbookUrl, cfg.netTimeoutMs);
 const eth = new EthLeg(cfg);
-const qrl = new QrlLeg(cfg);
+// With the OrderRegistry on, every QRL send of the maker's account takes its
+// nonce from one lane, shared by the settlement sends and the registry.
+const nonceLane =
+  cfg.registry === null
+    ? undefined
+    : new QrlNonceLane(async () => {
+        const raw = await rpc(
+          cfg.qrlRpcUrl,
+          "qrl_getTransactionCount",
+          [qrl.address, "pending"],
+          cfg.netTimeoutMs,
+        );
+        if (typeof raw !== "string" || !/^0x[0-9a-fA-F]{1,16}$/.test(raw)) {
+          throw new Error("QRL RPC returned a malformed pending nonce");
+        }
+        return BigInt(raw);
+      });
+const qrl = new QrlLeg(cfg, nonceLane);
 const protocolSigner = new ProtocolSigner(cfg.qrlHexseed);
 const stateLease = StateProcessLease.acquire(cfg.stateFile, {
   deploymentFingerprint: deployment.configFingerprint,
@@ -129,6 +150,8 @@ const feed = new PriceFeed({
 
 // Set below when this process is a request maker.
 let requestMaker: RequestMaker | undefined;
+// Set in main() once the registry passed its boot check.
+let registryPublisher: RegistryPublisher | undefined;
 
 const engine = createMakerEngine({
   cfg,
@@ -248,6 +271,43 @@ async function main(): Promise<void> {
     assertDeliveryGasPolicy(legRpc.eth),
     assertDeliveryGasPolicy(legRpc.qrl),
   ]);
+  if (cfg.registry !== null && nonceLane !== undefined) {
+    // The address must hold the OrderRegistry runtime on the pinned chain,
+    // or the maker refuses to start.
+    await assertRegistryRuntime(legRpc.qrl, cfg.registry.address);
+    const chain = new Web3RegistryChain({
+      rpcUrl: cfg.qrlRpcUrl,
+      registry: cfg.registry.address,
+      hexseed: cfg.qrlHexseed,
+      chainId: BigInt(cfg.qrlChainId),
+      timeoutMs: cfg.netTimeoutMs,
+      warn: (message) => {
+        log(message);
+      },
+    });
+    if (chain.account.toLowerCase() !== qrl.address.toLowerCase()) {
+      throw new Error("registry sender differs from the QRL leg account");
+    }
+    registryPublisher = new RegistryPublisher({
+      cfg: cfg.registry,
+      chain,
+      lane: nonceLane,
+      chainId: cfg.qrlChainId,
+      journalFile: `${cfg.stateFile}.registry`,
+      orders: () => state.all(),
+      assertOwned: () => {
+        stateLease.assertOwned();
+      },
+      nowS,
+      log,
+      onHealth: (info) => {
+        health.markRegistry(info);
+      },
+    });
+    log(
+      `registry ${cfg.registry.address.slice(0, 12)}...: posting ${cfg.registry.post ? "on" : "off"}, fills ${cfg.registry.fill ? "on" : "off"}, at most ${cfg.registry.maxGasPerHour} gas per hour, ${cfg.registry.confirmations} confirmation(s)`,
+    );
+  }
   health.markRuntimeVerified();
   if (cfg.drain)
     log(
@@ -309,6 +369,7 @@ async function main(): Promise<void> {
   log(`managing ${state.all().length} persisted order(s)`);
   await engine.tick();
   if (!control.stopping) {
+    registryPublisher?.start();
     tickTimer = setInterval(() => void engine.tick(), cfg.tickMs);
     if (requestMaker !== undefined) {
       log("request mode: publishing quotes and answering requests");
@@ -347,6 +408,7 @@ async function stop(reason: string, exitCode: number): Promise<void> {
   while (control.running) {
     await new Promise<void>((resolve) => setTimeout(resolve, 25));
   }
+  await registryPublisher?.stop();
   protocolSigner.close();
   if (healthServer !== undefined) {
     await new Promise<void>((resolve) =>

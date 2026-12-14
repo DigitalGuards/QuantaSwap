@@ -23,6 +23,7 @@ import { isArray, isRecord } from "./guards.js";
 import { isContractRejection } from "./htlc.js";
 import { protocolV2Config } from "./protocol-v2-config.js";
 import { canonicalQip55QrlAddress } from "./qip55.js";
+import { QrlNonceLane } from "./registry-lane.js";
 
 const BASE_FEE = 7n;
 const GWEI = 1_000_000_000n;
@@ -33,6 +34,8 @@ type NodeFault = "revert" | "http502";
 let faults: Partial<Record<string, NodeFault>> = {};
 let methods: string[] = [];
 let rawTx: string | undefined;
+/** Every raw transaction the node was handed, in order. */
+let rawTxs: string[] = [];
 let server: Server;
 let url: string;
 /** Whether the node takes the broadcast (answering with its hash) or
@@ -109,6 +112,7 @@ function answer(
       return { result: "0x9502f907" };
     case "qrl_sendRawTransaction":
       rawTx = String(params[0]);
+      rawTxs.push(rawTx);
       return broadcast === "accept"
         ? { result: qrlTxHash(rawTx) }
         : { error: { code: -32000, message: "captured by test" } };
@@ -138,6 +142,7 @@ function answer(
 /** Read the head of a type-2 envelope:
  *  0x02 || rlp([chainId, nonce, maxPriorityFeePerGas, maxFeePerGas, gas, ...]). */
 function decodeType2Head(raw: string): {
+  nonce: bigint;
   maxPriorityFeePerGas: bigint;
   maxFeePerGas: bigint;
   gas: bigint;
@@ -163,24 +168,28 @@ function decodeType2Head(raw: string): {
     }
   }
   return {
+    nonce: items[1] ?? -1n,
     maxPriorityFeePerGas: items[2]!,
     maxFeePerGas: items[3]!,
     gas: items[4]!,
   };
 }
 
-function newLeg(): QrlLeg {
+function newLeg(lane?: QrlNonceLane): QrlLeg {
   const signer = MLDSA87.newWallet();
   const htlc = MLDSA87.newWallet();
   try {
-    return new QrlLeg({
-      qrlRpcUrl: url,
-      qrlHexseed: signer.getHexExtendedSeed(),
-      qrlHtlc: canonicalQip55QrlAddress(htlc.getAddressStr()),
-      qrlChainId: protocolV2Config.qrlChainId,
-      netTimeoutMs: 5_000,
-      txTimeoutMs: 5_000,
-    });
+    return new QrlLeg(
+      {
+        qrlRpcUrl: url,
+        qrlHexseed: signer.getHexExtendedSeed(),
+        qrlHtlc: canonicalQip55QrlAddress(htlc.getAddressStr()),
+        qrlChainId: protocolV2Config.qrlChainId,
+        netTimeoutMs: 5_000,
+        txTimeoutMs: 5_000,
+      },
+      lane,
+    );
   } finally {
     (signer as typeof signer & { zeroize(): void }).zeroize();
     (htlc as typeof htlc & { zeroize(): void }).zeroize();
@@ -245,6 +254,7 @@ describe("QrlLeg fee inputs", () => {
     faults = {};
     methods = [];
     rawTx = undefined;
+    rawTxs = [];
     broadcast = "refuse";
     mined = false;
     receiptsServed = 0;
@@ -324,6 +334,43 @@ describe("QrlLeg fee inputs", () => {
       assert.ok(failure !== undefined, `the send failed under ${label}`);
       assert.equal(isContractRejection(failure), rejection, label);
     }
+  });
+
+  void it("lets the library pick the nonce when no registry shares the account", async () => {
+    const fees = await signedFees();
+    assert.equal(fees.nonce, 3n, "the node's transaction count");
+    assert.ok(methods.includes("qrl_getTransactionCount"));
+  });
+
+  void it("takes every nonce from the shared lane when the registry shares the account", async () => {
+    broadcast = "accept";
+    mined = true;
+    let pending = 7n;
+    const lane = new QrlNonceLane(() => Promise.resolve(pending));
+    const leg = newLeg(lane);
+    const hashes = await Promise.all([
+      leg.send("0x", 0n),
+      leg.send("0x", 0n),
+      leg.send("0x", 0n),
+    ]);
+    assert.equal(new Set(hashes).size, 3);
+    assert.deepEqual(
+      rawTxs.map((raw) => decodeType2Head(raw).nonce),
+      [7n, 8n, 9n],
+      "one nonce each, although the node still reports 7 pending",
+    );
+    assert.equal(
+      methods.includes("qrl_getTransactionCount"),
+      false,
+      "the library never reads the mined count",
+    );
+    // A refused broadcast makes the lane ask the node again.
+    broadcast = "refuse";
+    await assert.rejects(leg.send("0x", 0n), /captured by test/);
+    assert.equal(decodeType2Head(rawTx ?? "").nonce, 10n);
+    pending = 10n;
+    await assert.rejects(leg.send("0x", 0n), /captured by test/);
+    assert.equal(decodeType2Head(rawTx ?? "").nonce, 10n);
   });
 
   it("tips the node's suggestion with 2x base-fee headroom", async () => {

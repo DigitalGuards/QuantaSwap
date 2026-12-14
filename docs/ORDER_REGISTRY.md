@@ -204,6 +204,45 @@ for it. Limits:
   poll, while the cancel is retained (49 hours).
 - A reorg deeper than the confirmations does not undo it.
 
+## Publishing from the LP kit
+
+The market maker (`marketmaker/`) can publish to the registry from the
+maker's own QRL account. It is off unless the operator sets
+`MM_REGISTRY_ADDRESS` and `MM_REGISTRY_POST=true`; `MM_REGISTRY_FILL=true`
+adds fills (`marketmaker/README.md`, "Publishing to the OrderRegistry").
+
+- **Post.** Each public ladder order with at least 3 minutes of life gets
+  `post(orderId, expiresAt, order)`, with the unsigned bytes of the OrderV2 it
+  signed for the book, the same order id and the same expiry. Private and
+  prelocked orders are not published, and a request-mode maker cannot turn
+  publishing on.
+- **Cancel.** When the maker withdraws an order it posted (reprice, drain,
+  decline), it sends `cancel(orderId)` unless the order has 3 minutes or less
+  to live. A replaced order is a cancel of the old id and a post of the new
+  one. Expiry needs no transaction.
+- **Fill.** With fills on, an accepted fill of a posted order gets
+  `fill(orderId, intentId, taker, hashlock, fillData)` with the unsigned FillV2
+  bytes, sent while the FillV2 `respondBy` is more than 2 minutes away. The
+  maker locks its HTLC leg without waiting for it. One fill per order holds
+  because the maker signs one FillV2 per order; a filled order is never
+  cancelled.
+- **Checks.** Before sending, the kit runs every payload through the reader
+  checks above with the copy of `registry-payload.ts` it carries, using the
+  book's amount bounds and a time two minutes ahead of now, and drops a
+  payload that fails them.
+- **Transactions.** One sender account, one serialized nonce lane shared with
+  the maker's HTLC sends, a journal of order ids, hashes, blocks and states
+  beside the state file, re-sends for dropped transactions, fee bumps for
+  stuck ones, and `statusOf` as the answer after a revert. A configurable
+  number of blocks (3 by default) makes a transaction final for the kit's
+  counts. An hourly gas guard stops posts and fills; cancels go through.
+- **Isolation.** The registry is a second transport. A registry or RPC failure
+  is logged, counted in `/health` and retried with backoff, and never stops
+  quoting or settlement.
+
+With posting on and fills off, a filled order stays Open on chain until it
+expires. A reader that also follows the book sees the fill there.
+
 ## Changes since the chain 3151910 instance
 
 The chain 3151910 instance runs the source of dev `dd18cba` (#176). The source

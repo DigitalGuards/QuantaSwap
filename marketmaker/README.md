@@ -571,6 +571,82 @@ The fill gate also declines a proposal from an account that already has a swap
 in flight with this maker, and the cooldown for a release counts only a release
 seen before the fill's response window ended.
 
+## Publishing to the OrderRegistry (optional)
+
+The kit can also publish its public orders to the on-chain OrderRegistry
+(`docs/ORDER_REGISTRY.md`), so readers find them without the order book
+server. It is off by default and a second transport only: quoting, fills,
+locks, claims and refunds run exactly as before, and a registry or RPC failure
+is logged, counted and retried with backoff while the maker keeps working.
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `MM_REGISTRY_ADDRESS` | empty (off) | The OrderRegistry on the QRL network of this deployment. RC1: see `docs/DEPLOYMENTS.md`. |
+| `MM_REGISTRY_POST` | `false` | Post each public order and cancel it on chain when the maker withdraws it. |
+| `MM_REGISTRY_FILL` | `false` | Record each fill the maker accepts. Needs `MM_REGISTRY_POST=true`. |
+| `MM_REGISTRY_MAX_GAS_PER_HOUR` | `20000000` | Spend guard over the last hour of posts and fills. Minimum 250000. |
+| `MM_REGISTRY_CONFIRMATIONS` | `3` | Blocks before a registry transaction counts as final (1 to 64). |
+
+The maker refuses to start when the settings disagree: a switch without an
+address, an address with both switches off, fills without posts, an address
+that is not a 64-byte QRL address, a request-mode maker with a registry (its
+private orders are never published), or a guard below the minimum. At boot it
+checks the chain id and block 0 of the QRL endpoint and that the address holds
+the OrderRegistry runtime this kit knows; anything else stops the start.
+
+What a maker publishes, from its own QRL account:
+
+- `post(orderId, expiresAt, order)` for every public ladder order with at
+  least 3 minutes of life left. `order` is the unsigned canonical OrderV2
+  message, the same bytes the maker signed for the book, with the same order
+  id and expiry. Prelocked and private orders are never published.
+- `cancel(orderId)` when the maker withdraws an order it posted on chain
+  (reprice, drain, decline) and the order still has more than 3 minutes of
+  life. A refresh near expiry and expiry itself need no transaction.
+- `fill(orderId, intentId, taker, hashlock, fillData)` with
+  `MM_REGISTRY_FILL=true`, for an order the kit posted, as soon as it has
+  signed the FillV2 (within a few seconds), while the fill's response window
+  has more than 2 minutes left. `fillData` is the unsigned FillV2 message.
+  The lock does not wait for this transaction. A filled order is never cancelled on chain.
+
+Before it sends a payload the kit runs it through the same reader checks as
+the book server (`src/registry-payload.ts`); a payload that would fail them is
+not sent. Every QRL transaction of the maker account, the HTLC sends
+included, takes its nonce from one shared, serialized lane while the registry
+is on. Sent transactions, their hashes, blocks and states are journalled next
+to the state file (`<MM_STATE_FILE>.registry`), so a restart neither posts an
+order twice nor forgets a cancel. A transaction the node dropped is signed
+again, one stuck in the pool for 5 minutes is replaced with a 25% higher fee
+(at most 4 times), and after a revert the record's on-chain status decides
+whether the action already happened.
+
+When the guard is reached the kit stops posting and recording fills, logs it
+once, and starts again when the hour's spend falls below the limit. Cancels
+are not counted against it: a withdrawn order should not stay open on chain.
+
+Costs on the QRL v2.0 RC1 Testnet. The kit signs registry transactions with
+the same fee policy as its HTLC sends (a 2.5 gwei tip at least), so a stuck
+registry transaction never holds up a settlement transaction behind it. The
+base fee there is a few wei.
+
+| Call | Gas | Quanta at 2.5 gwei |
+|---|---|---|
+| `post` (1,627-byte OrderV2) | 88,586 | 0.000221 |
+| `cancel` | 28,992 | 0.000072 |
+| `fill` (1,628-byte FillV2) | 74,627 | 0.000187 |
+
+A ladder of 28 orders refreshed every 10 minutes posts 168 orders an hour:
+14.9 million gas, about 0.037 Quanta an hour or 0.89 a day. A cancel for
+every refresh would add 4.9 million gas an hour (0.012 Quanta), but refreshes
+near expiry need none. The default guard of 20 million gas an hour leaves room
+for repricing and fills on top of that ladder.
+
+`/health` carries a `registry` block: `enabled`, `posting`, `recordingFills`,
+`posted`, `cancelled`, `filled` (confirmed counts since start), `failures`,
+`queued`, `pending`, `gasSpentLastHour`, `weiSpentLastHour`,
+`gasLimitPerHour`, `guardTripped`, `lastError` (a short code) and
+`lastErrorAt`. It never changes the health status.
+
 ## Operator independence
 
 Each LP should use its own keys, host, RPC trust choices, capital, policy, logs,

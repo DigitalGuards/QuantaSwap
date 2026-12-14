@@ -537,6 +537,11 @@ const KEEP_ENV = [
   "MM_REQUEST_MODE",
   "MM_STATE_FILE",
   "MM_ASSETS",
+  "MM_REGISTRY_ADDRESS",
+  "MM_REGISTRY_POST",
+  "MM_REGISTRY_FILL",
+  "MM_REGISTRY_MAX_GAS_PER_HOUR",
+  "MM_REGISTRY_CONFIRMATIONS",
 ];
 
 /** A config read with the given environment, restored afterwards. */
