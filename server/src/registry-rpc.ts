@@ -38,6 +38,9 @@ export class RegistryRpcError extends Error {
   override readonly name = "RegistryRpcError";
 }
 
+/** An answer over the byte or log bound: the caller may ask for less. */
+export class RegistryRpcBoundError extends RegistryRpcError {}
+
 const QUANTITY_RE = /^0x(?:0|[1-9a-f][0-9a-f]*)$/;
 const HASH_RE = /^0x[0-9a-f]{128}$/;
 const ADDRESS_RE = /^Q[0-9a-fA-F]{128}$/;
@@ -116,7 +119,7 @@ export interface HttpRegistryRpcOptions {
 async function readBounded(response: Response, max: number): Promise<string> {
   const declared = response.headers.get("content-length");
   if (declared !== null && Number(declared) > max) {
-    fail("response body exceeds the bound");
+    throw new RegistryRpcBoundError("response body exceeds the bound");
   }
   if (response.body === null) return "";
   const reader = response.body.getReader();
@@ -128,7 +131,7 @@ async function readBounded(response: Response, max: number): Promise<string> {
     total += value.length;
     if (total > max) {
       await reader.cancel();
-      fail("response body exceeds the bound");
+      throw new RegistryRpcBoundError("response body exceeds the bound");
     }
     chunks.push(value);
   }
@@ -222,7 +225,7 @@ export class HttpRegistryRpc implements RegistryRpc {
     ]);
     if (!isArray(raw)) fail("getLogs answer is not a list");
     if (raw.length > this.options.maxLogs) {
-      fail("getLogs answer exceeds the log bound");
+      throw new RegistryRpcBoundError("getLogs answer exceeds the log bound");
     }
     return raw.map(parseLog);
   }

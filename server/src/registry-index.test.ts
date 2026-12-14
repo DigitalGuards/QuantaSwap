@@ -18,6 +18,8 @@ import {
 } from "./registry-index.js";
 import { sha256Hex } from "./registry-payload.js";
 import {
+  RegistryRpcBoundError,
+  RegistryRpcError,
   parseBlock,
   parseLog,
   type RegistryBlock,
@@ -586,5 +588,133 @@ void describe("registry index persistence", () => {
     assert.equal(existsSync(file), false);
     assert.match(String(index.status().lastSaveError), /not verifiable/);
     assert.equal(index.listOrders().length, 1);
+  });
+});
+
+/** Delegates to a chain; `onLogs` may refuse a getLogs call. */
+function wrapChain(
+  chain: FakeChain,
+  onLogs: (fromBlock: number, toBlock: number) => void,
+): RegistryRpc {
+  return {
+    chainId: () => chain.chainId(),
+    blockNumber: () => chain.blockNumber(),
+    getBlock: (number) => chain.getBlock(number),
+    getLogs: (filter) => {
+      onLogs(filter.fromBlock, filter.toBlock);
+      return chain.getLogs(filter);
+    },
+  };
+}
+
+void describe("registry index review fixes", () => {
+  void it("halves a getLogs range over the bound and still advances", async () => {
+    const chain = new FakeChain(15);
+    const posted = postOrder();
+    chain.append([posted.log]); // 15
+    for (let i = 0; i < 3; i += 1) chain.append([]);
+    const wide = wrapChain(chain, (fromBlock, toBlock) => {
+      if (toBlock - fromBlock + 1 > 4) {
+        throw new RegistryRpcBoundError("getLogs answer exceeds the log bound");
+      }
+    });
+    const index = makeIndex([wide], { now: T0 + 400 });
+    await index.poll();
+    assert.equal(index.status().lastError, null);
+    assert.deepEqual(index.status().cursor, {
+      number: 15,
+      hash: chain.blocks[15]?.hash,
+    });
+    assert.equal(index.listOrders()[0]?.orderId, orderIdOf(posted.terms));
+
+    // One block over the bound still fails the poll.
+    const never = wrapChain(chain, () => {
+      throw new RegistryRpcBoundError("getLogs answer exceeds the log bound");
+    });
+    const stuck = makeIndex([never], { now: T0 + 400 });
+    await stuck.poll();
+    const error = stuck.status().lastError;
+    assert.ok(isRecord(error));
+    assert.match(String(error.message), /exceeds the log bound/);
+  });
+
+  void it("takes a lagging failover endpoint for a failure and changes nothing", async () => {
+    const good = new FakeChain(10);
+    good.append([postOrder().log]); // 10
+    for (let i = 0; i < 9; i += 1) good.append([]); // head 19
+    const lagging = new FakeChain(12); // the same blocks, head 11
+    const index = makeIndex([good, lagging], { now: T0 + 400 });
+    await index.poll();
+    const cursor = index.status().cursor;
+    assert.deepEqual(cursor, { number: 16, hash: good.blocks[16]?.hash });
+    good.failNext = 1;
+    await index.poll(); // fails on the good node, rotates
+    await index.poll(); // the lagging node
+    const error = index.status().lastError;
+    assert.ok(isRecord(error));
+    assert.match(String(error.message), /^endpoint 2: endpoint is behind/);
+    assert.equal(index.status().reorgs, 0);
+    assert.equal(index.status().resyncs, 0);
+    assert.deepEqual(index.status().cursor, cursor);
+    assert.equal(index.listOrders().length, 1);
+  });
+
+  void it("keeps its state through a resync whose reads fail, then matches a clean resync", async () => {
+    const file = tempFile();
+    const chain = new FakeChain(9);
+    chain.append([postOrder({ nonce: bytes32(0x51) }).log]); // 9
+    for (let i = 0; i < 4; i += 1) chain.append([]);
+    let failLogs = 0;
+    const flaky = wrapChain(chain, () => {
+      if (failLogs > 0) {
+        failLogs -= 1;
+        throw new RegistryRpcError("getLogs request failed or timed out");
+      }
+    });
+    const clock = { now: T0 + 60 };
+    const index = makeIndex([flaky], clock, { startBlock: 5, dataFile: file });
+    await index.poll();
+    assert.equal(index.listOrders().length, 1);
+    const before = readFileSync(file, "utf8");
+
+    // A reorg below every remembered block, with a new order and a cancel.
+    chain.reorgFrom(6);
+    chain.append([
+      postOrder({ nonce: bytes32(0x52) }).log,
+      orderCancelledLog(OTHER_MAKER, bytes32(0x13)),
+    ]); // 6
+    for (let i = 0; i < 8; i += 1) chain.append([]);
+    failLogs = 1;
+    await index.poll();
+    assert.ok(index.status().lastError !== null);
+    assert.equal(index.status().resyncs, 0);
+    assert.equal(index.listOrders().length, 1);
+    assert.equal(readFileSync(file, "utf8"), before);
+
+    await index.poll();
+    assert.equal(index.status().lastError, null);
+    assert.equal(index.status().resyncs, 1);
+    const clean = makeIndex([chain], clock, { startBlock: 5 });
+    await clean.poll();
+    assert.deepEqual(index.listOrders(), clean.listOrders());
+    assert.deepEqual(index.withdrawals(), clean.withdrawals());
+    assert.equal(index.listOrders().length, 1);
+    assert.equal(index.withdrawals().length, 1);
+    assert.deepEqual(index.status().cursor, clean.status().cursor);
+
+    // The snapshot on disk holds the same records (confirmations are live).
+    const records = (target: RegistryIndex) => ({
+      orders: target.listOrders().map((order) => ({
+        ...order,
+        source: { ...order.source, confirmations: 0 },
+      })),
+      withdrawals: target.withdrawals(),
+      cursor: target.status().cursor,
+    });
+    const reloaded = makeIndex([chain], clock, {
+      startBlock: 5,
+      dataFile: file,
+    });
+    assert.deepEqual(records(reloaded), records(index));
   });
 });

@@ -44,6 +44,7 @@ import {
   type RegistryTermPolicy,
 } from "./registry-payload.js";
 import {
+  RegistryRpcBoundError,
   RegistryRpcError,
   type RegistryRpc,
   type RegistryRpcLog,
@@ -449,7 +450,12 @@ export class RegistryIndex {
     const marks = [...this.ancestors].reverse();
     for (const mark of marks) {
       const block = await rpc.getBlock(mark.number);
-      if (block?.hash === mark.hash) return mark.number;
+      // A missing block is a lagging or broken node. Only another hash at the
+      // same height means the remembered block left the chain.
+      if (block === null) {
+        throw new RegistryRpcError("remembered block is missing");
+      }
+      if (block.hash === mark.hash) return mark.number;
     }
     return null;
   }
@@ -465,63 +471,96 @@ export class RegistryIndex {
     await this.verifyEndpoint(rpc, index);
     const head = await rpc.blockNumber();
     const safe = head - this.options.confirmations;
+    if (this.cursor !== null && safe < this.cursor.number) {
+      // A failover node that is behind: try the next endpoint, change nothing.
+      throw new RegistryRpcError("endpoint is behind the index");
+    }
     this.head = head;
     this.safeHead = safe;
     if (safe < 0) return;
 
+    // Nothing below changes state until every read of this poll succeeded.
     let from: number;
-    let rewound = false;
+    let rewind: "none" | "reorg" | "resync" = "none";
+    let common: number | null = null;
     if (this.cursor === null) {
       from = this.initialFrom(safe);
-      this.origin ??= from;
     } else {
-      const common = await this.commonPoint(rpc);
+      common = await this.commonPoint(rpc);
       if (common === null) {
         // Deeper than every remembered point: start over.
-        this.resyncs += 1;
-        this.log("registry reorg below every remembered block; resyncing");
-        this.retained = [];
-        this.ancestors = [];
-        this.cursor = null;
-        this.lastWindow.clear();
+        rewind = "resync";
         from = this.origin ?? this.initialFrom(safe);
-        rewound = true;
       } else {
-        if (common < this.cursor.number) {
-          this.reorgs += 1;
-          this.log(
-            `registry reorg: block ${String(this.cursor.number)} left the chain; re-reading from ${String(common)}`,
-          );
-          this.ancestors = this.ancestors.filter(
-            (mark) => mark.number <= common,
-          );
-          rewound = true;
-        }
+        if (common < this.cursor.number) rewind = "reorg";
         from = Math.max(
           this.origin ?? 0,
           common - this.limits.overlapBlocks + 1,
         );
       }
     }
+    const rewound = rewind !== "none";
+    const applyRewind = (): void => {
+      this.origin ??= from;
+      if (rewind === "resync") {
+        this.resyncs += 1;
+        this.log("registry reorg below every remembered block; resyncing");
+        this.retained = [];
+        this.ancestors = [];
+        this.cursor = null;
+        this.lastWindow.clear();
+      } else if (rewind === "reorg" && common !== null) {
+        const point = common;
+        this.reorgs += 1;
+        this.log(
+          `registry reorg: block ${String(this.cursor?.number)} left the chain; re-reading from ${String(point)}`,
+        );
+        this.ancestors = this.ancestors.filter((mark) => mark.number <= point);
+      }
+    };
     if (from > safe) {
-      if (rewound) this.refold(true);
+      applyRewind();
+      if (rewound) {
+        this.refold(true);
+        this.save();
+      }
       return;
     }
-    const to = Math.min(
+    const last = Math.min(
       safe,
       from + this.limits.blockRange * this.limits.maxChunksPerPoll - 1,
     );
-    const top = await rpc.getBlock(to);
+    const top = await rpc.getBlock(last);
     if (top === null) throw new RegistryRpcError("confirmed block is missing");
 
+    // At most maxChunksPerPoll accepted answers per poll, plus what it takes
+    // to get past the remembered common block (the overlap), so the cursor
+    // never moves below it. An answer over the byte or log bound halves the
+    // range, down to one block.
     const read: RegistryRpcLog[] = [];
-    for (let start = from; start <= to; start += this.limits.blockRange) {
-      const end = Math.min(to, start + this.limits.blockRange - 1);
-      const logs = await rpc.getLogs({
-        address: this.address,
-        fromBlock: start,
-        toBlock: end,
-      });
+    const floor = common === null ? from : Math.min(last, common);
+    let to = from - 1;
+    let span = this.limits.blockRange;
+    let reads = 0;
+    while (to < last && (reads < this.limits.maxChunksPerPoll || to < floor)) {
+      const start = to + 1;
+      const end = Math.min(last, start + span - 1);
+      let logs: RegistryRpcLog[];
+      try {
+        logs = await rpc.getLogs({
+          address: this.address,
+          fromBlock: start,
+          toBlock: end,
+        });
+      } catch (error) {
+        if (error instanceof RegistryRpcBoundError && end > start) {
+          span = Math.ceil((end - start + 1) / 2);
+          continue;
+        }
+        throw error;
+      }
+      reads += 1;
+      to = end;
       for (const log of logs) {
         if (log.address !== this.address) {
           throw new RegistryRpcError("getLogs answered another address");
@@ -548,9 +587,13 @@ export class RegistryIndex {
         throw new RegistryRpcError("a log's block changed while reading");
       }
     }
-    const again = await rpc.getBlock(to);
+    const again = await rpc.getBlock(last);
     if (again?.hash !== top.hash) {
       throw new RegistryRpcError("the chain moved while reading; retrying");
+    }
+    const reached = to === last ? top : await rpc.getBlock(to);
+    if (reached === null) {
+      throw new RegistryRpcError("confirmed block is missing");
     }
 
     const stored: StoredRegistryLog[] = read
@@ -571,6 +614,7 @@ export class RegistryIndex {
       throw new RegistryRpcError("getLogs answered a log twice");
     }
 
+    applyRewind();
     const window = new Map(stored.map((log) => [logId(log), log.blockNumber]));
     const previousWindow = [...this.lastWindow].filter(
       ([, block]) => block >= from,
@@ -585,10 +629,10 @@ export class RegistryIndex {
         .concat(stored);
     }
     this.lastWindow = window;
-    const moved = this.cursor?.hash !== top.hash;
-    this.cursor = { number: to, hash: top.hash };
+    const moved = this.cursor?.hash !== reached.hash;
+    this.cursor = { number: to, hash: reached.hash };
     if (this.ancestors.at(-1)?.number !== to) {
-      this.ancestors.push({ number: to, hash: top.hash });
+      this.ancestors.push({ number: to, hash: reached.hash });
       while (this.ancestors.length > this.limits.maxAncestors) {
         this.ancestors.shift();
       }
