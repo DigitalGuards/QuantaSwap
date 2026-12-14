@@ -393,4 +393,92 @@ describe("order-book runtime configuration", () => {
     ).join(",");
     assert.throws(() => readConfig({ ORDERBOOK_QUOTE_RESERVED: many }));
   });
+
+  void it("leaves the registry index off unless an address is set", () => {
+    assert.equal(readConfig({}).registry, null);
+    assert.throws(
+      () => readConfig({ ORDERBOOK_REGISTRY_RPC_URLS: "https://rpc.example" }),
+      /require ORDERBOOK_REGISTRY_ADDRESS/,
+    );
+    assert.throws(
+      () => readConfig({ ORDERBOOK_REGISTRY_WITHDRAW_SIGNED_ORDERS: "true" }),
+      /require ORDERBOOK_REGISTRY_ADDRESS/,
+    );
+  });
+
+  void it("reads the registry index settings with their defaults", () => {
+    const address = `Q${"Ab".repeat(64)}`;
+    const config = readConfig({
+      ORDERBOOK_DATA: "/data/orders.json",
+      ORDERBOOK_REGISTRY_ADDRESS: address,
+      ORDERBOOK_REGISTRY_RPC_URLS:
+        "https://rpc-a.example/rc1,http://rpc-b.example:8545",
+    });
+    assert.deepEqual(config.registry, {
+      address,
+      rpcUrls: ["https://rpc-a.example/rc1", "http://rpc-b.example:8545"],
+      confirmations: 3,
+      startBlock: null,
+      pollMs: 15_000,
+      withdrawSignedOrders: false,
+      dataFile: "/data/orders.json.registry",
+    });
+    const tuned = readConfig({
+      ORDERBOOK_REGISTRY_ADDRESS: address,
+      ORDERBOOK_REGISTRY_RPC_URLS: "https://rpc-a.example",
+      ORDERBOOK_REGISTRY_CONFIRMATIONS: "6",
+      ORDERBOOK_REGISTRY_START_BLOCK: "3682",
+      ORDERBOOK_REGISTRY_POLL_MS: "5000",
+      ORDERBOOK_REGISTRY_WITHDRAW_SIGNED_ORDERS: "true",
+    }).registry;
+    assert.ok(tuned !== null);
+    assert.equal(tuned.confirmations, 6);
+    assert.equal(tuned.startBlock, 3682);
+    assert.equal(tuned.pollMs, 5000);
+    assert.equal(tuned.withdrawSignedOrders, true);
+  });
+
+  void it("refuses malformed registry index settings", () => {
+    const address = `Q${"ab".repeat(64)}`;
+    const rpc = "https://rpc.example";
+    const bad: Record<string, string>[] = [
+      { ORDERBOOK_REGISTRY_ADDRESS: "Q12", ORDERBOOK_REGISTRY_RPC_URLS: rpc },
+      { ORDERBOOK_REGISTRY_ADDRESS: address },
+      {
+        ORDERBOOK_REGISTRY_ADDRESS: address,
+        ORDERBOOK_REGISTRY_RPC_URLS: "ftp://rpc.example",
+      },
+      {
+        ORDERBOOK_REGISTRY_ADDRESS: address,
+        ORDERBOOK_REGISTRY_RPC_URLS: "https://user:secret@rpc.example",
+      },
+      {
+        ORDERBOOK_REGISTRY_ADDRESS: address,
+        ORDERBOOK_REGISTRY_RPC_URLS:
+          "https://a.example,https://b.example,https://c.example,https://d.example,https://e.example",
+      },
+      {
+        ORDERBOOK_REGISTRY_ADDRESS: address,
+        ORDERBOOK_REGISTRY_RPC_URLS: rpc,
+        ORDERBOOK_REGISTRY_CONFIRMATIONS: "0",
+      },
+      {
+        ORDERBOOK_REGISTRY_ADDRESS: address,
+        ORDERBOOK_REGISTRY_RPC_URLS: rpc,
+        ORDERBOOK_REGISTRY_POLL_MS: "4999",
+      },
+      {
+        ORDERBOOK_REGISTRY_ADDRESS: address,
+        ORDERBOOK_REGISTRY_RPC_URLS: rpc,
+        ORDERBOOK_DATA: "/data/orders.json",
+        ORDERBOOK_FEDERATION_DATA: "/data/orders.json.registry",
+      },
+      {
+        ORDERBOOK_REGISTRY_ADDRESS: address,
+        ORDERBOOK_REGISTRY_RPC_URLS: rpc,
+        ORDERBOOK_FEDERATION_ONION_ONLY: "true",
+      },
+    ];
+    for (const env of bad) assert.throws(() => readConfig(env));
+  });
 });

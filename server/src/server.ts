@@ -11,7 +11,7 @@ import {
 } from "node:http";
 import { resolveClientIp } from "./client-ip.js";
 import { readConfig } from "./config.js";
-import { corsHeaders, preflightHeaders, type CorsMode } from "./cors.js";
+import { corsHeaders, corsMode, preflightHeaders } from "./cors.js";
 import {
   FederationFeed,
   FederationResponseTooLargeError,
@@ -42,6 +42,13 @@ import {
 } from "./admission.js";
 import { ApiError, OrderStore, OrderStorePersistenceError } from "./store.js";
 import { verifyOrderV1 } from "./order-signing.js";
+import { protocolV2Config } from "./protocol-v2-config.js";
+import {
+  RegistryIndex,
+  bookRegistryPolicy,
+  fillMatchesOrder,
+} from "./registry-index.js";
+import { HttpRegistryRpc } from "./registry-rpc.js";
 import { SpotPriceCache } from "./prices.js";
 import { LockSentTable, parseLockSentReport } from "./lock-sent.js";
 import { QuoteTable, RequestTable } from "./quotes.js";
@@ -651,6 +658,111 @@ const requestTable = new RequestTable({ now: bookClockS, quotes: quoteTable });
 // shows the lock. Memory only as well: see lock-sent.ts.
 const lockSentTable = new LockSentTable({ now: bookClockS });
 
+// Optional index of the on-chain OrderRegistry. Its records never enter the
+// signed book, the federation feed or /api/orders: they are served read-only
+// under /api/registry. Its snapshot sits beside the orders file, inside the
+// same single-writer lease, and is a cache rebuilt from the chain whenever it
+// is missing or unreadable, so a write the lease cannot vouch for is skipped
+// and never stops the book.
+const registryConfig = config.registry;
+const registryIndex =
+  registryConfig === null
+    ? null
+    : new RegistryIndex({
+        address: registryConfig.address,
+        endpoints: registryConfig.rpcUrls.map(
+          (url) =>
+            new HttpRegistryRpc(url, {
+              timeoutMs: 10_000,
+              maxResponseBytes: 32 * 1024 * 1024,
+              maxLogs: 5000,
+            }),
+        ),
+        expectedChainId: BigInt(protocolV2Config.qrlChainId),
+        expectedGenesisHash: protocolV2Config.qrlGenesisHash,
+        confirmations: registryConfig.confirmations,
+        startBlock: registryConfig.startBlock,
+        policy: bookRegistryPolicy,
+        dataFile: registryConfig.dataFile,
+        canWrite: () => {
+          try {
+            bookLease.assertOwned();
+            return true;
+          } catch {
+            return false;
+          }
+        },
+        log: (message) => {
+          console.warn(`[orderbook] ${message}`);
+        },
+      });
+let registryWithdrawnOrders = 0;
+
+/** The cross-effect, run after every registry poll while it is enabled. It
+ *  re-applies every retained withdrawal, so a signed order that arrives after
+ *  the on-chain cancel is closed on the next poll. */
+async function applyRegistryWithdrawals(): Promise<void> {
+  if (
+    registryIndex === null ||
+    registryConfig?.withdrawSignedOrders !== true ||
+    shuttingDown
+  ) {
+    return;
+  }
+  const withdrawals = registryIndex.withdrawals();
+  if (withdrawals.length === 0) return;
+  try {
+    // Closing a row rewrites the orders file, so ownership is proved first.
+    assertBookOwned();
+  } catch {
+    return;
+  }
+  let changed = 0;
+  for (const withdrawal of withdrawals) {
+    if (withdrawal.kind === "filled" && withdrawal.fill === undefined) continue;
+    const closed = store.withdrawForRegistry(
+      withdrawal.orderId.slice(2),
+      withdrawal.maker,
+      withdrawal.kind === "filled"
+        ? (bytes) => fillMatchesOrder(withdrawal, bytes)
+        : undefined,
+    );
+    if (closed) {
+      changed += 1;
+      console.info(
+        `[orderbook] registry ${withdrawal.kind} in block ${String(
+          withdrawal.source.blockNumber,
+        )} closed signed order ${withdrawal.orderId.slice(2, 18)}`,
+      );
+    }
+  }
+  if (changed === 0) return;
+  try {
+    await store.flush();
+    registryWithdrawnOrders += changed;
+  } catch (error) {
+    if (
+      error instanceof ProcessLeaseLostError ||
+      error instanceof ProcessLeaseUnverifiableError
+    ) {
+      return;
+    }
+    console.error(
+      "[orderbook] fatal persistence failure during a registry withdrawal",
+    );
+    initiateShutdown("storage failure", 1);
+  }
+}
+
+function registryStatus(): Record<string, unknown> {
+  if (registryIndex === null) return { enabled: false };
+  return {
+    ...registryIndex.status(),
+    withdrawSignedOrders: registryConfig?.withdrawSignedOrders === true,
+    withdrawnSignedOrders: registryWithdrawnOrders,
+  };
+}
+
 function bodyMember(body: Record<string, unknown>, key: string): unknown {
   return body[key];
 }
@@ -883,19 +995,6 @@ function requestOrigin(req: IncomingMessage): string | undefined {
   return typeof origin === "string" ? origin : undefined;
 }
 
-function corsMode(method: string, path: string): CorsMode {
-  return method === "GET" &&
-    (path === "/api/health" ||
-      path === "/api/status" ||
-      path === "/api/prices" ||
-      path === "/api/orders" ||
-      path === "/api/quotes" ||
-      path === "/api/orders/stream" ||
-      path === "/api/federation/v2/events")
-    ? "public-read"
-    : "configured-origin";
-}
-
 function applyHeaders(
   res: ServerResponse,
   headers: Record<string, string>,
@@ -1013,7 +1112,30 @@ async function dispatch(
         ...feedStatus,
       },
       federation: peerSync.status(),
+      registry: registryStatus(),
     });
+    return;
+  }
+  if (
+    method === "GET" &&
+    (path === "/api/registry/orders" || path === "/api/registry/makers")
+  ) {
+    // Read-only views of memory. They write nothing, so like /api/prices they
+    // are served without the ownership proof below.
+    if (registryIndex === null) {
+      throw new ApiError(404, "registry indexing is not enabled");
+    }
+    const position = {
+      registry: registryIndex.address,
+      ...registryIndex.position(),
+    };
+    sendJson(
+      res,
+      200,
+      path === "/api/registry/orders"
+        ? { ...position, orders: registryIndex.listOrders() }
+        : { ...position, makers: registryIndex.listMakers() },
+    );
     return;
   }
   if (method === "GET" && path === "/api/prices") {
@@ -1443,6 +1565,11 @@ server.keepAliveTimeout = 5000;
 server.maxRequestsPerSocket = 1000;
 serverConstructed = true;
 
+registryIndex?.start(
+  registryConfig?.pollMs ?? 15_000,
+  applyRegistryWithdrawals,
+);
+
 // Refresh the lease heartbeat so a book in another container can tell this one
 // still runs, and detect the moment the lease stops being ours. Started once
 // shutdown is usable; startup itself is far shorter than the lease lifetime.
@@ -1462,6 +1589,7 @@ function initiateShutdown(reason: string, exitCode = 0): void {
   console.log(`[orderbook] stopping (${reason})`);
 
   if (peerSyncTimer !== undefined) clearInterval(peerSyncTimer);
+  registryIndex?.stop();
   void peerTransport.close().catch((error: unknown) => {
     console.error(
       "[orderbook] federation transport shutdown error:",
