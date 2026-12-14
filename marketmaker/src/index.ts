@@ -370,7 +370,15 @@ async function main(): Promise<void> {
   await engine.tick();
   if (!control.stopping) {
     registryPublisher?.start();
-    tickTimer = setInterval(() => void engine.tick(), cfg.tickMs);
+    // A pass of the publisher right after each tick sends a fill the tick
+    // just signed before the next tick locks; it never waits on the tick.
+    tickTimer = setInterval(
+      () =>
+        void engine.tick().then(() => {
+          void registryPublisher?.pump();
+        }),
+      cfg.tickMs,
+    );
     if (requestMaker !== undefined) {
       log("request mode: publishing quotes and answering requests");
       pollTimer = setInterval(() => void pollRequests(), REQUEST_POLL_MS);

@@ -411,7 +411,7 @@ export class RegistryPublisher {
   }
 
   /** Stop the timer and wait, at most `waitMs`, for a pump in progress. */
-  async stop(waitMs = 25_000): Promise<void> {
+  async stop(waitMs = 10_000): Promise<void> {
     this.stopped = true;
     if (this.timer !== undefined) clearInterval(this.timer);
     const deadline = Date.now() + waitMs;
