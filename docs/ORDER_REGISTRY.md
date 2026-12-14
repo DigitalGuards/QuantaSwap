@@ -233,9 +233,13 @@ adds fills (`marketmaker/README.md`, "Publishing to the OrderRegistry").
 - **Transactions.** One sender account, one serialized nonce lane shared with
   the maker's HTLC sends, a journal of order ids, hashes, blocks and states
   beside the state file, re-sends for dropped transactions, fee bumps for
-  stuck ones, and `statusOf` as the answer after a revert. A configurable
-  number of blocks (3 by default) makes a transaction final for the kit's
-  counts. An hourly gas guard stops posts and fills; cancels go through.
+  stuck ones, and `statusOf` as the answer after a revert. A registry
+  transaction still stuck after its fee raises is replaced at its nonce with
+  an empty send, so the HTLC sends behind it are never held up. A cancel or
+  fill goes out only once its post is on chain. A configurable number of
+  blocks (3 by default) makes a transaction final for the kit's counts. An
+  hourly gas guard holds new posts until the window has room; cancels and
+  fills go through.
 - **Isolation.** The registry is a second transport. A registry or RPC failure
   is logged, counted in `/health` and retried with backoff, and never stops
   quoting or settlement.

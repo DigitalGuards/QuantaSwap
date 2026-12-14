@@ -39,6 +39,7 @@ import {
 } from "./registry-calls.js";
 import {
   RegistryNonceError,
+  RegistryRefusedError,
   RegistryRevertError,
   type RegistryChain,
 } from "./registry-chain.js";
@@ -99,6 +100,16 @@ export interface RegistryOp {
   gasUsed?: string;
   /** Reason code of a failed or skipped action. */
   reason?: string;
+  /** A zero-value send to the account that replaces this action's stuck
+   *  transaction at its nonce, until that nonce is mined. */
+  clear?: RegistryClear;
+}
+
+export interface RegistryClear {
+  hashes: string[];
+  tip: string;
+  maxFee: string;
+  sentAt: number;
 }
 
 export interface RegistryJournalRecord {
@@ -169,6 +180,9 @@ const isOpen = (op: RegistryOp | undefined): boolean =>
   (op.state === "queued" || op.state === "sent" || op.state === "mined");
 const onChain = (op: RegistryOp): boolean =>
   op.state === "mined" || op.state === "confirmed";
+/** The action was broadcast at least once, so it may be on chain. */
+const everSent = (op: RegistryOp): boolean =>
+  op.hashes.length > 0 || onChain(op);
 const short = (id: string): string => id.slice(2, 10);
 
 function safeInt(value: unknown): value is number {
@@ -234,6 +248,28 @@ function parseOp(raw: unknown): RegistryOp | null {
   if (safeInt(raw.sentAt)) op.sentAt = raw.sentAt;
   if (safeInt(raw.block)) op.block = raw.block;
   if (typeof raw.reason === "string") op.reason = raw.reason;
+  if (raw.clear !== undefined) {
+    const clear = raw.clear;
+    if (
+      !isRecord(clear) ||
+      !isArray(clear.hashes) ||
+      !clear.hashes.every((h) => typeof h === "string" && HASH_RE.test(h)) ||
+      typeof clear.tip !== "string" ||
+      !UINT_RE.test(clear.tip) ||
+      typeof clear.maxFee !== "string" ||
+      !UINT_RE.test(clear.maxFee) ||
+      !safeInt(clear.sentAt) ||
+      op.nonce === undefined
+    ) {
+      return null;
+    }
+    op.clear = {
+      hashes: clear.hashes.map(String),
+      tip: clear.tip,
+      maxFee: clear.maxFee,
+      sentAt: clear.sentAt,
+    };
+  }
   // An action that was being sent must still be able to be sent again.
   if (isOpen(op) && op.data === undefined) return null;
   if ((op.state === "sent" || op.state === "mined") && op.nonce === undefined) {
@@ -306,9 +342,14 @@ export class RegistryPublisher {
   private backoffUntil = 0;
   private failureStreak = 0;
   private guardTripped = false;
-  private readonly counts = { posted: 0, cancelled: 0, filled: 0, failures: 0 };
+  private readonly counts = {
+    posted: 0,
+    cancelled: 0,
+    filled: 0,
+    failures: 0,
+    cleared: 0,
+  };
   private lastError: { code: string; at: number } | null = null;
-  private stuckLogged = new Set<string>();
 
   constructor(private readonly opts: RegistryPublisherOptions) {
     this.load();
@@ -527,9 +568,10 @@ export class RegistryPublisher {
       if (!withdrawn) continue;
       if (record.post.state === "queued") {
         this.finish(record.post, "skipped", "withdrawn");
-        continue;
       }
-      if (!isOpen(record.post) && record.post.state !== "confirmed") continue;
+      // A post broadcast even once may be on chain: plan its cancel. The
+      // cancel waits for, or checks, the post's on-chain status.
+      if (!isOpen(record.post) && !everSent(record.post)) continue;
       if (record.expiresAt - now <= CANCEL_MIN_LIFE_S) continue;
       record.cancel = this.newOp(
         "cancel",
@@ -585,11 +627,10 @@ export class RegistryPublisher {
   ): void {
     if (!this.opts.cfg.fill || record.fill !== undefined) return;
     if (record.post.state === "queued") {
-      // Taken before the post went out: nothing on chain to close.
+      // Taken before the post went out: nothing new goes on chain.
       this.finish(record.post, "skipped", "taken");
-      return;
     }
-    if (!isOpen(record.post) && record.post.state !== "confirmed") return;
+    if (!isOpen(record.post) && !everSent(record.post)) return;
     let args;
     try {
       args = registryFillArgs(managed);
@@ -640,17 +681,33 @@ export class RegistryPublisher {
   }
 
   private hasWork(): boolean {
-    for (const { op } of this.ops()) if (isOpen(op)) return true;
+    for (const { op } of this.ops()) {
+      if (isOpen(op) || op.clear !== undefined) return true;
+    }
     return false;
   }
 
   private async refresh(now: number): Promise<void> {
+    let mined: bigint | undefined;
+    for (const { record, op } of [...this.ops()]) {
+      if (op.clear === undefined || op.nonce === undefined) continue;
+      mined ??= await this.opts.chain.minedNonce();
+      if (mined > BigInt(op.nonce)) {
+        delete op.clear;
+        this.counts.cleared += 1;
+        this.dirty = true;
+        this.opts.log(
+          `registry nonce ${op.nonce} (${op.kind} of order ${short(record.orderId)}) is mined; QRL sends of this account move again`,
+        );
+      } else if (now - op.clear.sentAt >= REPLACE_AFTER_S) {
+        await this.sendClear(op, now);
+      }
+    }
     const watched = [...this.ops()].filter(
       ({ op }) => op.state === "sent" || op.state === "mined",
     );
     if (watched.length === 0) return;
     const head = await this.opts.chain.blockNumber();
-    let mined: bigint | undefined;
     for (const { record, op } of watched) {
       let receipt = null;
       let hash = "";
@@ -701,11 +758,31 @@ export class RegistryPublisher {
       if (now - (op.sentAt ?? now) < STALE_SENT_S) continue;
       mined ??= await this.opts.chain.minedNonce();
       if (mined > BigInt(op.nonce ?? "0")) {
+        // The nonce is used. The receipt lookup above ran before the nonce
+        // read, so this transaction may have landed in between: look again.
+        let landed = false;
+        for (const candidate of op.hashes) {
+          if ((await this.opts.chain.receipt(candidate)) !== null) {
+            landed = true;
+            break;
+          }
+        }
+        if (landed) continue; // followed by the next pass
+        if (op.kind === "post") {
+          const status = await this.opts.chain.statusOf(record.orderId);
+          if (
+            status.status !== RegistryStatus.None &&
+            status.expiresAt === BigInt(record.expiresAt)
+          ) {
+            this.finish(op, "confirmed", "on-chain");
+            continue;
+          }
+        }
         // Another transaction of this account took the nonce: this one can
-        // never land. Send the action again if it is still worth it.
+        // never land. Send the action again if it is still worth it. Its
+        // hashes stay, so it still counts as broadcast.
         this.opts.lane.forget();
         this.noteFailure("dropped", now);
-        op.hashes = [];
         delete op.nonce;
         delete op.sentAt;
         delete op.gasLimit;
@@ -758,14 +835,14 @@ export class RegistryPublisher {
       const bumpedTip = (oldTip * 5n) / 4n + 1n;
       const bumpedFee = (oldMaxFee * 5n) / 4n + 1n;
       if (op.bumps >= MAX_FEE_BUMPS || bumpedTip > MAX_QRL_TIP_WEI) {
-        const key = `${record.orderId}:${op.kind}`;
-        if (!this.stuckLogged.has(key)) {
-          this.stuckLogged.add(key);
-          this.noteFailure("stuck", now);
-          this.opts.log(
-            `ATTENTION registry ${op.kind} of order ${short(record.orderId)} stays pending at nonce ${op.nonce} after ${op.bumps} fee raises; later QRL sends of this account wait behind it`,
-          );
-        }
+        // Settlement never waits on a registry transaction: give the action
+        // up and replace its nonce with a zero-value send to the account.
+        this.finish(op, "failed", "stuck");
+        this.noteFailure("stuck", now);
+        this.opts.log(
+          `ATTENTION registry ${op.kind} of order ${short(record.orderId)} still pending at nonce ${op.nonce} after ${op.bumps} fee raises; replacing it with an empty send so later QRL sends of this account are not held up`,
+        );
+        await this.sendClear(op, now);
         return;
       }
       if (bumpedTip > tip) tip = bumpedTip;
@@ -802,6 +879,56 @@ export class RegistryPublisher {
     });
   }
 
+  /** Replace the stuck transaction at `op.nonce` with a zero-value send to
+   *  the account, at 25% more than the last fee offered at that nonce. */
+  private async sendClear(op: RegistryOp, now: number): Promise<void> {
+    if (op.nonce === undefined) return;
+    const fees = await this.opts.chain.fees();
+    const lastTip = BigInt(op.clear?.tip ?? op.tip ?? "0");
+    const lastMaxFee = BigInt(op.clear?.maxFee ?? op.maxFee ?? "0");
+    let tip = (lastTip * 5n) / 4n + 1n;
+    if (fees.tip > tip) tip = fees.tip;
+    let maxFee = 2n * fees.baseFee + tip;
+    const bumpedFee = (lastMaxFee * 5n) / 4n + 1n;
+    if (bumpedFee > maxFee) maxFee = bumpedFee;
+    const nonce = BigInt(op.nonce);
+    await this.opts.lane.exclusive(async () => {
+      const signed = await this.opts.chain.signClear({
+        nonce,
+        maxFeePerGas: maxFee,
+        maxPriorityFeePerGas: tip,
+      });
+      op.clear = {
+        hashes: [...(op.clear?.hashes ?? []), signed.hash],
+        tip: tip.toString(),
+        maxFee: maxFee.toString(),
+        sentAt: now,
+      };
+      this.persist();
+      try {
+        await this.opts.chain.sendRaw(signed.raw);
+      } catch (error) {
+        this.noteFailure(errorCode(error), now);
+        this.opts.log(
+          `registry empty send at nonce ${op.nonce} refused, retried later: ${message(error)}`,
+        );
+      }
+    });
+  }
+
+  /** Whether a cancel or fill may go out given its post: "go" once the post
+   *  is on chain, "wait" while it may still land, "skip" when it never did. */
+  private async postGate(
+    record: RegistryJournalRecord,
+  ): Promise<"go" | "wait" | "skip"> {
+    const post = record.post;
+    if (onChain(post)) return "go";
+    if (isOpen(post) || post.clear !== undefined) return "wait";
+    if (!everSent(post)) return "skip";
+    const status = await this.opts.chain.statusOf(record.orderId);
+    return status.status === RegistryStatus.None ? "skip" : "go";
+  }
+
   // --- sending -------------------------------------------------------------------
 
   private async submit(now: number): Promise<void> {
@@ -831,17 +958,22 @@ export class RegistryPublisher {
         op.kind === "post" &&
         (record.cancel !== undefined || record.sawFill)
       ) {
-        if (record.cancel !== undefined) {
+        if (record.cancel !== undefined && !everSent(op)) {
           this.finish(record.cancel, "skipped", "unposted");
         }
         this.finish(op, "skipped", record.sawFill ? "taken" : "withdrawn");
         continue;
       }
-      // A cancel waits until its post is on chain: cancel() also accepts an
-      // id never posted, and that record would cost gas for nothing.
-      if (op.kind === "cancel" && !onChain(record.post)) {
-        if (!isOpen(record.post)) this.finish(op, "skipped", "unposted");
-        continue;
+      // A cancel or fill waits until its post is on chain: both calls also
+      // accept an id never posted, which would put a record there for
+      // nothing.
+      if (op.kind === "cancel" || op.kind === "fill") {
+        const gate = await this.postGate(record);
+        if (gate === "wait") continue;
+        if (gate === "skip") {
+          this.finish(op, "skipped", "unposted");
+          continue;
+        }
       }
       let estimate: bigint;
       try {
@@ -852,23 +984,32 @@ export class RegistryPublisher {
         continue;
       }
       const gasLimit = (estimate * 12n) / 10n;
-      if (op.kind !== "cancel") {
+      if (op.kind === "post") {
         if (
           this.spentLastHour(now).gas + gasLimit >
           this.opts.cfg.maxGasPerHour
         ) {
-          this.finish(op, "skipped", "guard");
+          // Wait for the hour's window to free room; a post whose order
+          // expires first is dropped.
+          const freesAt = this.guardFreesAt(now, gasLimit);
+          if (freesAt >= op.deadline) {
+            this.finish(op, "skipped", "guard");
+          } else {
+            op.reason = "guard";
+            op.nextAttemptAt = freesAt;
+            this.dirty = true;
+          }
           if (!this.guardTripped) {
             this.guardTripped = true;
             this.opts.log(
-              `registry spend guard reached (${this.opts.cfg.maxGasPerHour} gas per hour): posts and fills pause; cancels of posted orders continue`,
+              `registry spend guard reached (${this.opts.cfg.maxGasPerHour} gas per hour): posts wait; cancels and fills continue`,
             );
           }
           continue;
         }
         if (this.guardTripped) {
           this.guardTripped = false;
-          this.opts.log("registry spend guard clear: posts and fills resume");
+          this.opts.log("registry spend guard clear: posts resume");
         }
       }
       fees ??= await this.opts.chain.fees();
@@ -885,26 +1026,42 @@ export class RegistryPublisher {
             maxPriorityFeePerGas: tip,
           });
           op.state = "sent";
-          op.hashes = [signed.hash];
+          op.hashes.push(signed.hash);
           op.nonce = nonce.toString();
           op.sentAt = now;
           op.gasLimit = gasLimit.toString();
           op.tip = tip.toString();
           op.maxFee = maxFee.toString();
           op.bumps = 0;
-          try {
-            // On disk before the node sees it, so a restart follows this
-            // hash and never sends the action a second time.
-            this.persist();
-            await this.opts.chain.sendRaw(signed.raw);
-          } catch (error) {
+          const unsent = (): void => {
             op.state = "queued";
-            op.hashes = [];
+            op.hashes.pop();
             delete op.nonce;
             delete op.sentAt;
             delete op.gasLimit;
             this.dirty = true;
+          };
+          try {
+            // On disk before the node sees it, so a restart follows this
+            // hash and never sends the action a second time.
+            this.persist();
+          } catch (error) {
+            unsent();
             throw error;
+          }
+          try {
+            await this.opts.chain.sendRaw(signed.raw);
+          } catch (error) {
+            if (error instanceof RegistryRefusedError) {
+              unsent();
+              throw error;
+            }
+            // The node may hold it (a timeout, a lost answer): keep it as
+            // sent, with its hash and nonce, and follow it like any other.
+            this.noteFailure(errorCode(error), now);
+            this.opts.log(
+              `registry ${op.kind} of order ${short(record.orderId)}: broadcast outcome unknown (${message(error)}); following it`,
+            );
           }
         });
         inFlight += 1;
@@ -995,24 +1152,46 @@ export class RegistryPublisher {
     return { gas: minedGas + reserved, minedGas, wei };
   }
 
+  /** When the hour's window has room for `need` more gas. */
+  private guardFreesAt(now: number, need: bigint): number {
+    let excess =
+      this.spentLastHour(now).gas + need - this.opts.cfg.maxGasPerHour;
+    const entries = this.spend
+      .filter((entry) => entry.at > now - HOUR_S)
+      .sort((a, b) => a.at - b.at);
+    for (const entry of entries) {
+      excess -= BigInt(entry.gas);
+      if (excess <= 0n) return entry.at + HOUR_S + 1;
+    }
+    // Only transactions in flight fill the window: look again a slot later.
+    return now + REGISTRY_SLOT_S;
+  }
+
   private prune(now: number): void {
     const before = this.spend.length;
     this.spend = this.spend.filter((entry) => entry.at > now - HOUR_S);
     if (this.spend.length !== before) this.dirty = true;
     for (const [orderId, record] of this.records) {
       const open =
-        isOpen(record.post) || isOpen(record.cancel) || isOpen(record.fill);
+        isOpen(record.post) ||
+        isOpen(record.cancel) ||
+        isOpen(record.fill) ||
+        [record.post, record.cancel, record.fill].some(
+          (op) => op?.clear !== undefined,
+        );
       if (!open && now > record.expiresAt + RETAIN_AFTER_EXPIRY_S) {
         this.records.delete(orderId);
-        this.stuckLogged.delete(`${orderId}:post`);
-        this.stuckLogged.delete(`${orderId}:cancel`);
-        this.stuckLogged.delete(`${orderId}:fill`);
         this.dirty = true;
       }
     }
     if (this.records.size > MAX_RECORDS) {
       const closed = [...this.records.values()]
-        .filter((r) => !isOpen(r.post) && !isOpen(r.cancel) && !isOpen(r.fill))
+        .filter(
+          (r) =>
+            ![r.post, r.cancel, r.fill].some(
+              (op) => isOpen(op) || op?.clear !== undefined,
+            ),
+        )
         .sort((a, b) => a.expiresAt - b.expiresAt);
       for (const record of closed) {
         if (this.records.size <= MAX_RECORDS) break;

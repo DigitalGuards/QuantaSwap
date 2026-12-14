@@ -7,7 +7,7 @@ import { Web3, type Transaction } from "@theqrl/web3";
 import type { Config } from "./config.js";
 import { assertQip55ExecutionReady } from "./qip55.js";
 import { assertQrlRuntime, settlementGasLimit, type LegRpc } from "./htlc.js";
-import type { QrlNonceLane } from "./registry-lane.js";
+import { NonceInDoubtError, type QrlNonceLane } from "./registry-lane.js";
 
 /** Bound any promise so a hung library call cannot wedge the single-
  *  threaded tick. Used for @theqrl/web3, which takes no abort signal; the
@@ -363,25 +363,36 @@ export class QrlLeg implements LegSender {
     tx: Transaction,
     options: SendOptions,
   ): Promise<{ sending: ReturnType<Web3["qrl"]["sendTransaction"]> }> {
-    return lane.submit((nonce) => {
+    return lane.submit(async (nonce) => {
       const sending = this.web3.qrl.sendTransaction({ ...tx, nonce });
+      const node = { answered: false };
       const broadcast = new Promise<{
         sending: ReturnType<Web3["qrl"]["sendTransaction"]>;
       }>((resolve, reject) => {
         sending.on("transactionHash", (hash: unknown) => {
+          node.answered = true;
           reportSent(options, () => txHashHex(hash));
           resolve({ sending });
         });
         sending.then(
           () => {
+            node.answered = true;
             resolve({ sending });
           },
           (error: unknown) => {
+            node.answered = true;
             reject(error instanceof Error ? error : new Error(String(error)));
           },
         );
       });
-      return withTimeout(broadcast, this.netTimeoutMs, "qrl broadcast");
+      try {
+        return await withTimeout(broadcast, this.netTimeoutMs, "qrl broadcast");
+      } catch (error) {
+        // Timed out with the library still sending: the nonce stays taken
+        // until the send settles or the node counts it.
+        if (!node.answered) throw new NonceInDoubtError(error, broadcast);
+        throw error;
+      }
     });
   }
 }

@@ -18,6 +18,7 @@ import { qrvmSelector } from "./qrvmHtlc.js";
 import { RegistryStatus } from "./registry-calls.js";
 import {
   RegistryNonceError,
+  RegistryRefusedError,
   RegistryRevertError,
   type RegistryChain,
   type RegistryReceipt,
@@ -26,6 +27,7 @@ import {
 } from "./registry-chain.js";
 import { LOCAL_NONCE_TRUST_MS, QrlNonceLane } from "./registry-lane.js";
 import {
+  MAX_FEE_BUMPS,
   REPLACE_AFTER_S,
   RegistryPublisher,
   STALE_SENT_S,
@@ -36,6 +38,7 @@ const GAS: Record<string, bigint> = {
   post: 88_586n,
   cancel: 28_992n,
   fill: 74_627n,
+  clear: 21_000n,
 };
 const SELECTORS: Record<string, string> = {
   [qrvmSelector("post(bytes32,uint64,bytes)")]: "post",
@@ -62,6 +65,8 @@ class FakeRegistryChain implements RegistryChain {
   private readonly signed = new Map<string, FakeTx>();
   down = false;
   refuseSends = 0;
+  /** Broadcasts the node takes while the answer is lost (a timeout). */
+  loseAnswers = 0;
   calls: string[] = [];
   private counter = 0;
 
@@ -142,14 +147,37 @@ class FakeRegistryChain implements RegistryChain {
     return Promise.resolve({ raw, hash });
   }
 
+  signClear(tx: {
+    nonce: bigint;
+    maxFeePerGas: bigint;
+    maxPriorityFeePerGas: bigint;
+  }): Promise<SignedRegistryTx> {
+    this.use("signClear");
+    this.counter += 1;
+    const hash = `0x${createHash("sha512")
+      .update(`clear:${tx.nonce}:${tx.maxPriorityFeePerGas}:${this.counter}`)
+      .digest("hex")}`;
+    const raw = `0x${Buffer.from(`raw:${hash}`).toString("hex")}`;
+    this.signed.set(raw, {
+      ...tx,
+      data: "0x",
+      gas: 21_000n,
+      hash,
+      kind: "clear",
+    });
+    return Promise.resolve({ raw, hash });
+  }
+
   sendRaw(raw: string): Promise<void> {
     this.use("sendRaw");
     if (this.refuseSends > 0) {
       this.refuseSends -= 1;
-      return Promise.reject(new Error("HTTP 502"));
+      return Promise.reject(new RegistryRefusedError("insufficient funds"));
     }
     const tx = this.signed.get(raw);
     if (tx === undefined) return Promise.reject(new Error("unknown raw"));
+    const lost = this.loseAnswers > 0;
+    if (lost) this.loseAnswers -= 1;
     if (tx.nonce < this.minedCount) {
       return Promise.reject(new RegistryNonceError("nonce too low"));
     }
@@ -162,11 +190,15 @@ class FakeRegistryChain implements RegistryChain {
       }
     }
     this.pool.set(tx.nonce, tx);
+    if (lost) {
+      return Promise.reject(new Error("qrl_sendRawTransaction timed out"));
+    }
     return Promise.resolve();
   }
 
   /** The contract's effect of `data`, or null when it reverts. */
   private apply(data: string, dry: boolean): string | null {
+    if (data === "0x") return "clear";
     const kind = SELECTORS[data.slice(0, 10)];
     const orderId = `0x${data.slice(10, 74)}`;
     const record = this.statuses.get(orderId) ?? { status: 0, expiresAt: 0n };
@@ -746,5 +778,129 @@ void describe("registry failure isolation", () => {
     });
     await publisher.pump();
     assert.equal(publisher.health().queued, 0);
+  });
+});
+
+void describe("registry review fixes", () => {
+  void it("replaces a registry nonce stuck past every fee raise, so a later QRL send is not held up past the bound", async () => {
+    const r = await rig();
+    await r.h.engine.tick();
+    await r.publisher.pump();
+    const first = r.chain.pool.get(0n);
+    assert.equal(first?.kind, "post");
+    // The node keeps it pending at any fee: nothing is mined.
+    const bound = REPLACE_AFTER_S * (MAX_FEE_BUMPS + 1);
+    for (let waited = 0; waited < bound; waited += REPLACE_AFTER_S) {
+      r.h.advance(REPLACE_AFTER_S);
+      await r.publisher.pump();
+    }
+    const replaced = r.chain.pool.get(0n);
+    assert.equal(replaced?.kind, "clear", "an empty send holds the nonce");
+    const post = r
+      .records()
+      .find((x) => x.post.nonce === "0" && x.post.reason === "stuck");
+    assert.ok(post !== undefined, "the post is given up");
+    assert.equal(post.post.state, "failed");
+    assert.equal(r.h.health.snapshot().registry.lastError, "stuck");
+    // A settlement send after it takes the next nonce and mines with it.
+    const settlement = await r.lane.submit((nonce) => {
+      r.chain.pool.set(nonce, {
+        data: "0x01",
+        nonce,
+        gas: 21_000n,
+        maxFeePerGas: TIP * 2n,
+        maxPriorityFeePerGas: TIP,
+        hash: `0x${"5e".repeat(64)}`,
+        kind: "htlc",
+      });
+      return Promise.resolve(nonce);
+    });
+    r.chain.mine();
+    assert.ok(
+      r.chain.mined.some((tx) => tx.kind === "htlc" && tx.nonce === settlement),
+    );
+    await r.publisher.pump();
+    assert.equal(r.h.health.snapshot().registry.cleared, 2);
+  });
+
+  void it("follows a post whose broadcast answer was lost, and cancels it on withdrawal", async () => {
+    const r = await rig();
+    await r.h.engine.tick();
+    r.chain.loseAnswers = 2;
+    await r.publisher.pump();
+    assert.equal(r.chain.pool.size, 2, "the node took both");
+    assert.ok(
+      r
+        .records()
+        .every((x) => x.post.state === "sent" && x.post.hashes.length === 1),
+    );
+    const [order] = r.h.state.all();
+    assert.ok(order !== undefined);
+    r.h.state.delete(order.id);
+    await r.publisher.pump();
+    await settle(r); // posts confirmed; the cancel goes out
+    await settle(r); // the cancel lands
+    assert.equal(
+      r.chain.statuses.get(`0x${order.id}`)?.status,
+      RegistryStatus.Cancelled,
+      "a withdrawn order does not stay open on chain",
+    );
+  });
+
+  void it("holds a fill until its post is on chain", async () => {
+    const r = await rig();
+    await r.h.engine.tick();
+    await r.publisher.pump(); // posts sent, not mined
+    const target = r.h.state.all().find((o) => o.direction === "eth->qrl");
+    assert.ok(target !== undefined);
+    const row = r.h.book.orders.get(target.id);
+    assert.ok(row !== undefined);
+    r.h.book.addIntent(
+      row.id,
+      r.h.taker.signFillIntentV1({
+        order: row.signed,
+        orderDigest: row.digest,
+        takerEthAccount: TAKER_ETH,
+        releaseSecret: randomBytes32(),
+        issuedAt: r.h.now,
+      }),
+    );
+    await r.h.engine.tick();
+    await r.publisher.pump();
+    assert.deepEqual(
+      r.chain.kinds(r.chain.pool.values()).filter((k) => k === "fill"),
+      [],
+      "no fill ahead of its post",
+    );
+    assert.equal(stateOf(r, target.id).fill?.state, "queued");
+    await settle(r); // the post lands; the fill goes out
+    assert.ok(r.chain.kinds(r.chain.pool.values()).includes("fill"));
+    await settle(r);
+    assert.equal(
+      r.chain.statuses.get(`0x${target.id}`)?.status,
+      RegistryStatus.Filled,
+    );
+  });
+
+  void it("re-queues a post the guard held until the hour's window frees room", async () => {
+    const r = await rig({ maxGasPerHour: 250_000n });
+    await r.h.engine.tick();
+    await r.publisher.pump();
+    await settle(r); // 2 x 88,586 gas mined now
+    const minedAt = r.h.now;
+    r.h.advance(2_400);
+    await r.h.engine.tick(); // the old orders expired; new ones listed
+    await r.publisher.pump();
+    const held = r
+      .records()
+      .filter((x) => x.post.state === "queued" && x.post.reason === "guard");
+    assert.ok(held.length >= 1, "held, not dropped");
+    assert.ok(held.every((x) => x.post.nextAttemptAt === minedAt + 3_601));
+    r.h.advance(minedAt + 3_601 - r.h.now);
+    await r.publisher.pump();
+    const sent = new Set(
+      [...r.chain.pool.values()].map((tx) => tx.data.slice(10, 74)),
+    );
+    assert.ok(held.some((x) => sent.has(x.orderId.slice(2))));
   });
 });

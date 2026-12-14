@@ -584,7 +584,7 @@ is logged, counted and retried with backoff while the maker keeps working.
 | `MM_REGISTRY_ADDRESS` | empty (off) | The OrderRegistry on the QRL network of this deployment. RC1: see `docs/DEPLOYMENTS.md`. |
 | `MM_REGISTRY_POST` | `false` | Post each public order and cancel it on chain when the maker withdraws it. |
 | `MM_REGISTRY_FILL` | `false` | Record each fill the maker accepts. Needs `MM_REGISTRY_POST=true`. |
-| `MM_REGISTRY_MAX_GAS_PER_HOUR` | `20000000` | Spend guard over the last hour of posts and fills. Minimum 250000. |
+| `MM_REGISTRY_MAX_GAS_PER_HOUR` | `20000000` | Spend guard: posts wait while the last hour's registry gas would pass it. Minimum 250000. |
 | `MM_REGISTRY_CONFIRMATIONS` | `3` | Blocks before a registry transaction counts as final (1 to 64). |
 
 The maker refuses to start when the settings disagree: a switch without an
@@ -618,16 +618,28 @@ to the state file (`<MM_STATE_FILE>.registry`), so a restart neither posts an
 order twice nor forgets a cancel. A transaction the node dropped is signed
 again, one stuck in the pool for 5 minutes is replaced with a 25% higher fee
 (at most 4 times), and after a revert the record's on-chain status decides
-whether the action already happened.
+whether the action already happened. A broadcast whose answer was lost is
+followed as sent, and a withdrawn order whose post was ever broadcast gets a
+cancel once its post is on chain. A fill also waits for its post.
 
-When the guard is reached the kit stops posting and recording fills, logs it
-once, and starts again when the hour's spend falls below the limit. Cancels
-are not counted against it: a withdrawn order should not stay open on chain.
+Settlement never waits on the registry. A registry transaction still pending
+after its 4 fee raises (25 minutes), or whose next raise would pass the kit's
+50 gwei tip cap, is given up: the kit replaces it at its nonce with a
+zero-value send to its own account at a higher fee, so the HTLC sends queued
+behind it can mine. `/health` shows it as a failure with the code `stuck`,
+and `cleared` counts such nonces once mined. A settlement send that times out
+keeps its nonce reserved, so a registry transaction never takes a nonce that
+send may still use.
+
+When the guard is reached the kit holds new posts, logs it once, and sends
+each held post when the hour's window has room for it; a post whose order
+would expire first is dropped. Cancels and fills always go out: a withdrawn
+order should not stay open on chain, and a fill closes an order the maker
+already took. Their gas still counts in the hour's spend.
 
 Costs on the QRL v2.0 RC1 Testnet. The kit signs registry transactions with
-the same fee policy as its HTLC sends (a 2.5 gwei tip at least), so a stuck
-registry transaction never holds up a settlement transaction behind it. The
-base fee there is a few wei.
+the same fee policy as its HTLC sends (a 2.5 gwei tip at least). The base fee
+there is a few wei.
 
 | Call | Gas | Quanta at 2.5 gwei |
 |---|---|---|
@@ -642,7 +654,7 @@ near expiry need none. The default guard of 20 million gas an hour leaves room
 for repricing and fills on top of that ladder.
 
 `/health` carries a `registry` block: `enabled`, `posting`, `recordingFills`,
-`posted`, `cancelled`, `filled` (confirmed counts since start), `failures`,
+`posted`, `cancelled`, `filled` (confirmed counts since start), `failures`, `cleared`,
 `queued`, `pending`, `gasSpentLastHour`, `weiSpentLastHour`,
 `gasLimitPerHour`, `guardTripped`, `lastError` (a short code) and
 `lastErrorAt`. It never changes the health status.

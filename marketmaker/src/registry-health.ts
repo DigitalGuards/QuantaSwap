@@ -11,6 +11,8 @@ export interface RegistryHealth {
   cancelled: number;
   filled: number;
   failures: number;
+  /** Stuck registry nonces replaced with an empty send and since mined. */
+  cleared: number;
   /** Actions waiting to be sent, and transactions sent but not confirmed. */
   queued: number;
   pending: number;
@@ -30,6 +32,7 @@ export const DISABLED_REGISTRY_HEALTH: RegistryHealth = {
   cancelled: 0,
   filled: 0,
   failures: 0,
+  cleared: 0,
   queued: 0,
   pending: 0,
   gasSpentLastHour: 0,

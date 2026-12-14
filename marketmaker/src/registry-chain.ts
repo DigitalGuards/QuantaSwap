@@ -53,8 +53,17 @@ export interface RegistryChain {
   /** The latest base fee and the tip to offer. */
   fees(): Promise<{ baseFee: bigint; tip: bigint }>;
   sign(tx: RegistryTxFields): Promise<SignedRegistryTx>;
+  /** Sign a zero-value send to the account itself at `nonce`: it takes the
+   *  place of a registry transaction stuck in the pool. */
+  signClear(tx: {
+    nonce: bigint;
+    maxFeePerGas: bigint;
+    maxPriorityFeePerGas: bigint;
+  }): Promise<SignedRegistryTx>;
   /** Broadcast a signed transaction. A node that already holds it counts
-   *  as sent; RegistryNonceError marks a nonce the node refused. */
+   *  as sent. RegistryRefusedError (and RegistryNonceError, a nonce the node
+   *  refused) means the node answered and does not hold it; any other error
+   *  leaves the outcome unknown. */
   sendRaw(raw: string): Promise<void>;
 }
 
@@ -62,7 +71,11 @@ export class RegistryRevertError extends Error {
   override readonly name = "RegistryRevertError";
 }
 
-export class RegistryNonceError extends Error {
+export class RegistryRefusedError extends Error {
+  override readonly name: string = "RegistryRefusedError";
+}
+
+export class RegistryNonceError extends RegistryRefusedError {
   override readonly name = "RegistryNonceError";
 }
 
@@ -238,6 +251,36 @@ export class Web3RegistryChain implements RegistryChain {
     return { raw: signed.rawTransaction, hash: hash.toLowerCase() };
   }
 
+  async signClear(tx: {
+    nonce: bigint;
+    maxFeePerGas: bigint;
+    maxPriorityFeePerGas: bigint;
+  }): Promise<SignedRegistryTx> {
+    const gas = quantity(
+      await this.call("qrl_estimateGas", [
+        { from: this.account, to: this.account, value: "0x0" },
+      ]),
+      "gas estimate",
+    );
+    const signed = await this.web3.qrl.accounts.signTransaction(
+      {
+        from: this.account,
+        to: this.account,
+        value: 0n,
+        nonce: tx.nonce,
+        gas,
+        maxFeePerGas: tx.maxFeePerGas,
+        maxPriorityFeePerGas: tx.maxPriorityFeePerGas,
+        chainId: this.opts.chainId,
+        type: 2n,
+      },
+      this.opts.hexseed,
+    );
+    const hash = txHashHex(signed.transactionHash);
+    if (!HASH_RE.test(hash)) throw new Error("signed transaction lacks a hash");
+    return { raw: signed.rawTransaction, hash: hash.toLowerCase() };
+  }
+
   async sendRaw(raw: string): Promise<void> {
     try {
       await this.call("qrl_sendRawTransaction", [raw]);
@@ -249,7 +292,7 @@ export class Web3RegistryChain implements RegistryChain {
       ) {
         throw new RegistryNonceError(error.message);
       }
-      throw error;
+      throw new RegistryRefusedError(error.message);
     }
   }
 }

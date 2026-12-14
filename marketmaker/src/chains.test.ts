@@ -30,8 +30,10 @@ const GWEI = 1_000_000_000n;
 
 let tipAnswer: { result?: unknown; error?: { code: number; message: string } };
 /** Node faults a test injects per method; cleared before each test. */
-type NodeFault = "revert" | "http502";
+type NodeFault = "revert" | "http502" | "hang";
 let faults: Partial<Record<string, NodeFault>> = {};
+/** Answers held back by a "hang" fault, released by the test. */
+let held: (() => void)[] = [];
 let methods: string[] = [];
 let rawTx: string | undefined;
 /** Every raw transaction the node was handed, in order. */
@@ -175,7 +177,7 @@ function decodeType2Head(raw: string): {
   };
 }
 
-function newLeg(lane?: QrlNonceLane): QrlLeg {
+function newLeg(lane?: QrlNonceLane, netTimeoutMs = 5_000): QrlLeg {
   const signer = MLDSA87.newWallet();
   const htlc = MLDSA87.newWallet();
   try {
@@ -185,7 +187,7 @@ function newLeg(lane?: QrlNonceLane): QrlLeg {
         qrlHexseed: signer.getHexExtendedSeed(),
         qrlHtlc: canonicalQip55QrlAddress(htlc.getAddressStr()),
         qrlChainId: protocolV2Config.qrlChainId,
-        netTimeoutMs: 5_000,
+        netTimeoutMs,
         txTimeoutMs: 5_000,
       },
       lane,
@@ -221,6 +223,19 @@ describe("QrlLeg fee inputs", () => {
             res.end("<html><body>Bad gateway</body></html>");
             return;
           }
+          if (faults[method] === "hang") {
+            held.push(() => {
+              res.writeHead(200, { "Content-Type": "application/json" });
+              res.end(
+                JSON.stringify({
+                  jsonrpc: "2.0",
+                  id,
+                  error: { code: -32000, message: "refused late" },
+                }),
+              );
+            });
+            return;
+          }
           const reply = JSON.stringify({
             jsonrpc: "2.0",
             id,
@@ -252,6 +267,7 @@ describe("QrlLeg fee inputs", () => {
   beforeEach(() => {
     tipAnswer = { result: "0x9502f900" }; // 2.5 gwei
     faults = {};
+    held = [];
     methods = [];
     rawTx = undefined;
     rawTxs = [];
@@ -371,6 +387,24 @@ describe("QrlLeg fee inputs", () => {
     pending = 10n;
     await assert.rejects(leg.send("0x", 0n), /captured by test/);
     assert.equal(decodeType2Head(rawTx ?? "").nonce, 10n);
+  });
+
+  void it("keeps a timed-out settlement nonce away from the registry until that send settles", async () => {
+    const lane = new QrlNonceLane(() => Promise.resolve(7n));
+    const leg = newLeg(lane, 300);
+    faults.qrl_sendRawTransaction = "hang";
+    await assert.rejects(leg.send("0x", 0n), /qrl broadcast timed out/);
+    assert.equal(held.length, 1, "the library still waits on its broadcast");
+    // The node does not count nonce 7 yet, and the send may still land.
+    assert.equal(
+      await lane.submit((nonce) => Promise.resolve(nonce)),
+      8n,
+      "the registry never gets the nonce a settlement send may still use",
+    );
+    // The late answer refuses it: nonce 7 is free again.
+    for (const release of held) release();
+    await until(() => false, 50);
+    assert.equal(await lane.submit((nonce) => Promise.resolve(nonce)), 7n);
   });
 
   it("tips the node's suggestion with 2x base-fee headroom", async () => {
