@@ -34,14 +34,20 @@ https://shorscan.com. The Sepolia leg keeps HTLCv3 at
   a maker state file or a browser swap record of the previous network is refused or left
   untouched, and needs fresh state on RC1.
 - The OrderRegistry (#176) exists only on chain 3151910, see below. It is not deployed on RC1,
-  and no client reads it.
+  and no client reads it. Its source changed after that instance (`OrderFilled` names its last
+  field `fillData`, and `intent()` refuses a zero order id), so RC1 gets a fresh deployment of
+  the current source; `docs/ORDER_REGISTRY.md` lists the changes. `scripts/smoke-registry-qrl.js`
+  deploys it and prints the gas used per call with real-size payloads, for this file.
 
 ## OrderRegistry on the QRL 2.0 test network, deployed 2026-12-11 (previous network)
 
 Deployed on chain 3151910 only; there is no RC1 deployment.
 
-`contracts/hyperion/OrderRegistry.hyp` from dev `dd18cba` (#176), model in
-`docs/ORDER_REGISTRY.md`. Clients do not read it yet.
+`contracts/hyperion/OrderRegistry.hyp` from dev `dd18cba` (#176), the previous source: the
+current source differs (see the RC1 section above), so this instance's ABI and runtime are not
+the current artifact's. Its ABI names the last `OrderFilled` field `fill`; the event signature
+and topic 0 are the same as the current source's. Model in `docs/ORDER_REGISTRY.md`. Clients do
+not read it yet.
 
 - QRL target: Hyperion `0.4.0+commit.52ac0409`, `viaIR: true`, optimizer 200 runs. QRVM-512
   runtime 2,393 bytes, SHA-256 `ad2e3a4391ebc9d0aed7cace1786915f198cef682542ed58203e92df24be597b`.

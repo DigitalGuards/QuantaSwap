@@ -242,6 +242,13 @@ async function main() {
     );
     await reverts(as(reg, carol).intent(ethers.ZeroAddress, orderId, id(), t, "0x01"), "InvalidParams", "zero maker");
     await reverts(as(reg, carol).intent(alice.address, orderId, ethers.ZeroHash, t, "0x01"), "InvalidParams", "zero id");
+    // A zero order id can never be Open; the call names the bad parameter
+    // before it reads any record.
+    await reverts(
+      as(reg, carol).intent(alice.address, ethers.ZeroHash, id(), t, "0x01"),
+      "InvalidParams",
+      "zero order id"
+    );
     await reverts(as(reg, carol).intent(alice.address, orderId, id(), t, "0x"), "InvalidParams", "empty");
     await reverts(
       as(reg, carol).intent(alice.address, orderId, id(), t, payload(MAX_PAYLOAD + 1)),
@@ -266,8 +273,9 @@ async function main() {
     assertEq(ev.args.taker, carol.address, "the fill names its taker");
     assertEq(ev.args.intentId, intentId, "intentId");
     assertEq(ev.args.hashlock, hashlock, "hashlock");
-    // args.fill would hit ethers Result.fill(); read the field by position.
-    assertEq(ev.args[5], fillData, "payload");
+    // Named fillData: a field called `fill` would hit ethers Result.fill().
+    assertEq(ev.args.fillData, fillData, "payload by name");
+    assertEq(typeof ev.args.fill, "function", "Result.fill stays the array method");
     assertEq((await status(reg, alice.address, orderId)).s, FILLED, "Filled");
     await reverts(as(reg, alice).fill(orderId, id(), carol.address, id(), "0x01"), "AlreadyFinal", "second fill");
     await reverts(as(reg, alice).cancel(orderId), "AlreadyFinal", "cancel after fill");

@@ -15,16 +15,20 @@ pragma hyperion >=0.0;
  *   - Every maker has its own namespace: records are keyed by
  *     (maker = msg.sender, orderId). Nobody can post, cancel or fill inside
  *     another maker's namespace, so an order id cannot be squatted.
- *   - Order, intent and fill payloads are opaque bytes (the canonical
- *     OrderV2 / FillIntentV2 / FillV2 wire forms). They live only in event
- *     logs. Clients decode and verify them, and ignore a record whose payload
- *     names a maker account other than the poster or whose derived id differs
- *     from `orderId`.
+ *   - Order, intent and fill payloads are opaque bytes: the unsigned
+ *     canonical OrderV2 / FillIntentV2 / FillV2 message bytes. The poster's
+ *     QRL transaction (msg.sender) authenticates them, so no ML-DSA-87
+ *     signature travels with them (a signature and public key alone are
+ *     7,219 bytes). They live only in event logs. Clients decode and verify
+ *     them, and ignore a record whose payload disagrees with its event: the
+ *     poster's account, the derived `orderId`, the expiry, and for a fill the
+ *     taker, intent id and hashlock (docs/ORDER_REGISTRY.md lists each check).
  *   - Status is a one-way machine: None -> Open -> (Cancelled | Filled), plus
  *     None -> Cancelled (pre-emptive cancel of an order published elsewhere)
  *     and None -> Filled (finalising an order published elsewhere; the
- *     contract never saw that order's expiry, so readers check it from the
- *     signed payload). A record never reopens; a maker that still wants to
+ *     contract never saw that order's expiry, so readers take the deadline
+ *     from the maker's own fill payload, which the maker's transaction
+ *     authenticates). A record never reopens; a maker that still wants to
  *     quote posts a new order.
  *   - At most one fill per (maker, orderId), enforced here: this is the
  *     on-chain form of "two distinct fills are equivocation". The fill names
@@ -72,7 +76,7 @@ contract OrderRegistry {
         address indexed taker,
         bytes32 intentId,
         bytes32 hashlock,
-        bytes fill
+        bytes fillData
     );
     event MakerEndpoint(address indexed maker, uint64 expiresAt, bytes endpoint);
 
@@ -119,7 +123,9 @@ contract OrderRegistry {
         uint64 expiresAt,
         bytes calldata intentData
     ) external {
-        if (maker == address(0) || intentId == bytes32(0) || intentData.length == 0) revert InvalidParams();
+        if (maker == address(0) || orderId == bytes32(0) || intentId == bytes32(0) || intentData.length == 0) {
+            revert InvalidParams();
+        }
         if (intentData.length > MAX_PAYLOAD_BYTES) revert PayloadTooLarge();
         Record storage r = _records[maker][orderId];
         if (r.status != Status.Open) revert NotOpen();
@@ -136,7 +142,9 @@ contract OrderRegistry {
     ///      The taker is protected by the HTLCs (it never locks unless it
     ///      agrees), and readers match the fill to its counterparty through
     ///      `taker`. For an id never posted here the contract has no expiry to
-    ///      check; readers verify the signed order in `fillData`.
+    ///      check; readers take the deadline (`respondBy`) from the maker's
+    ///      own FillV2 payload in `fillData`, which this transaction
+    ///      authenticates.
     function fill(
         bytes32 orderId,
         bytes32 intentId,
