@@ -438,7 +438,7 @@ fill-intent caps included:
 
 | Class                    | Limit    | Notes                                          |
 | ------------------------ | -------- | ---------------------------------------------- |
-| Reads (`GET`)            | 1440/min | heartbeats count as reads despite being `POST` |
+| Reads (`GET`)            | 1440/min | heartbeats count as reads despite being `POST`; `/registry/*` included |
 | Mutations (other `POST`) | 120/min  |                                                |
 
 Take and FillIntent caps, per IP (fairness for shared demo liquidity, not
@@ -612,8 +612,107 @@ All `*At` fields are Unix milliseconds. Federation-wide state is `disabled`,
 `degraded`, or `stale`. The peer id is the public label at the same position in
 `ORDERBOOK_FEDERATION_PEER_IDS`, or `peer-N` when no labels are configured.
 Status omits peer URLs, raw cursors, feed ids, errors, file paths, orders,
-accounts, and capabilities. `GET /status` allows wildcard read CORS and uses
-`Cache-Control: no-store`.
+accounts, and capabilities. The one exception is the optional `registry`
+block below: it carries only public chain data (the registry address, block
+numbers and hashes) and fixed error text. `GET /status` allows wildcard read
+CORS and uses `Cache-Control: no-store`.
+
+`registry` reports the optional OrderRegistry index (`docs/ORDER_REGISTRY.md`,
+"Indexing"). It is `{"enabled": false}` unless the operator configured one;
+otherwise:
+
+```jsonc
+{
+  "enabled": true,
+  "address": "Qfff5...",
+  "confirmations": 3,
+  "endpoint": 1,          // position of the RPC endpoint in use, from 1
+  "endpoints": 2,
+  "head": 3712,           // newest block the endpoint reported
+  "confirmedHead": 3709,  // head minus confirmations
+  "cursor": { "number": 3709, "hash": "0x..." }, // last block read
+  "lag": 0,               // confirmedHead minus cursor
+  "lastPollAt": 1797236863000,
+  "lastSuccessAt": 1797236863000,
+  "lastError": null,      // or { "at": ..., "message": "endpoint 1: ..." }
+  "lastSaveError": null,
+  "reorgs": 0,
+  "resyncs": 0,
+  "records": { "orders": 2, "openOrders": 0, "intents": 0, "terminals": 0, "makers": 1 },
+  "refused": 1,           // records that failed a reader check
+  "capped": 0,            // records dropped by a retention cap
+  "unverifiedFills": 0,   // fills that closed an order but failed a payload check
+  "withdrawSignedOrders": false,
+  "withdrawnSignedOrders": 0
+}
+```
+
+An RPC failure shows in `lastError` with a fixed message and leaves `status`,
+`/health` and the signed book unchanged. The message names the endpoint by its
+position in the configured list.
+
+### `GET /registry/orders`: orders indexed from the OrderRegistry
+
+Answers `404 {"error":"registry indexing is not enabled"}` unless the operator
+configured the registry index. Otherwise it lists the open, unexpired orders
+the index read from confirmed `OrderPosted` logs that passed every reader
+check, newest first:
+
+```jsonc
+{
+  "registry": "Qfff5...",
+  "chainId": "32382",
+  "head": 3712,
+  "confirmedHead": 3709,
+  "cursor": { "number": 3709, "hash": "0x..." },
+  "orders": [
+    {
+      "orderId": "0xa20e...",      // bytes32, derived from maker and nonce
+      "maker": "Q6153...",
+      "orderDigest": "0x...",      // SHA-256 of the payload
+      "expiresAt": 1797238000,
+      "order": { "direction": "eth->qrl", ... }, // the decoded OrderV2 terms
+      "payload": "0x...",          // the canonical OrderV2 bytes, as posted
+      "source": {
+        "blockNumber": 3683,
+        "blockHash": "0x...",
+        "blockTimestamp": 1797235072,
+        "transactionHash": "0x...",
+        "logIndex": 0,
+        "confirmations": 29
+      }
+    }
+  ]
+}
+```
+
+These orders are a separate, read-only view. They never appear in
+`GET /orders`, the SSE stream or the federation feed, and this book accepts no
+intent or fill for them: the registry and the HTLCs carry those. An order
+leaves the list once it expires or a confirmed `OrderCancelled` or
+`OrderFilled` for it is read. Wildcard read CORS, `Cache-Control: no-store`.
+
+### `GET /registry/makers`: maker endpoints from the OrderRegistry
+
+Same `404` and envelope as above, with `makers` in place of `orders`: for each
+maker, the newest `MakerEndpoint` announcement of the last 3 hours, listed only
+while its `expiresAt` is in the future.
+
+```jsonc
+{
+  "makers": [
+    {
+      "maker": "Q6153...",
+      "endpoint": "https://maker.example/api/quotes", // null if not UTF-8
+      "endpointHex": "0x6874...",
+      "expiresAt": 1797238913,
+      "source": { "blockNumber": 3688, "...": "as above" }
+    }
+  ]
+}
+```
+
+The endpoint is the maker's own claim. A client treats it as untrusted input.
 
 ### `GET /federation/v2/events`: mirror pull feed
 

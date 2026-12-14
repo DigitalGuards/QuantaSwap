@@ -475,6 +475,20 @@ Public order snapshots, SSE, status, and federation feeds use wildcard read
 CORS. Mutation responses echo only an exact configured origin, never
 credentials. Keep capability headers and request bodies out of proxy logs.
 
+### Optional: index the on-chain OrderRegistry
+
+A mirror can also read the on-chain OrderRegistry as a second, read-only
+source. It is off by default and stays off unless you set
+`ORDERBOOK_REGISTRY_ADDRESS` and `ORDERBOOK_REGISTRY_RPC_URLS`
+(`server/README.md`, "Optional registry index"). Registry records are served
+on `/api/registry/orders` and `/api/registry/makers` only: they never enter
+your signed book, its caps or the federation feed, and an RPC outage shows in
+the `registry` block of `/api/status` without changing readiness. The index
+keeps a small cache file beside the orders file; back it up or not, it is
+rebuilt from the chain. The index has no Tor route, so the book refuses to
+start with both the registry and `ORDERBOOK_FEDERATION_ONION_ONLY=true` set;
+the onion-only profile below therefore runs without it.
+
 ## 4. Run the onion-only Tor profile
 
 The optional `server/compose.tor.yaml` profile publishes the order-book API as
@@ -831,7 +845,11 @@ point at one volume.
 Peer outages do not change local readiness. That prevents a remote failure from
 causing restart loops while still making incomplete discovery visible. Status
 contains no URL, cursor, feed id, raw error, state path, order, account, or
-capability. Timestamp fields are Unix milliseconds.
+capability. The optional `registry` block is the one exception: it carries
+only public chain data (the registry address, block numbers and hashes) and
+fixed error text. Timestamp fields are Unix milliseconds. With the registry
+index on, also alert when `registry.lastError` stays set or `registry.lag`
+keeps growing.
 
 Also monitor HTTPS from a different network. A loopback-only health check cannot
 detect DNS, CDN, certificate, firewall, or reverse-proxy failures.

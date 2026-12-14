@@ -7,9 +7,10 @@ per order. It does nothing else. The HTLCs stay the only settlement authority.
 The registry holds no funds, calls no other contract and cannot move value.
 
 Status: stage 1 of moving discovery off the book server. The contract, its
-tests and a live smoke exist. Clients do not read it yet. Its only deployment is
-on chain 3151910, the network before the QRL v2.0 RC1 Testnet, and it runs an
-earlier source (see "Changes since the chain 3151910 instance"). RC1 has none
+tests and a live smoke exist. It is deployed on the QRL v2.0 RC1 Testnet
+(`docs/DEPLOYMENTS.md`), and an older instance runs on chain 3151910 (see
+"Changes since the chain 3151910 instance"). The book server can index it as
+an optional, read-only source (see "Indexing"). Wallet clients do not read it
 yet.
 
 ## Model
@@ -118,6 +119,90 @@ applies every check above to the events it reads.
 - A maker that went quiet for longer than the window drops out of discovery
   by itself. A longer history needs an indexer; anyone can rebuild one from
   the logs, so no reader depends on a particular indexer.
+
+## Indexing
+
+The book server (`server/`) can read the registry as an optional source. It is
+off unless the operator sets `ORDERBOOK_REGISTRY_ADDRESS` and
+`ORDERBOOK_REGISTRY_RPC_URLS` (`server/README.md`, "Optional registry index").
+The reader checks live in `server/src/registry-payload.ts`; the market maker
+carries a byte-identical copy, so a maker can check a record the same way.
+
+What the server does:
+
+- It polls plain QRL JSON-RPC (`qrl_getLogs`, `qrl_getBlockByNumber`) every
+  `ORDERBOOK_REGISTRY_POLL_MS` for the registry's logs, matched by their
+  64-byte topic 0. Before it uses an endpoint, the endpoint must answer the
+  chain id and block 0 hash of `config/protocol-v2.json`. Every answer is
+  validated and bounded; a malformed or oversized answer fails the poll.
+- It reads a block only once `ORDERBOOK_REGISTRY_CONFIRMATIONS` blocks (3 by
+  default) sit on top of it. Block timestamps come from the blocks themselves.
+- It applies every check of "Reader checks" above, plus the term rules the
+  book applies to a signed order: the deployment fields, the asset and amount
+  bounds, the lifetimes and the fill timing. A record that fails is counted as
+  `refused` and ignored. A confirmed `OrderFilled` always closes the order it
+  names; when its payload fails a check it is counted as `unverifiedFills`.
+  Only the order's own maker can close it, because the contract scopes
+  `orderId` to the poster.
+- It keeps its cursor and the logs it still needs in `<ORDERBOOK_DATA>.registry`
+  beside the book's data, inside the same single-writer lease, and re-checks
+  every persisted log on start. The file is a cache: when it is missing,
+  unreadable or written for another registry or chain, the index rebuilds it
+  from the chain.
+- Memory and storage are bounded: at most 256 orders (32 per maker), 4 intents
+  per order, 512 cancel or fill records (64 per maker) and 4 announcements for
+  each of 256 makers. Records leave once they are expired (an order an hour
+  after its `expiresAt`, a cancel or fill 49 hours after its block, an
+  announcement after the 3-hour window). A full cap keeps the records it holds
+  and skips newer ones (counted as `capped`); a newer intent replaces the
+  oldest of its order. Closed orders count until they leave, so eight makers
+  posting 32 orders each fill the order cap until those orders expire; posting
+  costs gas.
+- An RPC failure is recorded in the status block and the next poll uses the
+  next configured endpoint. The book keeps serving.
+
+Reorgs. The index remembers the hashes of the last 16 blocks it read. Each
+poll walks them newest first against the endpoint to find the newest block
+that is still on the chain, then re-reads from three blocks below it (the
+overlap catches a log the node indexed late). If anything in that window
+changed, the records of the replaced blocks are dropped and the new ones are
+applied; the whole state is then rebuilt from the retained logs, in chain
+order. A reorg deeper than every remembered block starts a fresh read from the
+first block. Within one poll the index re-reads the top block and refuses the
+window if its hash moved.
+
+Endpoints, read-only (`docs/ORDERBOOK_API.md`):
+
+- `GET /api/registry/orders`: open, unexpired, verified orders with their
+  provenance (block number, block hash, block time, transaction hash, log
+  index, confirmations).
+- `GET /api/registry/makers`: each maker's newest unexpired `MakerEndpoint` of
+  the last 3 hours.
+- `GET /api/status`, block `registry`: enabled, cursor, head, lag, last error
+  and counters.
+
+Registry orders stay out of the signed book: they never appear in
+`/api/orders`, its stream or the federation feed, and the signed book's caps do
+not change.
+
+Cross-effect on the signed book (`ORDERBOOK_REGISTRY_WITHDRAW_SIGNED_ORDERS`,
+off by default). When on, a confirmed `OrderCancelled` or `OrderFilled` by
+maker M for order id X closes M's open signed order whose derived id is X
+(status `cancelled`). The registry and the book derive the id from the same
+maker account and nonce, so only that order's own maker can trigger it. A fill
+closes the order only when it passes every reader check against the book's
+own copy of the order (same digest, `respondBy` within its expiry). A fill
+sets the same `cancelled` status as a cancel: the book has no signed FillV2
+for it. Limits:
+
+- The change is local to this book and is not federated. It carries no
+  CancelV2 proof, so peers keep the order until its maker cancels it there or
+  it expires, and a federated FillV2 for the order can still move the row on
+  to `locking`.
+- An on-chain cancel works as a tombstone for its id: a signed order with the
+  same maker and nonce that reaches the book later is withdrawn on the next
+  poll, while the cancel is retained (49 hours).
+- A reorg deeper than the confirmations does not undo it.
 
 ## Changes since the chain 3151910 instance
 

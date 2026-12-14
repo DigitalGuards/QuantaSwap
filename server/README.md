@@ -175,6 +175,41 @@ does not fail `/api/health` or the top-level local status: this mirror can still
 serve verified state while operators alert separately on
 `federation.state != "healthy"`.
 
+## Optional registry index
+
+The book can index the on-chain OrderRegistry as a read-only source. It is off
+until `ORDERBOOK_REGISTRY_ADDRESS` is set, and `ORDERBOOK_REGISTRY_RPC_URLS`
+must then name one to four QRL JSON-RPC endpoints. Each endpoint is used only
+after its chain id and block 0 hash match `config/protocol-v2.json`.
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `ORDERBOOK_REGISTRY_ADDRESS` | empty (off) | Registry address, `Q` and 128 hex characters |
+| `ORDERBOOK_REGISTRY_RPC_URLS` | empty | Comma-separated HTTP(S) RPC URLs, tried in turn after a failure |
+| `ORDERBOOK_REGISTRY_CONFIRMATIONS` | `3` | Blocks a record must sit behind the head (1 to 64) |
+| `ORDERBOOK_REGISTRY_START_BLOCK` | empty | First block of a fresh index; empty reads the last 3000 blocks |
+| `ORDERBOOK_REGISTRY_POLL_MS` | `15000` | Poll interval (5000 to 600000) |
+| `ORDERBOOK_REGISTRY_WITHDRAW_SIGNED_ORDERS` | `false` | Cross-effect on the signed book, below |
+
+Registry records are served on `GET /api/registry/orders` and
+`GET /api/registry/makers`, and the index reports itself under `registry` in
+`GET /api/status`. They never enter `/api/orders`, the SSE stream or the
+federation feed, so the signed book, its caps and its peers are unchanged. The
+index keeps `<ORDERBOOK_DATA>.registry` beside the orders file, inside the same
+single-writer lease. That file is a cache: when it is missing, unreadable or
+written for another registry, the index rebuilds it from the chain. RPC errors
+show in `registry.lastError` and never stop the book or flip `/api/health`.
+
+With `ORDERBOOK_REGISTRY_WITHDRAW_SIGNED_ORDERS=true`, a confirmed
+`OrderCancelled` or `OrderFilled` by maker M for order id X closes M's open
+signed order X in this book (status `cancelled`, no CancelV2 proof). A fill
+does so only when it passes every reader check against this book's copy of
+the order. The change stays local and is not federated. See
+`docs/ORDER_REGISTRY.md`, "Indexing".
+
+The index has no Tor route, so the book refuses to start when the registry is
+set together with `ORDERBOOK_FEDERATION_ONION_ONLY=true` (the Tor profile).
+
 ## Optional Tor operator overlay
 
 `compose.tor.yaml` adds one locally built C Tor sidecar. Its Debian base image
