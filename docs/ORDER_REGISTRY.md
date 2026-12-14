@@ -25,14 +25,16 @@ yet.
   travels with them. A signed envelope would not fit: the signature (4,627
   bytes) and public key (2,592 bytes) alone are 7,219 bytes, and with an
   order they pass the 8,192-byte cap. Payloads are stored only in event logs.
-  Clients decode them and apply the reader checks below; a record that fails
-  any check is ignored.
+  Clients decode them and verify their terms the way the book server does
+  (direction, asset, amounts, lifetimes, timeouts) and apply the reader
+  checks below; a record that fails any check is ignored.
 - **Payload sizes** on the RC1 profile (`config/protocol-v2.json`), measured
   with the order book's encoders: OrderV2 1,627 bytes for a typical public
   order, up to 1,847 bytes for a private, prelocked order with 30-digit
-  amounts; FillIntentV2 1,317 bytes; FillV2 1,628 bytes. Every field except
-  the amounts has a fixed width, so only the amounts' digit count moves the
-  order size.
+  amounts; FillIntentV2 1,317 bytes; FillV2 1,628 bytes. Intents and fills
+  have a fixed width. An order grows with the amounts' digit count, a private
+  order's two allowed-taker accounts (187 bytes), and the asset name,
+  visibility, prelock flag and initiator timeout.
 - **One-way status.** `None -> Open -> Cancelled | Filled`. `cancel` and `fill`
   also accept an id that was never posted here, so an order published
   elsewhere can be withdrawn or finalised for every reader of the registry. A
@@ -72,30 +74,27 @@ a block or two old gives takers no free option.
 
 A reader decodes each payload as its canonical type and re-encodes it: bytes
 that do not re-encode to themselves, or that carry another deployment domain,
-are not a valid record. Then every check below must hold, or the reader
-ignores the record. The maker of a record is the event's `maker` (the poster
-of `post`, `cancel` and `fill`).
+are refused. Round-tripping proves only the encoding; the reader still
+verifies the terms as the book server does. Then every check below must
+hold, or the reader ignores the record. The maker of a record is the event's
+`maker` (the poster of `post`, `cancel` and `fill`).
 
 | Event | Check |
 |---|---|
 | `OrderPosted` | OrderV2 `makerQrlAccount` equals `maker` |
 | | `orderId` equals the order id derived from `makerQrlAccount` and the OrderV2 `nonce` (`deriveOrderV2Id`) |
 | | `expiresAt` equals the OrderV2 `expiresAt` |
-| `IntentPosted` | FillIntentV2 `takerQrlAccount` equals `taker` (the poster) |
-| | `intentId` equals the intent digest (SHA-256 of the FillIntentV2 bytes) |
-| | `expiresAt` equals the FillIntentV2 `expiresAt` |
-| | FillIntentV2 `orderDigest` equals the SHA-256 of the order's OrderV2 bytes |
 | `OrderFilled` | `taker` equals the FillV2 `takerQrlAccount` |
 | | `intentId` equals the FillV2 `intentDigest` |
 | | `hashlock` equals the FillV2 `hashlock` |
 | | `orderId` equals the order id derived from `maker` and the FillV2 `orderNonce` |
-| | for an order posted here, FillV2 `orderDigest` equals the SHA-256 of its OrderV2 bytes |
 | | the block holding the fill is dated before the FillV2 `respondBy` |
 
 The registry checks none of these: it only sees opaque bytes. A record that
 passes them still settles only through the HTLCs, which check the hashlock,
 the parties and the timeouts on their own. `scripts/smoke-registry-qrl.js`
-applies every check above to the events it reads.
+applies every check above to the events it reads, and checks its intent and
+fill against the order's digest as well.
 
 ## Maker discovery (`MakerEndpoint`)
 
