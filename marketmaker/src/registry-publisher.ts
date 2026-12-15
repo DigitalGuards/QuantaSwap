@@ -86,7 +86,7 @@ export const MAX_SEND_ATTEMPTS = 5;
  *  order's expiry, before it is replaced as late. */
 export const INCLUSION_ALLOWANCE_S = 2 * REGISTRY_SLOT_S;
 /** A recovery whose nonce was taken with no receipt for either side is
- *  given up this long after its last broadcast, or once its record is past
+ *  given up this long after that was first seen, or once its record is past
  *  retention, so the account's later sends are not held behind it. */
 export const RECEIPT_MISSING_GIVE_UP_S = 10 * REGISTRY_SLOT_S;
 /** Backoff after a failed pump or send: 15 s, doubling, at most 5 minutes. */
@@ -427,6 +427,9 @@ export class RegistryPublisher {
     observed: 0,
   };
   private lastError: { code: string; at: number } | null = null;
+  /** When each recovery was first seen with its nonce taken and no receipt.
+   *  In memory: a restart starts the wait again, the expiry bound holds. */
+  private readonly receiptMissingSince = new Map<string, number>();
 
   constructor(private readonly opts: RegistryPublisherOptions) {
     this.load();
@@ -824,6 +827,7 @@ export class RegistryPublisher {
         this.dirty = true;
       }
       if (receipt !== null) {
+        this.receiptMissingSince.delete(`${record.orderId}:${op.kind}`);
         if (op.minedHash !== hash || op.block !== receipt.blockNumber) {
           op.state = "mined";
           op.minedHash = hash;
@@ -891,11 +895,14 @@ export class RegistryPublisher {
           // A competing transaction or a lagging receipt endpoint. Never
           // attribute the nonce to a successful clear without its receipt.
           // Past the wait the nonce is given up as used by another send.
-          const lastSent = Math.max(op.sentAt ?? 0, op.clear.sentAt);
+          const key = `${record.orderId}:${op.kind}`;
+          const since = this.receiptMissingSince.get(key) ?? now;
+          this.receiptMissingSince.set(key, since);
           if (
-            now - lastSent >= RECEIPT_MISSING_GIVE_UP_S ||
+            now - since >= RECEIPT_MISSING_GIVE_UP_S ||
             now > record.expiresAt + RETAIN_AFTER_EXPIRY_S
           ) {
+            this.receiptMissingSince.delete(key);
             delete op.clear;
             this.finish(op, "failed", "nonce-used");
             this.opts.lane.forget();

@@ -651,7 +651,7 @@ limit the maker continues to watch the nonce and retries within those bounds:
 a recovery raise stops at a ceiling while the ceiling still beats the pending
 copy by the node's 10% replacement rule, and each retry starts from the
 current fees. A nonce taken by a transaction whose receipt never appears is
-given up ten slots after the last broadcast and logged with `ATTENTION`.
+given up ten slots after that is first seen and logged with `ATTENTION`.
 While a recovery is pending inclusion, the publisher holds new registry
 submissions. Settlement uses the shared nonce lane independently. An earlier
 unresolved nonce can delay mining of later settlement sends. Check

@@ -6,7 +6,11 @@ import { strict as assert } from "node:assert";
 import { createHash } from "node:crypto";
 import { writeFileSync } from "node:fs";
 import { after, describe, it } from "node:test";
-import { registryPostLifeS, type RegistryConfig } from "./config.js";
+import {
+  REGISTRY_SLOT_S,
+  registryPostLifeS,
+  type RegistryConfig,
+} from "./config.js";
 import {
   TAKER_ETH,
   makerHarness,
@@ -1274,5 +1278,37 @@ void describe("registry recovery review fixes", () => {
     await r.publisher.pump();
     assert.deepEqual([...r.chain.pool.keys()].sort(), [2n, 3n]);
     assert.deepEqual(r.chain.kinds(r.chain.pool.values()), ["post", "post"]);
+  });
+
+  void it("waits for receipts from the first pass that finds the nonce taken, even after a long stay at the limit", async () => {
+    const r = await rig();
+    await r.h.engine.tick();
+    await r.publisher.pump();
+    // Withdrawn posts move to recovery, which stays at the limit and
+    // broadcasts nothing.
+    r.chain.estimateClearGas = () => Promise.resolve(MAX_CLEAR_GAS + 1n);
+    r.h.advance(REPLACE_AFTER_S);
+    for (const order of r.h.state.all()) r.h.state.delete(order.id);
+    await r.publisher.pump();
+    assert.equal(r.publisher.health().recoveryLimited, 2);
+    r.h.advance(RECEIPT_MISSING_GIVE_UP_S + REGISTRY_SLOT_S);
+    r.chain.takeNonces(2);
+    await r.publisher.pump();
+    assert.equal(
+      r.publisher.health().pending,
+      2,
+      "a lagging receipt gets its wait",
+    );
+    assert.equal(r.publisher.health().lastError, "receipt-missing");
+    r.h.advance(RECEIPT_MISSING_GIVE_UP_S - REGISTRY_SLOT_S);
+    await r.publisher.pump();
+    assert.equal(r.publisher.health().pending, 2);
+    r.h.advance(REGISTRY_SLOT_S);
+    await r.publisher.pump();
+    assert.equal(r.publisher.health().pending, 0);
+    for (const { post } of r.records()) {
+      assert.equal(post.state, "failed");
+      assert.equal(post.reason, "nonce-used");
+    }
   });
 });
