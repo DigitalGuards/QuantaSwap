@@ -78,7 +78,7 @@ solver/        Solver service for solver mode (Phala TEE target), planned
 docs/          Architecture, deployments, order book API, LP and taker guides
 ```
 
-Contracts are Hyperion-only; [QuantaPool](https://github.com/DigitalGuards/QuantaPool) is the reference for live Hyperion contracts on this stack. One reviewed source bundle produces an EVM-256 artifact for Ethereum and a QRVM-512 artifact for QRL. Target manifests bind compiler and codegen settings while enforcing source and ABI parity. The canonical gate (`npm test`) exercises the EVM artifact on a throwaway anvil and full-width Q128 semantics on QRVM. Frontend gates mirror QuantaPool: tests plus `build`.
+Contracts are Hyperion-only; [QuantaPool](https://github.com/DigitalGuards/QuantaPool) is the reference for live Hyperion contracts on this stack. One reviewed source bundle produces an EVM-256 artifact for Ethereum and a QRVM-512 artifact for QRL. Target manifests bind compiler and codegen settings while enforcing source and ABI parity. The canonical gate (`npm test`) exercises the EVM artifact on a throwaway anvil, full-width Q128 semantics on QRVM and a [registry round trip](docs/ORDER_REGISTRY.md#tests) through the book reader. Run `npm --prefix server ci` once to install the reader build dependencies. The QRVM host uses a C++20 compiler. Frontend gates mirror QuantaPool: tests plus `build`.
 
 ## Status
 

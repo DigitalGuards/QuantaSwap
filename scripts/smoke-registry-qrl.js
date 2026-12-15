@@ -37,7 +37,6 @@ const { assertQrlEndpoint, loadQrlProfile } = require("./qrl-profile");
 const OPEN = 1n;
 const CANCELLED = 2n;
 const FILLED = 3n;
-const MESSAGE_PREFIX = "QuantaSwap Protocol V2\0";
 const SCHEME = "qrl-sign-message-v2";
 // The smoke never touches Sepolia; these stand in for the Ethereum accounts at
 // their real length, so the payload sizes are the real ones.
@@ -47,7 +46,6 @@ const PLACEHOLDER_TAKER_ETH = `eip155:11155111:0x${"2".repeat(40)}`;
 const rand32 = () => `0x${crypto.randomBytes(32).toString("hex")}`;
 const sha256Hex = (bytes) => `0x${crypto.createHash("sha256").update(bytes).digest("hex")}`;
 const toHex = (bytes) => `0x${Buffer.from(bytes).toString("hex")}`;
-const fromHex = (hex) => Buffer.from(String(hex).replace(/^0x/, ""), "hex");
 /** The lowercase Q spelling portable V2 signs. */
 const wireAccount = (account) => `Q${String(account).slice(1).toLowerCase()}`;
 const same = (a, b) => String(a).toLowerCase() === String(b).toLowerCase();
@@ -61,7 +59,9 @@ async function loadEncoders() {
     const signing = await import(pathToFileURL(path.join(dist, "order-signing.js")).href);
     const wire = await import(pathToFileURL(path.join(dist, "protocol-v2-wire.js")).href);
     wire.assertV2Deployment();
-    return { signing, wire };
+    const reader = await import(pathToFileURL(path.join(dist, "registry-payload.js")).href);
+    const { bookRegistryPolicy } = await import(pathToFileURL(path.join(dist, "registry-index.js")).href);
+    return { signing, wire, reader, bookRegistryPolicy };
   } catch (error) {
     throw new Error(`cannot load the encoders in server/dist: run npm ci && npm run build in server/ first (${error.message})`);
   }
@@ -75,20 +75,6 @@ function canonicalBytes({ signing }, primaryType, terms) {
     FillV2: signing.buildFillV1Payload,
   }[primaryType];
   return Buffer.from(signing.protocolMessageBytes(build(terms, SCHEME)));
-}
-
-/** Decode payload bytes as a reader does: the exact prefix, the expected type,
- *  and a re-encoding that reproduces the bytes (which also pins the domain). */
-function decodeCanonical(enc, primaryType, bytes) {
-  const text = Buffer.from(bytes).toString("utf8");
-  if (!text.startsWith(MESSAGE_PREFIX)) throw new Error(`${primaryType} payload lacks the protocol prefix`);
-  const [version, type, , values] = JSON.parse(text.slice(MESSAGE_PREFIX.length));
-  if (version !== "2" || type !== primaryType) throw new Error(`payload is not a ${primaryType}`);
-  const message = Object.fromEntries(values);
-  if (!canonicalBytes(enc, primaryType, message).equals(Buffer.from(bytes))) {
-    throw new Error(`${primaryType} payload is not canonical for this deployment`);
-  }
-  return message;
 }
 
 function buildOrder(enc, { makerQrl, nonce, expiresAt, issuedAt }) {
@@ -161,44 +147,17 @@ function buildFill(enc, { order, intent, issuedAt, respondBy }) {
   return { terms, bytes: canonicalBytes(enc, "FillV2", terms) };
 }
 
-// The mandatory reader checks of docs/ORDER_REGISTRY.md, applied to decoded
-// events. Each throws on the first mismatch.
-function checkOrderPosted(enc, ev) {
-  const order = decodeCanonical(enc, "OrderV2", fromHex(ev.order));
-  if (!sameAccount(order.makerQrlAccount, ev.maker)) throw new Error("OrderV2 maker is not the poster");
-  if (!same(`0x${enc.signing.deriveOrderV2Id(order.makerQrlAccount, order.nonce)}`, ev.orderId)) {
-    throw new Error("orderId is not derived from the OrderV2 maker and nonce");
-  }
-  if (BigInt(order.expiresAt) !== BigInt(ev.expiresAt)) throw new Error("OrderPosted expiresAt differs from the OrderV2 expiry");
-  return order;
-}
-
-function checkIntentPosted(enc, ev, orderBytes) {
-  const intent = decodeCanonical(enc, "FillIntentV2", fromHex(ev.intent));
-  if (!sameAccount(intent.takerQrlAccount, ev.taker)) throw new Error("FillIntentV2 taker is not the poster");
-  if (!same(sha256Hex(fromHex(ev.intent)), ev.intentId)) throw new Error("intentId is not the intent digest");
-  if (BigInt(intent.expiresAt) !== BigInt(ev.expiresAt)) throw new Error("IntentPosted expiresAt differs from the payload");
-  if (!same(intent.orderDigest, sha256Hex(orderBytes))) throw new Error("FillIntentV2 names another order");
-  return intent;
-}
-
-function checkOrderFilled(enc, ev, { orderBytes, order, intentBytes, intent, blockTimestamp }) {
-  const fill = decodeCanonical(enc, "FillV2", fromHex(ev.fillData));
-  if (!sameAccount(fill.takerQrlAccount, ev.taker)) throw new Error("OrderFilled taker differs from the FillV2 taker");
-  if (!same(fill.intentDigest, ev.intentId)) throw new Error("OrderFilled intentId differs from the FillV2 intent digest");
-  if (!same(fill.hashlock, ev.hashlock)) throw new Error("OrderFilled hashlock differs from the FillV2 hashlock");
-  if (!same(`0x${enc.signing.deriveOrderV2Id(wireAccount(ev.maker), fill.orderNonce)}`, ev.orderId)) {
-    throw new Error("orderId is not derived from the filling maker and the FillV2 order nonce");
-  }
-  if (orderBytes && !same(fill.orderDigest, sha256Hex(orderBytes))) throw new Error("FillV2 names another order");
-  if (order && BigInt(fill.respondBy) > BigInt(order.expiresAt)) throw new Error("FillV2 respondBy is after the order's expiry");
-  if (intentBytes) {
-    if (!same(fill.intentDigest, sha256Hex(intentBytes))) throw new Error("FillV2 names another intent");
-    if (!sameAccount(fill.takerQrlAccount, intent.takerQrlAccount)) throw new Error("FillV2 taker differs from the intent's taker");
-    if (!same(fill.releaseCommitment, intent.releaseCommitment)) throw new Error("FillV2 release commitment differs from the intent's");
-  }
-  if (BigInt(blockTimestamp) >= BigInt(fill.respondBy)) throw new Error("OrderFilled landed at or after the FillV2 respondBy");
-  return fill;
+/** Run the same reader as the book over raw QRVM events and block times. */
+function verifyRoundTrip({ reader, bookRegistryPolicy }, [post, proposal, fill]) {
+  const event = (entry, expected) => {
+    const decoded = reader.decodeRegistryLog(entry.log);
+    if (decoded.kind !== expected) throw new Error(`expected ${expected}`);
+    return decoded;
+  };
+  const order = reader.verifyOrderPosted(event(post, "OrderPosted"), bookRegistryPolicy, post.at);
+  const intent = reader.verifyIntentPosted(event(proposal, "IntentPosted"), order, proposal.at);
+  const result = reader.verifyOrderFilled(event(fill, "OrderFilled"), fill.at, { order, intent });
+  if (!result.orderChecked || !result.intentChecked) throw new Error("reader lacked order or intent evidence");
 }
 
 /** `--taker-seed-file <path>` or QRL_TAKER_HEXSEED_FILE, read with the same
@@ -307,6 +266,7 @@ async function main() {
     const r = await registry.methods.statusOf(owner, orderId).call();
     return { status: BigInt(r.status ?? r[0]), expiresAt: BigInt(r.expiresAt ?? r[1]) };
   };
+  const roundTrip = [];
   const findOne = async (name, topics, receipt) => {
     const logs = await web3.qrl.getPastLogs({
       address,
@@ -315,6 +275,10 @@ async function main() {
       toBlock: BigInt(receipt.blockNumber),
     });
     if (logs.length !== 1) throw new Error(`expected one ${name} log by its topics, found ${logs.length}`);
+    if (["OrderPosted", "IntentPosted", "OrderFilled"].includes(name)) {
+      const block = await web3.qrl.getBlock(receipt.blockNumber);
+      roundTrip.push({ log: logs[0], at: Number(block.timestamp) });
+    }
     const fragment = eventFragment(name);
     const decoded = web3.qrl.abi.decodeLog(fragment.inputs, logs[0].data, logs[0].topics.slice(1));
     console.log(`[smoke-registry] ${name} found by its topics in block ${receipt.blockNumber}`);
@@ -339,7 +303,6 @@ async function main() {
   const p = await findOne("OrderPosted", [accountTopic(maker.address), bytes32Topic(order.orderId)], posted);
   if (!sameAccount(p.maker, maker.address)) throw new Error(`OrderPosted maker ${p.maker} lost bytes of the account`);
   if (!same(p.order, toHex(order.bytes))) throw new Error("OrderPosted payload differs");
-  checkOrderPosted(enc, p);
   // Namespace keys are full 64-byte accounts. Accounts that share the poster's
   // low 20 or 32 bytes, or only its high 32 bytes, must see an empty record:
   // a key truncated by QRVM-512 codegen would show the poster's order to them.
@@ -359,14 +322,13 @@ async function main() {
   }
   console.log(`[smoke-registry] full 64-byte namespace keys: ${Object.keys(probes).length} near-miss accounts see nothing`);
 
-  // 2. intent (taker, a separate account). The protocol caps an intent at 120
-  // seconds; the smoke gives it 600 so a slow block cannot expire it. The
-  // payload length does not depend on the window.
+  // 2. A slow block can expire the proposal. Keep the protocol ceiling.
   const intentAt = nowS();
-  const intent = buildIntent(enc, { order, takerQrl: taker.address, issuedAt: intentAt, expiresAt: intentAt + 600 });
+  const intentExpiry = intentAt + enc.reader.REGISTRY_TERM_LIMITS.maxFillIntentLifetimeS;
+  const intent = buildIntent(enc, { order, takerQrl: taker.address, issuedAt: intentAt, expiresAt: intentExpiry });
   const proposed = await send(
     `intent(${intent.bytes.length} B)`,
-    registry.methods.intent(maker.address, order.orderId, intent.intentId, BigInt(intentAt + 600), toHex(intent.bytes)),
+    registry.methods.intent(maker.address, order.orderId, intent.intentId, BigInt(intentExpiry), toHex(intent.bytes)),
     taker
   );
   const i = await findOne(
@@ -377,7 +339,6 @@ async function main() {
   if (!sameAccount(i.taker, taker.address) || !same(i.intentId, intent.intentId) || !same(i.intent, toHex(intent.bytes))) {
     throw new Error("IntentPosted fields differ");
   }
-  checkIntentPosted(enc, i, order.bytes);
   st = await statusOf(maker.address, order.orderId);
   if (st.status !== OPEN) throw new Error("an intent changed the order status");
 
@@ -403,16 +364,11 @@ async function main() {
   ) {
     throw new Error("OrderFilled fields differ");
   }
-  const fillBlock = await web3.qrl.getBlock(filled.blockNumber);
-  checkOrderFilled(enc, f, {
-    orderBytes: order.bytes,
-    order: decodeCanonical(enc, "OrderV2", order.bytes),
-    intentBytes: intent.bytes,
-    intent: decodeCanonical(enc, "FillIntentV2", intent.bytes),
-    blockTimestamp: fillBlock.timestamp,
-  });
   st = await statusOf(maker.address, order.orderId);
   if (st.status !== FILLED) throw new Error("statusOf after fill is not Filled");
+  console.log("[smoke-registry] contract accepted post, intent and fill");
+  verifyRoundTrip(enc, roundTrip);
+  console.log("[smoke-registry] book reader accepted the order and intent and verified the fill against both");
 
   // 4. post + cancel (maker)
   const secondAt = nowS();
@@ -446,10 +402,7 @@ module.exports = {
   buildFill,
   buildIntent,
   buildOrder,
-  checkIntentPosted,
-  checkOrderFilled,
-  checkOrderPosted,
-  decodeCanonical,
+  verifyRoundTrip,
   loadEncoders,
   readTakerHexseed,
 };

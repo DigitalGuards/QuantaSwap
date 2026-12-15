@@ -274,6 +274,14 @@ its figures go in `docs/DEPLOYMENTS.md`.
 
 - `npm run test:registry`: the EVM artifact on a throwaway anvil (status
   machine, namespaces, expiry, payload bounds, events, no value accepted).
+- `npm run test:registry:qrl` runs the compiled QRVM runtime in an offline
+  QRVMC host and feeds its logs to the production book reader. It checks a
+  100-second intent, a fill against both retained records and rejection of
+  the historical 600-second intent. The root `npm test` includes this check.
+  Install the book build dependencies with `npm --prefix server ci` first.
+  Use a C++20 compiler (`CXX`), Hyperion test headers under
+  `HYPERION_SOURCE_ROOT` and the same `QRVMONE_LIBRARY` as the semantic tests.
+  For a standalone run, compile the QRL artifacts first.
 - `scripts/abi-guards.js` pins the registry's address-taking functions for the
   QRL target.
 - `QRL_RPC_URL=<url> node scripts/smoke-registry-qrl.js [<address>] --seed-file <path> --taker-seed-file <path>`
@@ -281,7 +289,9 @@ its figures go in `docs/DEPLOYMENTS.md`.
   in `server/`: deploys (when no address is given) and drives every call on the
   QRL network with real canonical payloads, the maker account posting, filling,
   cancelling and announcing and a separate funded taker account sending
-  `intent`. It finds each event by its 64-byte topics, applies the reader
-  checks, and prints the gas used per call. It also reads the record through
+  `intent`. Its intent lasts 120 seconds and can expire during slow inclusion.
+  It finds each event by its 64-byte topics, reports contract execution and
+  book reader acceptance separately, and prints the gas used per call.
+  It also reads the record through
   accounts that share only the poster's low 20, low 32 or high 32 bytes, which
   must see nothing (no truncated 64-byte keys).
