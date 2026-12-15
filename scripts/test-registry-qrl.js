@@ -7,7 +7,9 @@ const os = require("node:os");
 const path = require("node:path");
 const { Web3 } = require("@theqrl/web3");
 const { loadArtifact } = require("./artifacts");
-const { buildOrder, buildIntent, buildFill, loadEncoders, verifyRoundTrip } = require("./smoke-registry-qrl");
+const {
+  buildOrder, buildIntent, buildFill, fillIssuedAt, loadEncoders, verifyRoundTrip,
+} = require("./smoke-registry-qrl");
 
 function runQrvm(runtime, calls) {
   const workspace = path.join(__dirname, "..", "..");
@@ -46,11 +48,11 @@ async function main() {
   const order = buildOrder(enc, {
     makerQrl: maker, nonce: `0x${"ab".repeat(32)}`, issuedAt: start, expiresAt: start + 1800,
   });
-  function exercise(lifetime) {
+  function exercise(lifetime, fillAt = start + 130) {
     const intent = buildIntent(enc, {
       order, takerQrl: taker, issuedAt: start + 60, expiresAt: start + 60 + lifetime,
     });
-    const fill = buildFill(enc, { order, intent, issuedAt: start + 130, respondBy: start + 900 });
+    const fill = buildFill(enc, { order, intent, issuedAt: fillAt, respondBy: start + 900 });
     const hex = (message) => `0x${message.bytes.toString("hex")}`;
     return runQrvm(deployedBytecode, [
       [start, maker, registry.methods.post(order.orderId, BigInt(order.terms.expiresAt), hex(order))],
@@ -69,6 +71,20 @@ async function main() {
   const tooLong = exercise(600);
   assert.throws(() => verifyRoundTrip(enc, tooLong), /intent lifetime exceeds 120 seconds/);
   console.log("[registry] book reader rejected the legacy 600-second intent");
+  // A fill issued once the intent expired fails the reader, so the network
+  // smoke takes its fill time as soon as the intent is mined, and stops with
+  // a clear message when a slow block already used up the window.
+  assert.throws(
+    () => verifyRoundTrip(enc, exercise(100, start + 160)),
+    /fill issuance falls outside the intent validity window/,
+  );
+  const window = buildIntent(enc, {
+    order, takerQrl: taker, issuedAt: start + 60, expiresAt: start + 180,
+  });
+  assert.equal(fillIssuedAt(window, start + 120), start + 120);
+  assert.equal(fillIssuedAt(window, start + 59), start + 60);
+  assert.throws(() => fillIssuedAt(window, start + 180), /intent window passed.*retry/);
+  console.log("[registry] the smoke issues its fill inside the intent window or stops early");
 }
 
 main().catch((error) => {

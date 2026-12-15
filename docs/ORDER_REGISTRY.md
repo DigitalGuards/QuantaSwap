@@ -290,6 +290,10 @@ its figures go in `docs/DEPLOYMENTS.md`.
   QRL network with real canonical payloads, the maker account posting, filling,
   cancelling and announcing and a separate funded taker account sending
   `intent`. Its intent lasts 120 seconds and can expire during slow inclusion.
+  The fill must be issued inside that window (the reader checks the fill's
+  `issuedAt` before the intent's expiry), so the smoke takes the fill time as
+  soon as the intent is mined and stops with "intent window passed" when a
+  slow block used it up. Run it again then.
   It finds each event by its 64-byte topics, reports contract execution and
   book reader acceptance separately, and prints the gas used per call.
   It also reads the record through

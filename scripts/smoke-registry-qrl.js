@@ -147,6 +147,21 @@ function buildFill(enc, { order, intent, issuedAt, respondBy }) {
   return { terms, bytes: canonicalBytes(enc, "FillV2", terms) };
 }
 
+/** The fill's issuedAt, taken as soon as the intent is mined. The reader
+ *  takes a fill only when intent.issuedAt <= fill.issuedAt < intent.expiresAt
+ *  and an intent lives 120 seconds at most, so a slow intent block can use up
+ *  the window. Fail early with a clear message then. */
+function fillIssuedAt(intent, now) {
+  const issuedAt = Number(intent.terms.issuedAt);
+  const expiresAt = Number(intent.terms.expiresAt);
+  if (now >= expiresAt) {
+    throw new Error(
+      `intent window passed: the intent was mined ${now - issuedAt} s after issuance and a fill must be issued before ${expiresAt}; retry`
+    );
+  }
+  return Math.max(now, issuedAt);
+}
+
 /** Run the same reader as the book over raw QRVM events and block times. */
 function verifyRoundTrip({ reader, bookRegistryPolicy }, [post, proposal, fill]) {
   const event = (entry, expected) => {
@@ -331,6 +346,8 @@ async function main() {
     registry.methods.intent(maker.address, order.orderId, intent.intentId, BigInt(intentExpiry), toHex(intent.bytes)),
     taker
   );
+  // Before any lookup: the fill must be issued inside the intent window.
+  const fillAt = fillIssuedAt(intent, nowS());
   const i = await findOne(
     "IntentPosted",
     [accountTopic(maker.address), bytes32Topic(order.orderId), accountTopic(taker.address)],
@@ -344,7 +361,6 @@ async function main() {
 
   // 3. fill (maker, naming the taker). respondBy stays within the order's
   // validity, as the protocol requires.
-  const fillAt = nowS();
   const fill = buildFill(enc, { order, intent, issuedAt: fillAt, respondBy: Math.min(fillAt + 900, orderExpiresAt) });
   const filled = await send(
     `fill(${fill.bytes.length} B)`,
@@ -402,6 +418,7 @@ module.exports = {
   buildFill,
   buildIntent,
   buildOrder,
+  fillIssuedAt,
   verifyRoundTrip,
   loadEncoders,
   readTakerHexseed,
