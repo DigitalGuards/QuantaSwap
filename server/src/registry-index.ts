@@ -775,7 +775,7 @@ export class RegistryIndex {
                 standby.count += 1;
                 standby.makers.set(event.maker, standbyCount + 1);
                 standbyLogs.add(log);
-                // Held until the post's own retention, not its closure's.
+                // Held until the post's own retention.
                 keepUntil.set(
                   log,
                   Math.min(Number.MAX_SAFE_INTEGER, this.retention(event, log)),
