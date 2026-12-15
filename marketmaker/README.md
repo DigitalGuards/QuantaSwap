@@ -647,7 +647,11 @@ identified through a latest-state lookup.
 Registry transactions have a 50 gwei tip ceiling and a 100 gwei maximum
 fee per gas. The gas limit is at most 250,000 for calls and 100,000 for
 recovery, bounding the respective offers at 0.025 and 0.01 Quanta. At the
-limit the maker continues to watch the nonce and retries within those bounds.
+limit the maker continues to watch the nonce and retries within those bounds:
+a recovery raise stops at a ceiling while the ceiling still beats the pending
+copy by the node's 10% replacement rule, and each retry starts from the
+current fees. A nonce taken by a transaction whose receipt never appears is
+given up ten slots after the last broadcast and logged with `ATTENTION`.
 While a recovery is pending inclusion, the publisher holds new registry
 submissions. Settlement uses the shared nonce lane independently. An earlier
 unresolved nonce can delay mining of later settlement sends. Check

@@ -81,6 +81,14 @@ export const REPLACE_AFTER_S = 5 * REGISTRY_SLOT_S;
 export const MAX_FEE_BUMPS = 4;
 /** Failed sends of one action before it is given up. */
 export const MAX_SEND_ATTEMPTS = 5;
+/** A post's or fill's deadline is its last send time and budgets two slots
+ *  for inclusion: a broadcast transaction gets those slots, never past its
+ *  order's expiry, before it is replaced as late. */
+export const INCLUSION_ALLOWANCE_S = 2 * REGISTRY_SLOT_S;
+/** A recovery whose nonce was taken with no receipt for either side is
+ *  given up this long after its last broadcast, or once its record is past
+ *  retention, so the account's later sends are not held behind it. */
+export const RECEIPT_MISSING_GIVE_UP_S = 10 * REGISTRY_SLOT_S;
 /** Backoff after a failed pump or send: 15 s, doubling, at most 5 minutes. */
 const BACKOFF_BASE_S = 15;
 const BACKOFF_MAX_S = 300;
@@ -208,6 +216,24 @@ const onChain = (op: RegistryOp): boolean =>
 const everSent = (op: RegistryOp): boolean =>
   op.hashes.length > 0 || onChain(op);
 const short = (id: string): string => id.slice(2, 10);
+/** When an action is too late: at its deadline while it waits to be sent,
+ *  and an inclusion allowance later once it is broadcast at a nonce. */
+const lateAt = (record: RegistryJournalRecord, op: RegistryOp): number =>
+  op.state === "sent"
+    ? Math.max(
+        op.deadline,
+        Math.min(op.deadline + INCLUSION_ALLOWANCE_S, record.expiresAt),
+      )
+    : op.deadline;
+/** The node replaces a pending transaction only for 10% more tip and fee. */
+const replaces = (next: bigint, prev: bigint): boolean =>
+  next * 10n >= prev * 11n;
+/** A 25% raise over `prev`, held at `ceiling` when the ceiling still
+ *  replaces `prev`; above the ceiling otherwise, which fails the budget. */
+function raise(prev: bigint, ceiling: bigint): bigint {
+  const bumped = (prev * 5n) / 4n + 1n;
+  return bumped > ceiling && replaces(ceiling, prev) ? ceiling : bumped;
+}
 
 function safeInt(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
@@ -753,7 +779,7 @@ export class RegistryPublisher {
     record: RegistryJournalRecord,
     op: RegistryOp,
   ): string | undefined {
-    if (this.opts.nowS() >= op.deadline) return "late";
+    if (this.opts.nowS() >= lateAt(record, op)) return "late";
     const current = this.opts
       .orders()
       .find((order) => `0x${order.id.toLowerCase()}` === record.orderId);
@@ -839,7 +865,7 @@ export class RegistryPublisher {
       }
       if (
         op.clear === undefined &&
-        now < op.deadline &&
+        now < lateAt(record, op) &&
         now - (op.sentAt ?? now) < STALE_SENT_S
       )
         continue;
@@ -864,6 +890,20 @@ export class RegistryPublisher {
           }
           // A competing transaction or a lagging receipt endpoint. Never
           // attribute the nonce to a successful clear without its receipt.
+          // Past the wait the nonce is given up as used by another send.
+          const lastSent = Math.max(op.sentAt ?? 0, op.clear.sentAt);
+          if (
+            now - lastSent >= RECEIPT_MISSING_GIVE_UP_S ||
+            now > record.expiresAt + RETAIN_AFTER_EXPIRY_S
+          ) {
+            delete op.clear;
+            this.finish(op, "failed", "nonce-used");
+            this.opts.lane.forget();
+            this.opts.log(
+              `ATTENTION registry nonce ${op.nonce} used by a transaction with no receipt found; ${op.kind} of order ${short(record.orderId)} given up`,
+            );
+            continue;
+          }
           if (op.reason !== "receipt-missing") {
             op.reason = "receipt-missing";
             this.noteFailure(op.reason, now);
@@ -1027,9 +1067,11 @@ export class RegistryPublisher {
     if (clear === undefined || op.nonce === undefined) return;
     if (op.nextAttemptAt > now) return;
     const fees = await this.opts.chain.fees();
-    const bumpedTip = (BigInt(clear.tip) * 5n) / 4n + 1n;
+    // Each retry starts from the current fees. The raise over the copy in
+    // the pool stops at the ceilings while that still replaces it.
+    const bumpedTip = raise(BigInt(clear.tip), MAX_QRL_TIP_WEI);
     const tip = fees.tip > bumpedTip ? fees.tip : bumpedTip;
-    const bumpedFee = (BigInt(clear.maxFee) * 5n) / 4n + 1n;
+    const bumpedFee = raise(BigInt(clear.maxFee), MAX_REGISTRY_FEE_WEI);
     const target = 2n * fees.baseFee + tip;
     const maxFee = target > bumpedFee ? target : bumpedFee;
     const gas = await this.opts.chain.estimateClearGas();

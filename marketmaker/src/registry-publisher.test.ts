@@ -27,9 +27,11 @@ import {
 } from "./registry-chain.js";
 import { LOCAL_NONCE_TRUST_MS, QrlNonceLane } from "./registry-lane.js";
 import {
+  INCLUSION_ALLOWANCE_S,
   MAX_CLEAR_GAS,
   MAX_REGISTRY_FEE_WEI,
   MAX_FEE_BUMPS,
+  RECEIPT_MISSING_GIVE_UP_S,
   REPLACE_AFTER_S,
   RegistryPublisher,
   STALE_SENT_S,
@@ -750,7 +752,8 @@ void describe("registry recovery journal and fee limits", () => {
     await r.h.engine.tick();
     await r.publisher.pump();
     assert.equal(r.chain.pool.size, 2);
-    r.h.advance(120); // Reached the last useful send time.
+    // The last useful send time, then the inclusion allowance after it.
+    r.h.advance(120 + INCLUSION_ALLOWANCE_S);
     return r;
   }
 
@@ -928,7 +931,15 @@ void describe("registry recovery journal and fee limits", () => {
     assert.ok(fill !== undefined && cancel !== undefined);
     assert.equal(fill.state, "sent");
     assert.equal(cancel.state, "sent");
-    r.h.advance(Math.max(fill.deadline, cancel.deadline) - r.h.now);
+    // Broadcast actions get the inclusion allowance, never past expiry.
+    const lateAt = (deadline: number, expiresAt: number): number =>
+      Math.min(deadline + INCLUSION_ALLOWANCE_S, expiresAt);
+    r.h.advance(
+      Math.max(
+        lateAt(fill.deadline, stateOf(r, target.id).expiresAt),
+        lateAt(cancel.deadline, stateOf(r, withdrawn.id).expiresAt),
+      ) - r.h.now,
+    );
     await r.publisher.pump();
     for (const op of [
       stateOf(r, target.id).fill,
@@ -1182,5 +1193,86 @@ void describe("registry review fixes", () => {
       [...r.chain.pool.values()].map((tx) => tx.data.slice(10, 74)),
     );
     assert.ok(held.some((x) => sent.has(x.orderId.slice(2))));
+  });
+});
+
+void describe("registry recovery review fixes", () => {
+  void it("holds a recovery raise at the tip ceiling while the ceiling still replaces the stuck copy", async () => {
+    const r = await rig();
+    const tipCeiling = 50_000_000_000n;
+    // A busy node: the first tip is close enough to the ceiling that a 25%
+    // raise passes it.
+    r.chain.fees = () =>
+      Promise.resolve({ baseFee: BASE_FEE, tip: 44_000_000_000n });
+    await r.h.engine.tick();
+    await r.publisher.pump();
+    assert.deepEqual(r.chain.kinds(r.chain.pool.values()), ["post", "post"]);
+    r.h.advance(REPLACE_AFTER_S);
+    await r.publisher.pump();
+    assert.deepEqual(r.chain.kinds(r.chain.pool.values()), ["clear", "clear"]);
+    for (const tx of r.chain.pool.values()) {
+      assert.equal(tx.maxPriorityFeePerGas, tipCeiling);
+      assert.ok(tx.maxFeePerGas <= MAX_REGISTRY_FEE_WEI);
+      assert.ok(
+        tx.maxFeePerGas * 10n >= (2n * BASE_FEE + 44_000_000_000n) * 11n,
+      );
+    }
+    assert.equal(r.publisher.health().recoveryLimited, 0);
+    // At the ceiling no further raise can replace it: visible at the limit.
+    r.h.advance(REPLACE_AFTER_S);
+    await r.publisher.pump();
+    assert.equal(r.publisher.health().recoveryLimited, 2);
+    await settle(r);
+    assert.equal(r.publisher.health().cleared, 2);
+  });
+
+  void it("lets a post broadcast just before its deadline land within its inclusion allowance", async () => {
+    const r = await rig({ lifetimeS: 600 });
+    await r.h.engine.tick();
+    r.h.advance(119); // one second before the last send time
+    await r.publisher.pump();
+    assert.deepEqual(r.chain.kinds(r.chain.pool.values()), ["post", "post"]);
+    r.h.advance(INCLUSION_ALLOWANCE_S / 2);
+    await r.publisher.pump();
+    assert.deepEqual(
+      r.chain.kinds(r.chain.pool.values()),
+      ["post", "post"],
+      "not replaced while it can still be included",
+    );
+    assert.equal(r.publisher.health().recovering, 0);
+    await settle(r);
+    assert.ok(r.records().every((x) => x.post.state === "confirmed"));
+    assert.equal(r.publisher.health().posted, 2);
+  });
+
+  void it("gives up a recovery nonce taken with no receipt so later sends go out", async () => {
+    const r = await rig({ lifetimeS: 600 });
+    await r.h.engine.tick();
+    await r.publisher.pump();
+    r.h.advance(120 + INCLUSION_ALLOWANCE_S);
+    await r.publisher.pump();
+    assert.deepEqual(r.chain.kinds(r.chain.pool.values()), ["clear", "clear"]);
+    r.chain.takeNonces(2);
+    await r.publisher.pump();
+    assert.equal(r.publisher.health().lastError, "receipt-missing");
+    assert.equal(r.publisher.health().pending, 2);
+    r.h.advance(RECEIPT_MISSING_GIVE_UP_S);
+    await r.publisher.pump();
+    assert.equal(r.publisher.health().pending, 0);
+    assert.equal(r.publisher.health().oldestUnresolvedNonce, null);
+    for (const { post } of r.records()) {
+      assert.equal(post.state, "failed");
+      assert.equal(post.reason, "nonce-used");
+      assert.equal(post.clear, undefined);
+    }
+    assert.ok(r.logs.some((l) => l.includes("given up")));
+    // A restart keeps them finished.
+    r.restart();
+    assert.equal(r.publisher.health().pending, 0);
+    // New orders post at the node's next nonces.
+    await r.h.engine.tick();
+    await r.publisher.pump();
+    assert.deepEqual([...r.chain.pool.keys()].sort(), [2n, 3n]);
+    assert.deepEqual(r.chain.kinds(r.chain.pool.values()), ["post", "post"]);
   });
 });

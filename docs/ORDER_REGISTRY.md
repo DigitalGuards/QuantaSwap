@@ -237,8 +237,8 @@ adds fills (`marketmaker/README.md`, "Publishing to the OrderRegistry").
   the maker's HTLC sends, a journal of order ids, hashes, blocks and states
   beside the state file, re-sends for dropped transactions, fee bumps for
   stuck ones, and `statusOf` as the answer after a revert. A registry
-  transaction still pending after the deadline or fee raises enters
-  journalled recovery. The maker tries a bounded zero-value self-send and
+  transaction still pending two slots past its deadline (at most until the
+  order expires) or after its fee raises enters journalled recovery. The maker tries a bounded zero-value self-send and
   follows both original and recovery receipts. A cancel or fill waits until
   its post is on chain. Confirmation requires blocks above inclusion (three
   by default). The hourly gas guard holds new posts and counts the winning
