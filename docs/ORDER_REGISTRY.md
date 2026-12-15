@@ -154,6 +154,9 @@ What the server does:
   newest first. The index also allows 512 standalone cancel or fill records
   (64 per maker) and four announcements for each of 256 makers. Within a
   full budget the index skips newer records and reports them in `capped`.
+  A closed post that has not expired stays outside a full history budget,
+  within its own limits of the live size, so a reorg that removes its
+  closure brings it back.
 - An expired post leaves after an hour. A terminal record and its retained
   post and matching intent stay for 49 hours from the terminal block. Other
   intents leave 20 minutes after expiry. Announcements leave after 3 hours.
@@ -192,7 +195,8 @@ maker M for order id X closes M's open signed order whose derived id is X
 (status `cancelled`). The registry and the book derive the id from the same
 maker account and nonce, so only that order's own maker can trigger it. A fill
 closes the order only when it passes every reader check against the book's
-own copy of the order (same digest, `respondBy` within its expiry). A fill
+own copy of the order (same digest, `respondBy` within its expiry), whether
+or not it passed against the registry's copy. A fill
 sets the same `cancelled` status as a cancel: the book has no signed FillV2
 for it. Limits:
 

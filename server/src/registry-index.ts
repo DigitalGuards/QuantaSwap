@@ -189,6 +189,10 @@ export interface RegistryWithdrawal {
   source: RegistrySource;
   /** Fill only: the event, to check against the book's own copy of the order. */
   fill?: OrderFilledEvent;
+  /** Fill only: whether it passed the reader checks against the registry's
+   *  copy of the order. Informational: only `fillMatchesOrder` against the
+   *  book's own signed order authorizes a withdrawal. */
+  fillVerified?: boolean;
   /** Fill only: the intent the index holds for it, if any. */
   intent?: RegistryIntent;
 }
@@ -683,6 +687,11 @@ export class RegistryIndex {
     const announcements = new Map<string, Announcement[]>();
     const live = { count: 0, makers: new Map<string, number>() };
     const history = { count: 0, makers: new Map<string, number>() };
+    // Closed posts still unexpired, kept past a full history budget: a
+    // reorg that removes the closure makes them live again. Same caps as
+    // the live budget, counted on their own.
+    const standby = { count: 0, makers: new Map<string, number>() };
+    const standbyLogs = new Set<StoredRegistryLog>();
     const terminalsPerMaker = new Map<string, number>();
     let refused = 0;
     let capped = 0;
@@ -755,6 +764,24 @@ export class RegistryIndex {
               budget.count >= limits.maxOrders ||
               makerCount >= limits.maxOrdersPerMaker
             ) {
+              const standbyCount = standby.makers.get(event.maker) ?? 0;
+              if (
+                budget === history &&
+                closed.has(key) &&
+                order.terms.expiresAt > now &&
+                standby.count < limits.maxOrders &&
+                standbyCount < limits.maxOrdersPerMaker
+              ) {
+                standby.count += 1;
+                standby.makers.set(event.maker, standbyCount + 1);
+                standbyLogs.add(log);
+                // Held until the post's own retention, not its closure's.
+                keepUntil.set(
+                  log,
+                  Math.min(Number.MAX_SAFE_INTEGER, this.retention(event, log)),
+                );
+                break;
+              }
               capped += 1;
               if (budget === live) liveCapped += 1;
               else historyCapped += 1;
@@ -864,7 +891,7 @@ export class RegistryIndex {
       }
     }
 
-    const accepted = new Set<StoredRegistryLog>();
+    const accepted = new Set<StoredRegistryLog>(standbyLogs);
     for (const record of orders.values()) {
       accepted.add(record.log);
       for (const intent of record.intents) accepted.add(intent.log);
@@ -975,8 +1002,7 @@ export class RegistryIndex {
     for (const record of this.orders.values()) {
       const closed = record.closed;
       if (closed === undefined || closed.log.blockNumber > through) continue;
-      const fill =
-        closed.fill?.verified === true ? closed.fill.event : undefined;
+      const fill = closed.fill?.event;
       const intent =
         fill === undefined
           ? undefined
@@ -986,7 +1012,9 @@ export class RegistryIndex {
         maker: record.maker,
         orderId: record.orderId,
         source: sourceOf(closed.log),
-        ...(fill === undefined ? {} : { fill }),
+        ...(fill === undefined
+          ? {}
+          : { fill, fillVerified: closed.fill?.verified === true }),
         ...(intent === undefined ? {} : { intent }),
       });
     }
@@ -997,7 +1025,9 @@ export class RegistryIndex {
         maker: terminal.maker,
         orderId: terminal.orderId,
         source: sourceOf(terminal.log),
-        ...(terminal.fill === undefined ? {} : { fill: terminal.fill }),
+        ...(terminal.fill === undefined
+          ? {}
+          : { fill: terminal.fill, fillVerified: false }),
       });
     }
     return out;

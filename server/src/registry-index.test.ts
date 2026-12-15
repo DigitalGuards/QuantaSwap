@@ -14,6 +14,7 @@ import { protocolV2Config } from "./protocol-v2-config.js";
 import {
   RegistryIndex,
   bookRegistryPolicy,
+  fillMatchesOrder,
   type RegistryIndexOptions,
 } from "./registry-index.js";
 import { sha256Hex } from "./registry-payload.js";
@@ -284,11 +285,47 @@ void describe("registry index", () => {
     assert.equal(index.status().unverifiedFills, 1);
     const [withdrawal] = index.withdrawals();
     assert.equal(withdrawal?.kind, "filled");
+    assert.ok(withdrawal.fill !== undefined, "the event goes to the book");
+    assert.equal(withdrawal.fillVerified, false);
     assert.equal(
-      withdrawal.fill,
-      undefined,
-      "an unverified fill cannot authorize withdrawal",
+      fillMatchesOrder(withdrawal, orderBytes(posted.terms)),
+      false,
+      "an unverified fill does not authorize withdrawal by itself",
     );
+  });
+
+  void it("passes a fill that fails against the registry copy to the book, whose own signed order decides", async () => {
+    const chain = new FakeChain(10);
+    const posted = postOrder();
+    // The book holds the same order id with other terms, so the maker's
+    // FillV2 names the book's digest and fails against the registry copy.
+    const book = orderTerms({ expiresAt: String(T0 + 3600) });
+    assert.equal(orderIdOf(book), orderIdOf(posted.terms));
+    const fill = fillTerms(book, intentTerms(book));
+    chain.append([posted.log]); // T0
+    chain.append([]);
+    chain.append([]);
+    chain.append([
+      orderFilledLog(
+        MAKER,
+        orderIdOf(posted.terms),
+        fill.takerQrlAccount,
+        fill.intentDigest,
+        fill.hashlock,
+        fillBytes(fill),
+      ),
+    ]); // T0 + 180
+    for (let i = 0; i < 3; i += 1) chain.append([]);
+    const index = makeIndex([chain], { now: T0 + 400 });
+    await index.poll();
+    assert.deepEqual(index.listOrders(), []);
+    assert.equal(index.status().unverifiedFills, 1);
+    const [withdrawal] = index.withdrawals();
+    assert.equal(withdrawal?.kind, "filled");
+    assert.ok(withdrawal.fill !== undefined);
+    assert.equal(withdrawal.fillVerified, false);
+    assert.equal(fillMatchesOrder(withdrawal, orderBytes(book)), true);
+    assert.equal(fillMatchesOrder(withdrawal, orderBytes(posted.terms)), false);
   });
 
   void it("verifies a fill against the held order and intent", async () => {
@@ -328,6 +365,7 @@ void describe("registry index", () => {
     assert.deepEqual(index.listOrders(), []);
     const [withdrawal] = index.withdrawals();
     assert.equal(withdrawal?.intent?.intentId, sha256Hex(payload));
+    assert.equal(withdrawal.fillVerified, true);
     clock.now = T0 + 2 * 3600;
     chain.append(
       [makerEndpointLog(OTHER_MAKER, clock.now + 60, "")],
@@ -436,6 +474,49 @@ void describe("registry index", () => {
     await index.poll();
     assert.equal(index.listOrders()[0]?.orderId, orderIdOf(first.terms));
     assert.deepEqual(index.withdrawals(), []);
+  });
+
+  void it("restores the original post on reorg even when the history budget is full", async () => {
+    const chain = new FakeChain(10);
+    const old = postOrder({ nonce: bytes32(0x50) });
+    const first = postOrder();
+    const second = postOrder({ nonce: bytes32(0x52) });
+    const third = postOrder({ nonce: bytes32(0x53) });
+    // An earlier closed post fills the history budget of one.
+    chain.append([old.log, orderCancelledLog(MAKER, orderIdOf(old.terms))]);
+    chain.append([first.log]);
+    for (let j = 0; j < 3; j += 1) chain.append([]);
+    const index = makeIndex(
+      [chain],
+      { now: T0 + 600 },
+      { limits: { maxOrders: 1, maxOrdersPerMaker: 1 } },
+    );
+    await index.poll();
+    assert.equal(index.listOrders()[0]?.orderId, orderIdOf(first.terms));
+    chain.append([
+      orderCancelledLog(MAKER, orderIdOf(first.terms)),
+      second.log,
+      third.log,
+      orderCancelledLog(MAKER, orderIdOf(third.terms)),
+    ]); // block 15
+    for (let j = 0; j < 3; j += 1) chain.append([]);
+    await index.poll();
+    assert.equal(index.listOrders()[0]?.orderId, orderIdOf(second.terms));
+    // The kept post has its own bound: a second closed post past it is
+    // capped as history.
+    assert.equal(index.status().historyCapped, 1);
+    assert.equal(index.status().liveCapped, 0);
+    chain.reorgFrom(15);
+    for (let j = 0; j < 4; j += 1) chain.append([]);
+    await index.poll();
+    assert.deepEqual(
+      index.listOrders().map((order) => order.orderId),
+      [orderIdOf(first.terms)],
+    );
+    assert.deepEqual(
+      index.withdrawals().map((w) => w.orderId),
+      [orderIdOf(old.terms)],
+    );
   });
 
   void it("serves each maker's newest announcement, which may withdraw it", async () => {
