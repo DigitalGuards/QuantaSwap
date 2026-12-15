@@ -197,7 +197,10 @@ Registry records are served on `GET /api/registry/orders` and
 federation feed, so the signed book, its caps and its peers are unchanged. The
 index keeps `<ORDERBOOK_DATA>.registry` beside the orders file, inside the same
 single-writer lease. That file is a cache: when it is missing, unreadable or
-written for another registry, the index rebuilds it from the chain. RPC errors
+built for a different chain, registry, start block or confirmation depth, the
+index rebuilds it from the chain. Live quotes have their own limit of 256
+(32 per maker), separate from retained history. Signed-order withdrawals
+require a successful poll through the event at the configured depth. RPC errors
 show in `registry.lastError` and never stop the book or flip `/api/health`.
 
 With `ORDERBOOK_REGISTRY_WITHDRAW_SIGNED_ORDERS=true`, a confirmed

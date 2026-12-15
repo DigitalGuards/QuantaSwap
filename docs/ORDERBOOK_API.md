@@ -640,7 +640,10 @@ otherwise:
   "resyncs": 0,
   "records": { "orders": 2, "openOrders": 0, "intents": 0, "terminals": 0, "makers": 1 },
   "refused": 1,           // records that failed a reader check
-  "capped": 0,            // records dropped by a retention cap
+  "capped": 0,            // all retention caps on the latest index rebuild
+  "liveCapped": 0,        // live posts omitted during that rebuild
+  "historyCapped": 0,     // expired or closed posts omitted
+  "lastLiveCapAt": null,  // most recent live omission since startup, in ms
   "unverifiedFills": 0,   // fills that closed an order but failed a payload check
   "withdrawSignedOrders": false,
   "withdrawnSignedOrders": 0

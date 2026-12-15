@@ -284,6 +284,11 @@ void describe("registry index", () => {
     assert.equal(index.status().unverifiedFills, 1);
     const [withdrawal] = index.withdrawals();
     assert.equal(withdrawal?.kind, "filled");
+    assert.equal(
+      withdrawal.fill,
+      undefined,
+      "an unverified fill cannot authorize withdrawal",
+    );
   });
 
   void it("verifies a fill against the held order and intent", async () => {
@@ -315,13 +320,22 @@ void describe("registry index", () => {
       ),
     ]); // T0 + 180
     for (let i = 0; i < 3; i += 1) chain.append([]);
-    const index = makeIndex([chain], { now: T0 + 400 });
+    const clock = { now: T0 + 400 };
+    const index = makeIndex([chain], clock);
     await index.poll();
     assert.equal(index.status().unverifiedFills, 0);
     assert.equal(index.status().refused, 0);
     assert.deepEqual(index.listOrders(), []);
     const [withdrawal] = index.withdrawals();
     assert.equal(withdrawal?.intent?.intentId, sha256Hex(payload));
+    clock.now = T0 + 2 * 3600;
+    chain.append(
+      [makerEndpointLog(OTHER_MAKER, clock.now + 60, "")],
+      clock.now,
+    );
+    for (let j = 0; j < 3; j += 1) chain.append([], clock.now);
+    await index.poll();
+    assert.equal(index.withdrawals()[0]?.intent?.intentId, sha256Hex(payload));
   });
 
   void it("keeps a cancel for an order it never held, for the signed-book effect", async () => {
@@ -350,6 +364,78 @@ void describe("registry index", () => {
     await index.poll();
     assert.equal(index.listOrders().length, 1);
     assert.equal(index.status().capped, 1);
+    assert.equal(index.status().liveCapped, 1);
+    assert.equal(index.status().lastLiveCapAt, (T0 + 60) * 1000);
+  });
+
+  void it("keeps all 28 current orders through repeated ten-minute rotations and replay", async () => {
+    const chain = new FakeChain(10);
+    const clock = { now: T0 };
+    const index = makeIndex([chain], clock);
+    for (let cycle = 0; cycle < 16; cycle += 1) {
+      const start = T0 + cycle * 600;
+      const expected: string[] = [];
+      for (let minute = 0; minute < 10; minute += 1) {
+        const batch = [];
+        if (minute < 4) {
+          for (let slot = 0; slot < 7; slot += 1) {
+            const serial = cycle * 28 + minute * 7 + slot + 1;
+            const posted = postOrder({
+              nonce: `0x${serial.toString(16).padStart(64, "0")}`,
+              issuedAt: String(start),
+              expiresAt: String(start + 600),
+            });
+            batch.push(posted.log);
+            expected.push(orderIdOf(posted.terms));
+          }
+        }
+        chain.append(batch);
+        clock.now = start + minute * 60;
+        if (minute === 6) {
+          await index.poll();
+          assert.equal(index.status().lastError, null);
+          assert.deepEqual(
+            index.listOrders().map((row) => row.orderId),
+            expected.reverse(),
+          );
+          assert.ok(Number(statusRecords(index).orders) <= 64);
+          assert.equal(index.status().liveCapped, 0);
+          assert.equal(index.status().lastLiveCapAt, null);
+          if (cycle === 2) assert.ok(Number(index.status().historyCapped) > 0);
+        }
+      }
+    }
+    const clean = makeIndex([chain], clock);
+    await clean.poll();
+    await index.poll();
+    assert.deepEqual(clean.listOrders(), index.listOrders());
+  });
+
+  void it("releases a live slot on closure and restores the original post on reorg", async () => {
+    const chain = new FakeChain(10);
+    const first = postOrder();
+    const second = postOrder({ nonce: bytes32(0x52) });
+    chain.append([first.log]);
+    for (let j = 0; j < 3; j += 1) chain.append([]);
+    const index = makeIndex(
+      [chain],
+      { now: T0 + 300 },
+      { limits: { maxOrders: 1, maxOrdersPerMaker: 1 } },
+    );
+    await index.poll();
+    chain.append([
+      orderCancelledLog(MAKER, orderIdOf(first.terms)),
+      second.log,
+    ]);
+    for (let j = 0; j < 3; j += 1) chain.append([]);
+    await index.poll();
+    assert.equal(index.listOrders()[0]?.orderId, orderIdOf(second.terms));
+    assert.equal(index.withdrawals().length, 1);
+    chain.reorgFrom(14);
+    for (let j = 0; j < 4; j += 1) chain.append([]);
+    await index.poll();
+    assert.equal(index.listOrders()[0]?.orderId, orderIdOf(first.terms));
+    assert.deepEqual(index.withdrawals(), []);
   });
 
   void it("serves each maker's newest announcement, which may withdraw it", async () => {
@@ -495,6 +581,52 @@ void describe("registry index", () => {
 });
 
 void describe("registry index persistence", () => {
+  void it("gates withdrawals on a fresh successful poll and the current confirmation depth", async () => {
+    const file = tempFile();
+    const chain = new FakeChain(10);
+    chain.append([orderCancelledLog(MAKER, bytes32(0x12))]);
+    chain.append([]);
+    const clock = { now: T0 + 100 };
+    const shallow = makeIndex([chain], clock, {
+      dataFile: file,
+      confirmations: 1,
+    });
+    await shallow.poll();
+    assert.equal(shallow.withdrawals().length, 1);
+    const resumed = makeIndex([chain], clock, {
+      dataFile: file,
+      confirmations: 1,
+    });
+    assert.deepEqual(resumed.withdrawals(), []);
+    chain.failNext = 1;
+    assert.equal(await resumed.poll(), false);
+    assert.deepEqual(resumed.withdrawals(), []);
+    assert.equal(await resumed.poll(), true);
+    assert.equal(resumed.withdrawals().length, 1);
+    chain.failNext = 1;
+    await resumed.poll();
+    assert.deepEqual(resumed.withdrawals(), []);
+    const deeper = makeIndex([chain], clock, {
+      dataFile: file,
+      confirmations: 3,
+    });
+    assert.deepEqual(deeper.withdrawals(), []);
+    await deeper.poll();
+    assert.deepEqual(deeper.withdrawals(), []);
+    chain.append([]);
+    chain.append([]);
+    await deeper.poll();
+    assert.equal(deeper.withdrawals().length, 1);
+    const fork = makeIndex([chain], clock, {
+      dataFile: file,
+      confirmations: 3,
+    });
+    chain.reorgFrom(10);
+    for (let j = 0; j < 4; j += 1) chain.append([]);
+    await fork.poll();
+    assert.deepEqual(fork.withdrawals(), []);
+  });
+
   void it("persists its cursor and records and resumes from them", async () => {
     const file = tempFile();
     const chain = new FakeChain(10);
@@ -715,6 +847,8 @@ void describe("registry index review fixes", () => {
       startBlock: 5,
       dataFile: file,
     });
+    assert.deepEqual(reloaded.withdrawals(), []);
+    await reloaded.poll();
     assert.deepEqual(records(reloaded), records(index));
   });
 });

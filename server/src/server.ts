@@ -698,7 +698,7 @@ const registryIndex =
       });
 let registryWithdrawnOrders = 0;
 
-/** The cross-effect, run after every registry poll while it is enabled. It
+/** The cross-effect, run after every successful registry poll while it is enabled. It
  *  re-applies every retained withdrawal, so a signed order that arrives after
  *  the on-chain cancel is closed on the next poll. */
 async function applyRegistryWithdrawals(): Promise<void> {
