@@ -17,8 +17,10 @@ explicitly closed in the project release notes.
 
 ## Quote admission and retained proofs
 
-New quotes expire after five minutes by default (`MM_ORDER_LIFETIME_S`, integer
-180 through 1800 seconds). Existing signed records keep their original expiry.
+New quotes expire after five minutes by default. Enabling registry posting
+raises the default to ten minutes or longer, depending on confirmation and
+refresh settings. `MM_ORDER_LIFETIME_S` takes an integer from 180 through
+1800 seconds. Existing signed records keep their original expiry.
 The maker durably accounts for each quote through the book's cancellation grace
 and for filled orders through their recovery retention horizon. A local budget
 of 60 retained records leaves headroom below the book's unchanged 64-record
@@ -585,7 +587,7 @@ is logged, counted and retried with backoff while the maker keeps working.
 | `MM_REGISTRY_POST` | `false` | Post each public order and cancel it on chain when the maker withdraws it. |
 | `MM_REGISTRY_FILL` | `false` | Record each fill the maker accepts. Needs `MM_REGISTRY_POST=true`. |
 | `MM_REGISTRY_MAX_GAS_PER_HOUR` | `20000000` | Spend guard: posts wait while the last hour's registry gas would pass it. Minimum 250000. |
-| `MM_REGISTRY_CONFIRMATIONS` | `3` | Blocks before a registry transaction counts as final (1 to 64). |
+| `MM_REGISTRY_CONFIRMATIONS` | `3` | Blocks above the inclusion block (1 to 64, subject to the lifetime limit). |
 
 The maker refuses to start when the settings disagree: a switch without an
 address, an address with both switches off, fills without posts, an address
@@ -594,10 +596,22 @@ private orders are never published), or a guard below the minimum. At boot it
 checks the chain id and block 0 of the QRL endpoint and that the address holds
 the OrderRegistry runtime this kit knows; anything else stops the start.
 
-What a maker publishes, from its own QRL account:
+Set the confirmation depth to match the reader. A post needs more than
+`(2 + confirmations) * 60 + 15 + 60 + refresh lead + tick` seconds of life.
+That allows two slots for inclusion, the reader's confirmation depth, its
+default 15-second poll, a minute to respond and the maker's refresh window.
+The default settings need more than 480 seconds. With publishing enabled,
+the default lifetime is the larger of 600 seconds and this minimum plus
+60 seconds. The maker rejects a shorter or equal lifetime at startup and
+skips delayed posts that have lost this margin. If the reader polls less
+often, allow extra time. Inclusion delays and repricing can still retire a
+quote before discovery. Check the current signed order with its maker before
+taking it.
 
-- `post(orderId, expiresAt, order)` for every public ladder order with at
-  least 3 minutes of life left. `order` is the unsigned canonical OrderV2
+The maker publishes from its own QRL account.
+
+- `post(orderId, expiresAt, order)` for each public ladder order with enough
+  life remaining. `order` is the unsigned canonical OrderV2
   message, the same bytes the maker signed for the book, with the same order
   id and expiry. Prelocked and private orders are never published.
 - `cancel(orderId)` when the maker withdraws an order it posted on chain
@@ -622,20 +636,28 @@ whether the action already happened. A broadcast whose answer was lost is
 followed as sent, and a withdrawn order whose post was ever broadcast gets a
 cancel once its post is on chain. A fill also waits for its post.
 
-Settlement never waits on the registry. A registry transaction still pending
-after its 4 fee raises (25 minutes), or whose next raise would pass the kit's
-50 gwei tip cap, is given up: the kit replaces it at its nonce with a
-zero-value send to its own account at a higher fee, so the HTLC sends queued
-behind it can mine. `/health` shows it as a failure with the code `stuck`,
-and `cleared` counts such nonces once mined. A settlement send that times out
-keeps its nonce reserved, so a registry transaction never takes a nonce that
-send may still use.
+The publisher checks deadlines and maker decisions before signing and
+broadcasting. When the original action is no longer useful or has exhausted
+its fee increases, the maker journals the nonce and original hashes before
+preparing a zero-value replacement to its own account. It follows both sets
+of hashes through restart and shallow reorgs. Only a receipt with the required
+number of blocks above it counts as confirmed. `observed` counts actions
+identified through a latest-state lookup.
 
-When the guard is reached the kit holds new posts, logs it once, and sends
-each held post when the hour's window has room for it; a post whose order
-would expire first is dropped. Cancels and fills always go out: a withdrawn
-order should not stay open on chain, and a fill closes an order the maker
-already took. Their gas still counts in the hour's spend.
+Registry transactions have a 50 gwei tip ceiling and a 100 gwei maximum
+fee per gas. The gas limit is at most 250,000 for calls and 100,000 for
+recovery, bounding the respective offers at 0.025 and 0.01 Quanta. At the
+limit the maker continues to watch the nonce and retries within those bounds.
+While a recovery is pending inclusion, the publisher holds new registry
+submissions. Settlement uses the shared nonce lane independently. An earlier
+unresolved nonce can delay mining of later settlement sends. Check
+`oldestUnresolvedNonce`, `recoveryLimited` and `lastError` when this occurs.
+A settlement send that times out keeps its nonce reserved.
+
+The hourly guard counts receipt gas once and reserves the larger of the
+pending call and recovery gas limits at a shared nonce. A post waits for
+room or expires. Cancels, fills and recovery sends bypass the hourly guard
+and still contribute to the total.
 
 Costs on the QRL v2.0 RC1 Testnet. The kit signs registry transactions with
 the same fee policy as its HTLC sends (a 2.5 gwei tip at least). The base fee
@@ -655,7 +677,8 @@ for repricing and fills on top of that ladder.
 
 `/health` carries a `registry` block: `enabled`, `posting`, `recordingFills`,
 `posted`, `cancelled`, `filled` (confirmed counts since start), `failures`, `cleared`,
-`queued`, `pending`, `gasSpentLastHour`, `weiSpentLastHour`,
+`observed`, `queued`, `pending`, `recovering`, `recoveryLimited`,
+`oldestUnresolvedNonce`, `gasReserved`, `gasSpentLastHour`, `weiSpentLastHour`,
 `gasLimitPerHour`, `guardTripped`, `lastError` (a short code) and
 `lastErrorAt`. It never changes the health status.
 

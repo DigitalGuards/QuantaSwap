@@ -37,9 +37,6 @@ export const KNOWN_REGISTRY_RUNTIME_SHA256: readonly string[] = [
   "78916c3e70223f96995552526b0d24e826abb23db28175274a872d9d3a4cf654",
 ];
 
-/** One QRL slot. A registry transaction is assumed to land within two. */
-export const REGISTRY_SLOT_S = 60;
-
 /** Amount bounds of the book's own asset table (server/src/assets.ts), so an
  *  order the kit posts passes the book's registry index. The kit's asset
  *  table carries only the minimums. */

@@ -495,6 +495,7 @@ void describe("registry settings", () => {
 
   void it("is off by default", () => {
     assert.equal(configWith({}).registry, null);
+    assert.equal(configWith({}).orderLifetimeS, 300);
   });
 
   void it("reads every switch, with a guard and three confirmations by default", () => {
@@ -509,7 +510,9 @@ void describe("registry settings", () => {
       fill: true,
       maxGasPerHour: 20_000_000n,
       confirmations: 3,
+      minPostLifeS: 480,
     });
+    assert.equal(cfg.orderLifetimeS, 600);
     const tuned = configWith({
       MM_REGISTRY_ADDRESS: address.toLowerCase().replace(/^q/, "Q"),
       MM_REGISTRY_POST: "true",
@@ -522,6 +525,29 @@ void describe("registry settings", () => {
     assert.equal(registry.fill, false);
     assert.equal(registry.maxGasPerHour, 1_000_000n);
     assert.equal(registry.confirmations, 5);
+    assert.equal(registry.minPostLifeS, 600);
+    assert.equal(tuned.orderLifetimeS, 660);
+  });
+
+  void it("reserves time for confirmation, polling, response and the configured refresh window", () => {
+    const settings = { MM_REGISTRY_ADDRESS: address, MM_REGISTRY_POST: "true" };
+    for (const lifetime of [300, 480]) {
+      assert.throws(
+        () =>
+          configWith({ ...settings, MM_ORDER_LIFETIME_S: String(lifetime) }),
+        /must exceed 480/,
+      );
+    }
+    assert.throws(
+      () =>
+        configWith({
+          ...settings,
+          MM_ORDER_REFRESH_LEAD_S: "110",
+          MM_TICK_MS: "20000",
+          MM_ORDER_LIFETIME_S: "505",
+        }),
+      /must exceed 505/,
+    );
   });
 
   void it("refuses every misconfiguration", () => {

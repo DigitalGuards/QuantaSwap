@@ -211,11 +211,14 @@ maker's own QRL account. It is off unless the operator sets
 `MM_REGISTRY_ADDRESS` and `MM_REGISTRY_POST=true`; `MM_REGISTRY_FILL=true`
 adds fills (`marketmaker/README.md`, "Publishing to the OrderRegistry").
 
-- **Post.** Each public ladder order with at least 3 minutes of life gets
+- **Post.** Each public ladder order with sufficient life remaining gets
   `post(orderId, expiresAt, order)`, with the unsigned bytes of the OrderV2 it
   signed for the book, the same order id and the same expiry. Private and
   prelocked orders are not published, and a request-mode maker cannot turn
-  publishing on.
+  publishing on. The maker budgets two slots for inclusion, confirmation
+  depth, polling, a response minute and the refresh window. Registry posting
+  defaults to a 600-second lifetime at the usual depth of three. Check the
+  signed order and maker availability before taking a discovered quote.
 - **Cancel.** When the maker withdraws an order it posted (reprice, drain,
   decline), it sends `cancel(orderId)` unless the order has 3 minutes or less
   to live. A replaced order is a cancel of the old id and a post of the new
@@ -234,15 +237,15 @@ adds fills (`marketmaker/README.md`, "Publishing to the OrderRegistry").
   the maker's HTLC sends, a journal of order ids, hashes, blocks and states
   beside the state file, re-sends for dropped transactions, fee bumps for
   stuck ones, and `statusOf` as the answer after a revert. A registry
-  transaction still stuck after its fee raises is replaced at its nonce with
-  an empty send, so the HTLC sends behind it are never held up. A cancel or
-  fill goes out only once its post is on chain. A configurable number of
-  blocks (3 by default) makes a transaction final for the kit's counts. An
-  hourly gas guard holds new posts until the window has room; cancels and
-  fills go through.
-- **Isolation.** The registry is a second transport. A registry or RPC failure
-  is logged, counted in `/health` and retried with backoff, and never stops
-  quoting or settlement.
+  transaction still pending after the deadline or fee raises enters
+  journalled recovery. The maker tries a bounded zero-value self-send and
+  follows both original and recovery receipts. A cancel or fill waits until
+  its post is on chain. Confirmation requires blocks above inclusion (three
+  by default). The hourly gas guard holds new posts and counts the winning
+  receipt once, including recovery.
+- **Isolation.** Registry failures are logged, counted in `/health` and
+  retried with backoff. Quoting and settlement run independently, though an
+  unresolved earlier nonce can delay mining of subsequent settlement sends.
 
 With posting on and fills off, a filled order stays Open on chain until it
 expires. A reader that also follows the book sees the fill there.

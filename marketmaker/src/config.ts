@@ -70,11 +70,12 @@ export interface RegistryConfig {
   post: boolean;
   /** Record each fill this maker accepts for an order it posted. */
   fill: boolean;
-  /** Gas the registry may use in any rolling hour. Posts and fills stop at
-   *  the limit; cancels of orders already posted still go out. */
+  /** The rolling hour guard holds new posts. All registry gas counts. */
   maxGasPerHour: bigint;
   /** Blocks on top of a registry transaction before it counts as done. */
   confirmations: number;
+  /** Remaining signed lifetime needed before posting a quote. */
+  minPostLifeS: number;
 }
 
 /** Ladder policy for one ETH-leg asset. */
@@ -389,6 +390,19 @@ export function loadRequestModeConfig(
   };
 }
 
+/** Approximate length of one QRL slot in seconds. */
+export const REGISTRY_SLOT_S = 60;
+
+/** Two slots for inclusion, the reader's depth, its default poll interval,
+ *  one minute for a response, and the maker's refresh window. */
+export function registryPostLifeS(
+  confirmations: number,
+  leadS: number,
+  tickS: number,
+): number {
+  return (2 + confirmations) * REGISTRY_SLOT_S + 15 + 60 + leadS + tickS;
+}
+
 /** Default spend guard: a 28-order ladder that reposts every rung every
  *  10 minutes posts 168 orders an hour, about 14.9 million gas. */
 export const DEFAULT_REGISTRY_MAX_GAS_PER_HOUR = 20_000_000n;
@@ -401,6 +415,8 @@ const MIN_REGISTRY_MAX_GAS_PER_HOUR = 250_000n;
  *  starts a maker that does something else than the operator meant. */
 export function loadRegistryConfig(
   requestMode: RequestModeConfig | null,
+  leadS = DEFAULT_ORDER_REFRESH_LEAD_S,
+  tickS = 15,
 ): RegistryConfig | null {
   const address = env("MM_REGISTRY_ADDRESS", "").trim();
   const post = envBool("MM_REGISTRY_POST", false);
@@ -464,6 +480,7 @@ export function loadRegistryConfig(
     fill,
     maxGasPerHour,
     confirmations,
+    minPostLifeS: registryPostLifeS(confirmations, leadS, tickS),
   };
 }
 
@@ -534,18 +551,6 @@ export function loadConfig(): Config {
   const ethOrderWei = envWei("MM_ETH_ORDER_WEI", 2n * 10n ** 16n); // 0.02 ETH base size
   const ethReserveWei = envWei("MM_ETH_RESERVE_WEI", 5n * 10n ** 16n);
   const healthPort = envInt("MM_HEALTH_PORT", 8092);
-  const orderLifetimeS = Number(
-    env("MM_ORDER_LIFETIME_S", String(DEFAULT_ORDER_LIFETIME_S)),
-  );
-  if (
-    !Number.isSafeInteger(orderLifetimeS) ||
-    orderLifetimeS < 180 ||
-    orderLifetimeS > 1800
-  ) {
-    throw new Error(
-      "MM_ORDER_LIFETIME_S must be an integer between 180 and 1800",
-    );
-  }
   if (healthPort > 65_535)
     throw new Error("MM_HEALTH_PORT must be at most 65535");
   const priceFallbackIntervalS = envInt(
@@ -558,7 +563,7 @@ export function loadConfig(): Config {
     );
   }
   const requestMode = loadRequestModeConfig(assets);
-  const registry = loadRegistryConfig(requestMode);
+
   // A request maker has its own state file: a ladder instance's default path
   // is never picked up by accident.
   const stateFile = env("MM_STATE_FILE", "");
@@ -594,6 +599,28 @@ export function loadConfig(): Config {
   const orderRefreshLeadS = Number(
     env("MM_ORDER_REFRESH_LEAD_S", String(DEFAULT_ORDER_REFRESH_LEAD_S)),
   );
+  const registry = loadRegistryConfig(requestMode, orderRefreshLeadS, tickS);
+  const defaultLife =
+    registry === null
+      ? DEFAULT_ORDER_LIFETIME_S
+      : Math.max(600, registry.minPostLifeS + REGISTRY_SLOT_S);
+  const orderLifetimeS = Number(
+    env("MM_ORDER_LIFETIME_S", String(defaultLife)),
+  );
+  if (
+    !Number.isSafeInteger(orderLifetimeS) ||
+    orderLifetimeS < 180 ||
+    orderLifetimeS > 1800
+  ) {
+    throw new Error(
+      "MM_ORDER_LIFETIME_S must be an integer between 180 and 1800",
+    );
+  }
+  if (registry !== null && orderLifetimeS <= registry.minPostLifeS) {
+    throw new Error(
+      `MM_ORDER_LIFETIME_S must exceed ${String(registry.minPostLifeS)} seconds for MM_REGISTRY_CONFIRMATIONS, reader polling, refresh and response time`,
+    );
+  }
   const minOrderRefreshLeadS = 60 + tickS;
   const maxOrderRefreshLeadS = orderLifetimeS - 60 - tickS;
   if (

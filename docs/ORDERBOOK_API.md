@@ -692,6 +692,12 @@ intent or fill for them: the registry and the HTLCs carry those. An order
 leaves the list once it expires or a confirmed `OrderCancelled` or
 `OrderFilled` for it is read. Wildcard read CORS, `Cache-Control: no-store`.
 
+Use these rows for discovery. A maker can refresh or withdraw its signed
+quote while the registry still shows the original order as open. At the
+kit's default refresh settings, a maker can replace a quote with under 105
+seconds left. Check the current signed order, its digest, remaining lifetime
+and maker availability before offering a take.
+
 ### `GET /registry/makers`: maker endpoints from the OrderRegistry
 
 Same `404` and envelope as above, with `makers` in place of `orders`: for each

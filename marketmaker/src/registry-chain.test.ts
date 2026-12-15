@@ -351,7 +351,7 @@ void describe("registry RPC client", () => {
   });
 
   void it("sends the ladder's posts through the client, follows them to their confirmations", async () => {
-    const h = await makerHarness();
+    const h = await makerHarness({ env: { MM_ORDER_LIFETIME_S: "600" } });
     try {
       const chain = client();
       assert.equal(chain.account.toLowerCase(), h.maker.address.toLowerCase());
@@ -376,6 +376,7 @@ void describe("registry RPC client", () => {
           fill: true,
           maxGasPerHour: 20_000_000n,
           confirmations: 3,
+          minPostLifeS: 480,
         },
         chain,
         lane,
@@ -415,7 +416,7 @@ void describe("registry RPC client", () => {
       );
       mined = true;
       minedCount = BigInt(sent.length);
-      head = 0x66n;
+      head = 0x67n;
       await publisher.pump();
       assert.ok(
         publisher

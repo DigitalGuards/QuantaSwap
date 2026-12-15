@@ -53,9 +53,11 @@ export interface RegistryChain {
   /** The latest base fee and the tip to offer. */
   fees(): Promise<{ baseFee: bigint; tip: bigint }>;
   sign(tx: RegistryTxFields): Promise<SignedRegistryTx>;
+  estimateClearGas(): Promise<bigint>;
   /** Sign a zero-value send to the account itself at `nonce`: it takes the
    *  place of a registry transaction stuck in the pool. */
   signClear(tx: {
+    gas: bigint;
     nonce: bigint;
     maxFeePerGas: bigint;
     maxPriorityFeePerGas: bigint;
@@ -251,24 +253,28 @@ export class Web3RegistryChain implements RegistryChain {
     return { raw: signed.rawTransaction, hash: hash.toLowerCase() };
   }
 
-  async signClear(tx: {
-    nonce: bigint;
-    maxFeePerGas: bigint;
-    maxPriorityFeePerGas: bigint;
-  }): Promise<SignedRegistryTx> {
-    const gas = quantity(
+  async estimateClearGas(): Promise<bigint> {
+    return quantity(
       await this.call("qrl_estimateGas", [
         { from: this.account, to: this.account, value: "0x0" },
       ]),
       "gas estimate",
     );
+  }
+
+  async signClear(tx: {
+    gas: bigint;
+    nonce: bigint;
+    maxFeePerGas: bigint;
+    maxPriorityFeePerGas: bigint;
+  }): Promise<SignedRegistryTx> {
     const signed = await this.web3.qrl.accounts.signTransaction(
       {
         from: this.account,
         to: this.account,
         value: 0n,
         nonce: tx.nonce,
-        gas,
+        gas: tx.gas,
         maxFeePerGas: tx.maxFeePerGas,
         maxPriorityFeePerGas: tx.maxPriorityFeePerGas,
         chainId: this.opts.chainId,

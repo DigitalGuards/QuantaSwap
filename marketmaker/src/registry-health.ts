@@ -11,11 +11,17 @@ export interface RegistryHealth {
   cancelled: number;
   filled: number;
   failures: number;
-  /** Stuck registry nonces replaced with an empty send and since mined. */
+  /** Status inferred without a receipt at the required depth. */
+  observed: number;
+  /** Successful empty sends confirmed at the configured depth. */
   cleared: number;
   /** Actions waiting to be sent, and transactions sent but not confirmed. */
   queued: number;
   pending: number;
+  recovering: number;
+  recoveryLimited: number;
+  oldestUnresolvedNonce: string | null;
+  gasReserved: number;
   gasSpentLastHour: number;
   weiSpentLastHour: string;
   gasLimitPerHour: number;
@@ -33,6 +39,11 @@ export const DISABLED_REGISTRY_HEALTH: RegistryHealth = {
   filled: 0,
   failures: 0,
   cleared: 0,
+  observed: 0,
+  recovering: 0,
+  recoveryLimited: 0,
+  oldestUnresolvedNonce: null,
+  gasReserved: 0,
   queued: 0,
   pending: 0,
   gasSpentLastHour: 0,
