@@ -368,7 +368,7 @@ export function createMakerEngine(deps: EngineDeps): MakerEngine {
    *  order keeps its own terms. */
   async function lastLook(managed: ManagedOrder): Promise<LastLook> {
     if (managed.request !== undefined) return { kind: "go" };
-    await feed.refreshIfOlder(nowS(), managed.asset, cfg.fillPriceMaxAgeS);
+    await feed.refreshIfOlder(nowS, managed.asset, cfg.fillPriceMaxAgeS);
     const now = nowS();
     const mid = feed.current(now, managed.asset);
     if (mid === null) return { kind: "wait", why: "no price" };

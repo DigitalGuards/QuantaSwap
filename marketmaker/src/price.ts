@@ -31,9 +31,10 @@ export const MAX_BICONOMY_SPREAD_RATIO = 0.15;
  *  apart (about 8,600 calls a month at worst). */
 export const MIN_FALLBACK_INTERVAL_S = 900;
 
-/** At most one refresh on demand (refreshIfOlder) per this many seconds, so
- *  proposals waiting for a fresh price do not send every order of a tick to
- *  a source that is down. */
+/** A refresh on demand (refreshIfOlder) starts at least this many seconds
+ *  after the last one ended, so proposals waiting for a fresh price do not
+ *  send every order of a tick to a source that is down, and sources that
+ *  hang (up to MM_NET_TIMEOUT_MS a round) cost a tick one fetch. */
 export const ON_DEMAND_REFRESH_GAP_S = 10;
 
 const USER_AGENT = "quantaswap-marketmaker/0.1";
@@ -378,19 +379,24 @@ export class PriceFeed {
    *  `asset`'s mid more than `maxAgeS` ago (or never): it is about to answer
    *  a taker at that mid. The regular refresh keeps its own schedule, a
    *  source with a minimum interval between attempts (a call budget) is
-   *  left to it, and at most one such fetch runs every
-   *  ON_DEMAND_REFRESH_GAP_S. */
+   *  left to it, and the next such fetch waits ON_DEMAND_REFRESH_GAP_S from
+   *  the end of this one, so `clock` is read again once it is done. */
   async refreshIfOlder(
-    nowS: number,
+    clock: () => number,
     asset: AssetSymbol,
     maxAgeS: number,
   ): Promise<void> {
     if (this.opts.staticMilli !== null) return;
+    const nowS = clock();
     const cached = this.mids.get(asset);
     if (cached !== undefined && nowS - cached.fetchedAtS <= maxAgeS) return;
     if (nowS - this.lastOnDemandAtS < ON_DEMAND_REFRESH_GAP_S) return;
     this.lastOnDemandAtS = nowS;
-    await this.fetchRound(nowS, true);
+    try {
+      await this.fetchRound(nowS, true);
+    } finally {
+      this.lastOnDemandAtS = Math.max(nowS, clock());
+    }
   }
 
   /** When this maker last fetched a usable mid for `asset`, on its own

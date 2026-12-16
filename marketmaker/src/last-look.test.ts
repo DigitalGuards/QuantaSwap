@@ -47,6 +47,14 @@ function openAsk(h: MakerHarness): string {
   return ask.id;
 }
 
+/** Every open rung, in both directions. */
+function openRungs(h: MakerHarness): string[] {
+  return h.state
+    .all()
+    .filter((o) => h.book.orders.get(o.id)?.status === "open")
+    .map((o) => o.id);
+}
+
 void describe("last look at the price before a fill", () => {
   void it("withdraws the order a taker proposes on after a 50% move the cached price missed", async () => {
     const { h, market } = await ladder();
@@ -138,6 +146,28 @@ void describe("last look at the price before a fill", () => {
 
       assert.equal(market.fetches, 2, "the last look fetched the price");
       assert.equal(h.book.orders.get(ask)?.status, "locking");
+    } finally {
+      await h.close();
+    }
+  });
+
+  void it("starts one price fetch per tick while the source hangs, however many takers wait", async () => {
+    const { h, market } = await ladder();
+    try {
+      const [first, second] = openRungs(h);
+      assert.ok(first !== undefined && second !== undefined, "two open rungs");
+      h.advance(40);
+      await h.engine.tick();
+      market.down = true;
+      market.hangS = 15;
+      propose(h, first);
+      propose(h, second);
+      h.advance(15);
+      await h.engine.tick();
+
+      assert.equal(market.fetches, 2, "one attempt for both takers");
+      assert.equal(h.book.orders.get(first)?.status, "open");
+      assert.equal(h.book.orders.get(second)?.status, "open");
     } finally {
       await h.close();
     }

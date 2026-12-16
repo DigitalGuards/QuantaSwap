@@ -644,7 +644,7 @@ void describe("refreshIfOlder", () => {
     await feed.maybeRefresh(1000);
     await feed.maybeRefresh(1040);
     assert.equal(source.calls.length, 1, "the 300 s interval still runs");
-    await feed.refreshIfOlder(1040, "ETH", 30);
+    await feed.refreshIfOlder(() => 1040, "ETH", 30);
     assert.equal(source.calls.length, 2);
     assert.deepEqual(feed.currentWithAge(1040, "ETH"), {
       milli: 6_000_000n,
@@ -656,14 +656,14 @@ void describe("refreshIfOlder", () => {
     const source = scripted("primary", 0, [QUOTES]);
     const feed = feedWith([source]);
     await feed.maybeRefresh(1000);
-    await feed.refreshIfOlder(1030, "ETH", 30);
+    await feed.refreshIfOlder(() => 1030, "ETH", 30);
     assert.equal(source.calls.length, 1);
   });
 
   void it("fetches a mid it never had", async () => {
     const source = scripted("primary", 0, [QUOTES]);
     const feed = feedWith([source]);
-    await feed.refreshIfOlder(1000, "ETH", 30);
+    await feed.refreshIfOlder(() => 1000, "ETH", 30);
     assert.equal(source.calls.length, 1);
     assert.equal(feed.current(1000, "ETH"), 4_000_000n);
   });
@@ -673,22 +673,52 @@ void describe("refreshIfOlder", () => {
     const source = scripted("primary", 0, [QUOTES, down, down]);
     const feed = feedWith([source]);
     await feed.maybeRefresh(1000);
-    await feed.refreshIfOlder(1100, "ETH", 30);
-    await feed.refreshIfOlder(1100 + ON_DEMAND_REFRESH_GAP_S - 1, "ETH", 30);
+    await feed.refreshIfOlder(() => 1100, "ETH", 30);
+    await feed.refreshIfOlder(
+      () => 1100 + ON_DEMAND_REFRESH_GAP_S - 1,
+      "ETH",
+      30,
+    );
     assert.equal(source.calls.length, 2, "one attempt inside the gap");
     assert.deepEqual(feed.currentWithAge(1105, "ETH"), {
       milli: 4_000_000n,
       atS: 1000,
     });
-    await feed.refreshIfOlder(1100 + ON_DEMAND_REFRESH_GAP_S, "ETH", 30);
+    await feed.refreshIfOlder(() => 1100 + ON_DEMAND_REFRESH_GAP_S, "ETH", 30);
     assert.equal(source.calls.length, 3);
+  });
+
+  void it("waits the gap from the end of a fetch, so sources that hang cost one fetch", async () => {
+    // Sources that hang hold a round for up to MM_NET_TIMEOUT_MS; the next
+    // taker in the same tick must not start another one.
+    let now = 1000;
+    let calls = 0;
+    const hanging: PriceSource = {
+      name: "primary",
+      minIntervalS: 0,
+      fetch: () => {
+        calls += 1;
+        now += 15;
+        return Promise.reject(new Error("timeout"));
+      },
+    };
+    const feed = feedWith([hanging]);
+    await feed.refreshIfOlder(() => now, "ETH", 30);
+    assert.equal(now, 1015);
+    await feed.refreshIfOlder(() => now, "ETH", 30);
+    now = 1015 + ON_DEMAND_REFRESH_GAP_S - 1;
+    await feed.refreshIfOlder(() => now, "ETH", 30);
+    assert.equal(calls, 1);
+    now = 1015 + ON_DEMAND_REFRESH_GAP_S;
+    await feed.refreshIfOlder(() => now, "ETH", 30);
+    assert.equal(calls, 2);
   });
 
   void it("leaves the regular refresh on its own schedule", async () => {
     const source = scripted("primary", 0, [QUOTES, QUOTES, QUOTES]);
     const feed = feedWith([source]);
     await feed.maybeRefresh(1000);
-    await feed.refreshIfOlder(1250, "ETH", 30);
+    await feed.refreshIfOlder(() => 1250, "ETH", 30);
     assert.equal(source.calls.length, 2);
     await feed.maybeRefresh(1300);
     assert.equal(source.calls.length, 3, "300 s from the last regular fetch");
@@ -706,7 +736,7 @@ void describe("refreshIfOlder", () => {
     assert.equal(fallback.calls.length, 1);
     // The fallback's 900 s have passed, but a refresh on demand never spends
     // its call budget.
-    await feed.refreshIfOlder(2000, "ETH", 30);
+    await feed.refreshIfOlder(() => 2000, "ETH", 30);
     assert.equal(primary.calls.length, 2);
     assert.equal(fallback.calls.length, 1);
     await feed.maybeRefresh(2000);
@@ -722,15 +752,15 @@ void describe("refreshIfOlder", () => {
     });
     const source = scripted("primary", 0, [trailing(910), trailing(941)]);
     const feed = feedWith([source]);
-    await feed.refreshIfOlder(1000, "ETH", 30);
+    await feed.refreshIfOlder(() => 1000, "ETH", 30);
     assert.equal(feed.fetchedAtS("ETH"), 1000);
     assert.deepEqual(feed.currentWithAge(1000, "ETH"), {
       milli: 4_000_000n,
       atS: 910,
     });
-    await feed.refreshIfOlder(1025, "ETH", 30);
+    await feed.refreshIfOlder(() => 1025, "ETH", 30);
     assert.equal(source.calls.length, 1, "fetched 25 s ago, price 115 s old");
-    await feed.refreshIfOlder(1031, "ETH", 30);
+    await feed.refreshIfOlder(() => 1031, "ETH", 30);
     assert.equal(source.calls.length, 2);
     assert.equal(feed.fetchedAtS("ETH"), 1031);
   });
@@ -762,7 +792,7 @@ void describe("refreshIfOlder", () => {
       timeoutMs: 1000,
       log: () => undefined,
     });
-    await feed.refreshIfOlder(10_000, "ETH", 30);
+    await feed.refreshIfOlder(() => 10_000, "ETH", 30);
     assert.equal(source.calls.length, 0);
   });
 });

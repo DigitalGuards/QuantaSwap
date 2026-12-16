@@ -526,11 +526,13 @@ export class FakeMakerBook extends OrderBookClient {
 }
 
 /** The market behind the harness's USD feed: the ETH price in USD (QRL
- *  stays at 1 USD), whether the source is down, and how often it was asked. */
+ *  stays at 1 USD), whether the source is down, and how often it was asked.
+ *  `hangS` moves the clock on at every fetch, as a source that hangs. */
 export interface UsdFeedControl {
   ethUsd: number;
   down: boolean;
   fetches: number;
+  hangS?: number;
 }
 
 export interface MakerHarnessOptions {
@@ -718,6 +720,7 @@ export async function makerHarness(
                 const market = options.usdFeedControl;
                 if (market !== undefined) {
                   market.fetches += 1;
+                  time.now += market.hangS ?? 0;
                   if (market.down) return Promise.reject(new Error("down"));
                 }
                 const atS = clock() - (options.usdFeedAgeS ?? 0);
