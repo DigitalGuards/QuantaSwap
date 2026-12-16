@@ -12,6 +12,7 @@ import {
   decodeRegistryStatus,
   encodeRegistryStatusOf,
   KNOWN_REGISTRY_RUNTIME_SHA256,
+  registryTakesBatches,
   runtimeDigest,
   type RegistryRecordStatus,
 } from "./registry-calls.js";
@@ -436,12 +437,13 @@ export class Web3RegistryChain implements RegistryChain {
 /**
  * The boot check: the QRL endpoint serves the pinned chain (chain id and
  * block 0), and the registry address holds the OrderRegistry runtime this kit
- * was built for. Anything else refuses to start.
+ * was built for. Anything else refuses to start. `batch` tells whether that
+ * runtime takes postMany and cancelMany.
  */
 export async function assertRegistryRuntime(
   leg: LegRpc,
   registry: string,
-): Promise<void> {
+): Promise<{ batch: boolean }> {
   await assertQrlRuntime(leg);
   const code = await rpc(
     leg.url,
@@ -463,4 +465,5 @@ export async function assertRegistryRuntime(
       "MM_REGISTRY_ADDRESS holds code that is not an OrderRegistry runtime this kit knows",
     );
   }
+  return { batch: registryTakesBatches(code) };
 }

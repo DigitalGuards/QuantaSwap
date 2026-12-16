@@ -33,6 +33,7 @@ import {
   isRegistryPublishable,
   kitRegistryPolicy,
   REGISTRY_MAX_BATCH,
+  REGISTRY_MAX_BATCH_BYTES,
   registryFillArgs,
   registryPostArgs,
   runtimeDigest,
@@ -273,6 +274,25 @@ void describe("registry calldata", () => {
     );
     assert.throws(() =>
       encodeRegistryPostMany([item, { ...item, orderId: "0x1234" }]),
+    );
+    // 32 orders at the payload cap would be about 270 KB of calldata, past
+    // the node's transaction limit: the encoder refuses past
+    // REGISTRY_MAX_BATCH_BYTES, and 14 such orders still fit.
+    const large = (count: number) =>
+      Array.from({ length: count }, () => ({
+        ...item,
+        orderId: randomBytes32(),
+        order: new Uint8Array(8192),
+      }));
+    const fits = encodeRegistryPostMany(large(14));
+    assert.ok((fits.length - 2) / 2 <= REGISTRY_MAX_BATCH_BYTES);
+    assert.throws(
+      () => encodeRegistryPostMany(large(15)),
+      /exceeds 120000 bytes of calldata/,
+    );
+    assert.throws(
+      () => encodeRegistryPostMany(large(REGISTRY_MAX_BATCH)),
+      /exceeds 120000 bytes of calldata/,
     );
     assert.throws(() => encodeRegistryCancelMany([]), /1 to 32/);
     assert.throws(
@@ -544,7 +564,10 @@ void describe("registry boot check", () => {
       );
       genesis = protocolV2Config.qrlGenesisHash;
       code = rc1.runtime;
-      await assertRegistryRuntime(leg(), registry);
+      // The first RC1 runtime has no postMany or cancelMany.
+      assert.deepEqual(await assertRegistryRuntime(leg(), registry), {
+        batch: false,
+      });
       code = `${rc1.runtime.slice(0, -2)}00`;
       await assert.rejects(
         assertRegistryRuntime(leg(), registry),

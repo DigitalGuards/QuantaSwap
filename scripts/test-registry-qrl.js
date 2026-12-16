@@ -144,7 +144,7 @@ async function main() {
   const digest = kit.calls.runtimeDigest(deployedBytecode);
   assert.ok(
     kit.calls.KNOWN_REGISTRY_RUNTIME_SHA256.includes(digest) &&
-      kit.calls.BATCH_REGISTRY_RUNTIME_SHA256.includes(digest),
+      kit.calls.registryTakesBatches(deployedBytecode),
     `the kit does not know the compiled OrderRegistry runtime ${digest}: add it to marketmaker/src/registry-calls.ts`,
   );
   console.log(`[registry] the kit knows the compiled runtime ${digest} as a batch registry`);

@@ -49,6 +49,12 @@ export const BATCH_REGISTRY_RUNTIME_SHA256: readonly string[] = [
   "79c7b3c34bc34ace896f14cb2418d522865d850406674086dc5cc39b5d77d353",
 ];
 
+/** Whether this OrderRegistry runtime takes postMany and cancelMany. A kit
+ *  sends batches only to such a runtime and single calls to any other. */
+export function registryTakesBatches(code: string): boolean {
+  return BATCH_REGISTRY_RUNTIME_SHA256.includes(runtimeDigest(code));
+}
+
 /** Amount bounds of the book's own asset table (server/src/assets.ts), so an
  *  order the kit posts passes the book's registry index. The kit's asset
  *  table carries only the minimums. */
@@ -72,6 +78,12 @@ const WORD_HEX = 128;
 /** Most orders one postMany or cancelMany call carries (the contract's
  *  MAX_BATCH). */
 export const REGISTRY_MAX_BATCH = 32;
+
+/** Most calldata bytes one batch may carry. The node takes transactions up
+ *  to 128 KiB (go-qrl txMaxSize), and the ML-DSA-87 signature and public key
+ *  take 7,219 bytes of that; the rest is margin for the other fields. An RPC
+ *  route with a smaller body limit needs smaller batches. */
+export const REGISTRY_MAX_BATCH_BYTES = 120_000;
 
 const SIGNATURES = {
   post: "post(bytes32,uint64,bytes)",
@@ -159,19 +171,28 @@ export function encodeRegistryPostMany(
     offsets.push(uintWord(next, 256));
     next += BigInt(tail.length / 2);
   }
-  return (
+  return withinBatchBytes(
     qrvmSelector(SIGNATURES.postMany) +
-    uintWord(idsAt, 256) +
-    uintWord(expiriesAt, 256) +
-    uintWord(ordersAt, 256) +
-    uintWord(n, 256) +
-    ids.join("") +
-    uintWord(n, 256) +
-    expiries.join("") +
-    uintWord(n, 256) +
-    offsets.join("") +
-    tails.join("")
+      uintWord(idsAt, 256) +
+      uintWord(expiriesAt, 256) +
+      uintWord(ordersAt, 256) +
+      uintWord(n, 256) +
+      ids.join("") +
+      uintWord(n, 256) +
+      expiries.join("") +
+      uintWord(n, 256) +
+      offsets.join("") +
+      tails.join(""),
   );
+}
+
+function withinBatchBytes(data: string): string {
+  if ((data.length - 2) / 2 > REGISTRY_MAX_BATCH_BYTES) {
+    throw new Error(
+      `registry batch exceeds ${REGISTRY_MAX_BATCH_BYTES} bytes of calldata`,
+    );
+  }
+  return data;
 }
 
 /** Calldata of `cancelMany(orderIds)`. */

@@ -73,7 +73,9 @@ transaction pays and most of the per-call overhead, and it takes one place in
 the maker's transaction queue in place of one per order. Its size is bounded
 by the node's 128 KB transaction limit and by the body limit of the RPC route
 the maker sends through (a typical OrderV2 takes about 1.9 KB of calldata in
-a batch).
+a batch). The LP kit's encoder refuses a batch over 120,000 bytes of
+calldata, and its boot check reports whether the runtime at
+`MM_REGISTRY_ADDRESS` takes batches at all: the first RC1 instance does not.
 
 An intent is a proposal only, and intent ids are not unique: anyone can post
 an intent with any id. The maker accepts by calling `fill`, which names the
