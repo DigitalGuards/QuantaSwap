@@ -3,7 +3,7 @@
 // book, the "Listed on" row, the book-down header and sentence, and the
 // request sent on the QRL chain with its live network fee.
 
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { LegKey } from "@/config";
 import type { ActiveSwap } from "@/lib/activeSwap";
@@ -59,12 +59,29 @@ const state: {
   fee: () => Promise.resolve(FEE),
 };
 
-const mirror = (availability: "available" | "unavailable") => ({
+const mirror = (availability: "available" | "checking" | "unavailable") => ({
   bookId: "primary",
   availability,
-  stream: availability === "available" ? ("open" as const) : ("closed" as const),
+  stream:
+    availability === "available"
+      ? ("open" as const)
+      : availability === "checking"
+        ? ("connecting" as const)
+        : ("closed" as const),
   lastSuccessAt: availability === "available" ? Date.now() : null,
 });
+
+// The live book stream the panel opened, so a test can push a new result.
+const stream: { push: ((result: MirrorBookResult) => void) | null } = { push: null };
+const pushBook = (result: MirrorBookResult) => {
+  const push = stream.push;
+  if (push === null) throw new Error("the panel opened no book stream");
+  state.book = result;
+  act(() => {
+    push(result);
+  });
+};
+const BOOK_DOWN = "The order book could not be reached.";
 
 vi.mock("@/lib/htlc", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/htlc")>();
@@ -80,7 +97,11 @@ vi.mock("@/lib/orderbook", async (importOriginal) => {
     ...actual,
     refreshOrderBook: vi.fn(() => Promise.resolve(state.book)),
     refreshDisconnectedOrderBooks: vi.fn(() => Promise.resolve(state.book)),
-    openBookStream: vi.fn(() => ({ close: vi.fn() })),
+    openBookStream: vi.fn((onBook: (result: MirrorBookResult) => void) => {
+      stream.push = onBook;
+      return { close: vi.fn(), isLive: () => true };
+    }),
+    takeOrder: vi.fn(() => Promise.reject(new Error(BOOK_DOWN))),
   };
 });
 
@@ -128,6 +149,7 @@ const OTHER_BOOK_ORDER: OrderView = {
 };
 
 beforeEach(() => {
+  stream.push = null;
   vi.useFakeTimers({ toFake: ["Date"] });
   vi.setSystemTime(NOW * 1000);
   state.chain = CHAIN;
@@ -234,6 +256,36 @@ describe("orders read from the QRL chain", () => {
     expect(screen.getByText("Listed on").nextSibling?.textContent).toBe("Order book and QRL chain");
     expect(screen.queryByText("Request goes to")).toBeNull();
     expect(screen.getByRole("button", { name: "Confirm take" })).toBeTruthy();
+    expect(estimateRegistryCallFee).not.toHaveBeenCalled();
+  });
+
+  it("keeps an open take box on its book row while the mirrors are only checking", async () => {
+    state.book = { orders: [OTHER_BOOK_ORDER], quarantinedIds: [], mirrors: [mirror("available")] };
+    renderBook();
+    fireEvent.click(await screen.findByTitle(/receive 0\.04 ETH/));
+    expect(screen.getByText("Listed on").nextSibling?.textContent).toBe("Order book");
+
+    pushBook({ orders: [], quarantinedIds: [], mirrors: [mirror("checking")] });
+    expect(screen.getByText("Listed on").nextSibling?.textContent).toBe("Order book");
+    expect(screen.getByRole("button", { name: "Confirm take" })).toBeTruthy();
+
+    pushBook({ orders: [], quarantinedIds: [], mirrors: [mirror("unavailable")] });
+    expect(screen.queryByText("Listed on")).toBeNull();
+  });
+
+  it("keeps the book path of an open take box when the book stops answering", async () => {
+    state.book = { orders: [CHAIN_VIEW], quarantinedIds: [], mirrors: [mirror("available")] };
+    renderBook();
+    fireEvent.click(await chainRow());
+    expect(screen.getByRole("button", { name: "Confirm take" })).toBeTruthy();
+
+    pushBook({ orders: [], quarantinedIds: [], mirrors: [mirror("unavailable")] });
+    expect(screen.getByText("Listed on").nextSibling?.textContent).toBe("QRL chain");
+    expect(screen.queryByText("Request goes to")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Send request on QRL chain" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Confirm take" }));
+    await screen.findByText(BOOK_DOWN);
+    expect(takeChainOrder).not.toHaveBeenCalled();
     expect(estimateRegistryCallFee).not.toHaveBeenCalled();
   });
 

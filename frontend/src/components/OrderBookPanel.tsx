@@ -202,7 +202,18 @@ export function OrderBookPanel({
   onPrefill,
   spotPrices = null,
 }: Props) {
-  const [book, setBook] = useState<MirrorBookResult | null>(null);
+  const [book, setBookState] = useState<MirrorBookResult | null>(null);
+  // The rows of the last book result a mirror answered. They stay in the
+  // list while the mirrors are only checking, so a short reconnect neither
+  // closes an open take box nor turns its order into a chain order. A real
+  // outage drops them.
+  const [answeredRows, setAnsweredRows] = useState<readonly OrderView[] | null>(null);
+  const setBook = useCallback((next: MirrorBookResult) => {
+    setBookState(next);
+    const summary = summarizeMirrorAvailability(next.mirrors);
+    if (summary.available > 0) setAnsweredRows(next.orders);
+    else if (summary.state !== "checking") setAnsweredRows(null);
+  }, []);
   const [pair, setPair] = useState<EthAssetSymbol>("ETH");
   const [sideView, setSideView] = useState<SideView>("both");
   const [ethPriceUnit, setEthPriceUnit] = useState<"usd" | "eth">("usd");
@@ -212,6 +223,10 @@ export function OrderBookPanel({
   // starts the maker locking, so it needs an explicit confirm, not a raw
   // click on browse.
   const [pending, setPending] = useState<OrderView | null>(null);
+  // The path the take box opened with. It stays while the box is open: a
+  // book that stops or starts answering never moves the take between the
+  // book and the QRL chain. If the path stops working, sending shows why.
+  const [pendingPath, setPendingPath] = useState<"book" | "chain-unlisted" | "chain-down">("book");
   const [proof, setProof] = useState<{
     id: string;
     status: "checking" | "valid" | "invalid" | "legacy";
@@ -245,10 +260,14 @@ export function OrderBookPanel({
   // chain closed leaves the list. With no book answering, the chain's
   // orders are all there is.
   const chainBook = useChainBook();
-  const bookAnswers = summarizeMirrorAvailability(book?.mirrors ?? []).available > 0;
+  const mirrorSummary = summarizeMirrorAvailability(book?.mirrors ?? []);
+  const heldBookRows =
+    mirrorSummary.available === 0 && mirrorSummary.state === "checking" ? answeredRows : null;
+  const bookAnswers = mirrorSummary.available > 0 || heldBookRows !== null;
+  const bookRows = heldBookRows ?? book?.orders ?? null;
   const { orders, sources } = useMemo(
-    () => mergeOrderSources(book?.orders ?? null, bookAnswers, chainBook),
-    [book, bookAnswers, chainBook],
+    () => mergeOrderSources(bookRows, bookAnswers, chainBook),
+    [bookRows, bookAnswers, chainBook],
   );
   const chainById = useMemo(
     () => new Map(chainBook.orders.map((entry) => [entry.view.id, entry])),
@@ -568,11 +587,11 @@ export function OrderBookPanel({
 
   const canTake =
     Boolean(ethAccount && qrlAccount) && !takeDisabled && !capBlocked && busyId === null;
-  const mirrorSummary = summarizeMirrorAvailability(book?.mirrors ?? []);
   const bookDownWithChain = mirrorSummary.state === "unavailable" && chainBook.orders.length > 0;
   const pendingSource: OrderSource | null = pending ? (sources.get(pending.id) ?? "book") : null;
-  // A request goes on the chain when the book cannot take it.
-  const takeOnChain = pendingSource === "chain" || (pending !== null && bookDownWithChain);
+  // A request goes on the chain when the book could not take it as the box
+  // opened.
+  const takeOnChain = pending !== null && pendingPath !== "book";
   const pendingChainOrder = pending === null ? undefined : chainById.get(pending.id);
   const chainIssue =
     takeOnChain && pendingChainOrder !== undefined
@@ -580,14 +599,12 @@ export function OrderBookPanel({
       : null;
   const chainFeeReady =
     takeOnChain &&
-    pending !== null &&
     chainFee?.id === pending.id &&
     chainFee.status === "ready" &&
     chainFee.units !== null
       ? chainFee.units
       : null;
-  const chainFeeFailed =
-    takeOnChain && pending !== null && chainFee?.id === pending.id && chainFee.status === "failed";
+  const chainFeeFailed = takeOnChain && chainFee?.id === pending.id && chainFee.status === "failed";
   // The wallet reserves the fee at its price cap, which can reach about twice
   // the estimate, before the node admits the transaction. An empty wallet is
   // short even when the estimate failed.
@@ -666,7 +683,16 @@ export function OrderBookPanel({
       <button
         type="button"
         disabled={!selectable}
-        onClick={() => setPending(row.order)}
+        onClick={() => {
+          setPending(row.order);
+          setPendingPath(
+            sources.get(row.order.id) !== "chain"
+              ? "book"
+              : bookDownWithChain
+                ? "chain-down"
+                : "chain-unlisted",
+          );
+        }}
         title={
           own
             ? "Your own order; manage it from your open-order card"
@@ -877,7 +903,7 @@ export function OrderBookPanel({
                 </p>
               )
             ) : null}
-            {pendingSource === "chain" ? (
+            {takeOnChain ? (
               <p className="text-xs text-success">
                 Posted on the QRL chain by the maker&apos;s own account; checked in this browser.
               </p>
@@ -900,7 +926,7 @@ export function OrderBookPanel({
             ) : null}
             <p className="text-xs text-muted-foreground">
               {takeOnChain
-                ? `${pendingSource === "chain" && !bookDownWithChain ? "The order book does not list this order" : "The order book is not answering"}, so confirming sends your fill request on the QRL chain. The maker may answer it or may not. The network fee is paid either way. No swap funds move at this step.`
+                ? `${pendingPath === "chain-unlisted" ? "The order book does not list this order" : "The order book is not answering"}, so confirming sends your fill request on the QRL chain. The maker may answer it or may not. The network fee is paid either way. No swap funds move at this step.`
                 : pending.makerAuth !== undefined
                   ? "Confirming asks your QRL wallet to sign a short request. The maker picks one request and signs a match before you lock anything. No funds move during either signature."
                   : pending.prelocked === true
