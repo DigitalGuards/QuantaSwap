@@ -28,19 +28,15 @@ import type { ManagedOrder } from "./policy.js";
 import {
   checkOwnFill,
   checkOwnPost,
-  decodeRegistryPost,
   encodeRegistryCancel,
-  encodeRegistryCancelMany,
   encodeRegistryFill,
   encodeRegistryPost,
-  encodeRegistryPostMany,
   isRegistryPublishable,
   REGISTRY_MAX_BATCH,
   registryFillArgs,
   registryIntentOf,
   registryPostArgs,
   RegistryStatus,
-  type RegistryPostItem,
 } from "./registry-calls.js";
 import {
   RegistryNonceError,
@@ -218,20 +214,6 @@ interface Followed {
   settle(outcome: Outcome, now: number): Promise<() => void>;
 }
 type Outcome = "confirmed" | "reverted" | "cleared" | "nonce-used" | "dropped";
-
-interface Entry {
-  record: RegistryJournalRecord;
-  op: RegistryOp;
-}
-interface BatchEntry {
-  entry: Entry;
-  /** A post's arguments, from its own single calldata. */
-  item?: RegistryPostItem;
-}
-interface SendContext {
-  inFlight: number;
-  fees?: { baseFee: bigint; tip: bigint };
-}
 
 export interface RegistryPublisherOptions {
   cfg: RegistryConfig;
@@ -952,192 +934,219 @@ export class RegistryPublisher {
   }
 
   private async refresh(now: number): Promise<void> {
-    let mined: bigint | undefined;
-    const watched = [...this.ops()].filter(
-      ({ op }) => op.state === "sent" || op.state === "mined",
-    );
+    const watched: Followed[] = [];
+    for (const { record, op } of this.ops()) {
+      if (op.state === "sent" || op.state === "mined") {
+        watched.push(this.single(record, op));
+      }
+    }
     if (watched.length === 0) return;
     const head = await this.opts.chain.blockNumber();
-    for (const { record, op } of watched) {
-      // Only a receipt identifies the winner at a shared nonce. Check both
-      // sets of hashes even after preparing or broadcasting a recovery.
-      const candidates = [...op.hashes, ...(op.clear?.hashes ?? [])].reverse();
-      let receipt = null;
-      let hash = "";
-      for (const candidate of candidates) {
-        receipt = await this.opts.chain.receipt(candidate);
-        if (receipt !== null) {
-          hash = candidate;
-          break;
-        }
-      }
-      if (op.minedHash !== undefined && op.minedHash !== hash) {
-        this.spend = this.spend.filter((entry) => entry.hash !== op.minedHash);
-        delete op.minedHash;
-        delete op.gasUsed;
-        this.dirty = true;
-      }
-      if (receipt !== null) {
-        this.receiptMissingSince.delete(`${record.orderId}:${op.kind}`);
-        if (op.minedHash !== hash || op.block !== receipt.blockNumber) {
-          op.state = "mined";
-          op.minedHash = hash;
-          op.block = receipt.blockNumber;
-          op.gasUsed = receipt.gasUsed.toString();
-          if (!receipt.success) op.reason = "reverted";
-          this.recordSpend(
-            hash,
-            receipt.gasUsed,
-            receipt.effectiveGasPrice,
-            now,
-          );
-          this.dirty = true;
-        }
-        if (head - receipt.blockNumber < this.opts.cfg.confirmations) continue;
-        const cleared = op.clear?.hashes.includes(hash) === true;
-        delete op.clear;
-        if (!receipt.success) {
-          this.finish(op, "failed", "reverted");
-          this.noteFailure("reverted", now);
-        } else if (cleared) {
-          this.finish(op, "failed", "cleared");
-          this.counts.cleared += 1;
-          this.opts.log(`registry nonce ${op.nonce} cleared`);
-        } else {
-          this.finish(op, "confirmed");
-          this.count(op.kind);
-          this.opts.log(
-            `registry ${op.kind} of order ${short(record.orderId)} confirmed in block ${receipt.blockNumber}`,
-          );
-        }
-        continue;
-      }
-      if (op.state === "mined") {
-        op.state = "sent";
-        delete op.block;
-        if (op.reason === "reverted") delete op.reason;
-        this.dirty = true;
-      }
-      if (
-        op.clear === undefined &&
-        now < lateAt(record, op) &&
-        now - (op.sentAt ?? now) < STALE_SENT_S
-      )
-        continue;
-      mined ??= await this.opts.chain.minedNonce();
-      if (mined > BigInt(op.nonce ?? "0")) {
-        // The transaction may have landed between the two RPC reads.
-        let landed = false;
-        for (const candidate of candidates) {
-          if ((await this.opts.chain.receipt(candidate)) !== null) {
-            landed = true;
-            break;
-          }
-        }
-        if (landed) continue;
-        if (op.clear !== undefined) {
-          // The previous journal format dropped mined recovery hashes.
-          // An already consumed legacy nonce cannot be replaced again.
-          if (op.data === undefined && op.clear.hashes.length === 0) {
-            delete op.clear;
-            this.finish(op, "failed", "nonce-used");
-            continue;
-          }
-          // A competing transaction or a lagging receipt endpoint. Never
-          // attribute the nonce to a successful clear without its receipt.
-          // Past the wait the nonce is given up as used by another send.
-          const key = `${record.orderId}:${op.kind}`;
-          const since = this.receiptMissingSince.get(key) ?? now;
-          this.receiptMissingSince.set(key, since);
-          if (
-            now - since >= RECEIPT_MISSING_GIVE_UP_S ||
-            now > record.expiresAt + RETAIN_AFTER_EXPIRY_S
-          ) {
-            this.receiptMissingSince.delete(key);
-            delete op.clear;
-            this.finish(op, "failed", "nonce-used");
-            this.opts.lane.forget();
-            this.opts.log(
-              `ATTENTION registry nonce ${op.nonce} used by a transaction with no receipt found; ${op.kind} of order ${short(record.orderId)} given up`,
-            );
-            continue;
-          }
-          if (op.reason !== "receipt-missing") {
-            op.reason = "receipt-missing";
-            this.noteFailure(op.reason, now);
-            this.dirty = true;
-          }
-          continue;
-        }
-        if (op.kind === "post") {
+    const nonce: { mined?: bigint } = {};
+    for (const t of watched) await this.follow(t, head, now, nonce);
+  }
+
+  /** One action sent in its own transaction. */
+  private single(record: RegistryJournalRecord, op: RegistryOp): Followed {
+    const label = `${op.kind} of order ${short(record.orderId)}`;
+    return {
+      op,
+      key: `${record.orderId}:${op.kind}`,
+      label,
+      retainUntil: record.expiresAt + RETAIN_AFTER_EXPIRY_S,
+      gasCap: MAX_REGISTRY_GAS,
+      late: () => lateAt(record, op),
+      obsolete: () => this.obsolete(record, op),
+      settle: async (outcome, now) => {
+        if (outcome === "dropped" && op.kind === "post") {
           const status = await this.opts.chain.statusOf(record.orderId);
           if (
             status.status !== RegistryStatus.None &&
             status.expiresAt === BigInt(record.expiresAt)
           ) {
-            this.finish(op, "observed", "on-chain");
-            continue;
+            return () => {
+              this.finish(op, "observed", "on-chain");
+            };
           }
         }
-        // Another transaction of this account took the nonce: this one can
-        // never land. Send the action again if it is still worth it. Its
-        // hashes stay, so it still counts as broadcast.
-        this.opts.lane.forget();
-        this.noteFailure("dropped", now);
-        delete op.nonce;
-        delete op.sentAt;
-        delete op.gasLimit;
-        op.bumps = 0;
-        op.attempts += 1;
-        if (now < op.deadline && op.attempts < MAX_SEND_ATTEMPTS) {
-          op.state = "queued";
-          op.nextAttemptAt = now;
-          this.dirty = true;
-        } else {
-          this.finish(op, "skipped", "dropped");
-        }
-        this.opts.log(
-          `registry ${op.kind} of order ${short(record.orderId)} was dropped by the node`,
-        );
-        continue;
+        return () => {
+          switch (outcome) {
+            case "confirmed":
+              this.finish(op, "confirmed");
+              this.count(op.kind);
+              this.opts.log(`registry ${label} confirmed in block ${op.block}`);
+              return;
+            case "reverted":
+              this.finish(op, "failed", "reverted");
+              this.noteFailure("reverted", now);
+              return;
+            case "cleared":
+              this.finish(op, "failed", "cleared");
+              this.counts.cleared += 1;
+              this.opts.log(`registry nonce ${op.nonce} cleared`);
+              return;
+            case "nonce-used":
+              this.finish(op, "failed", "nonce-used");
+              return;
+            case "dropped":
+              // Another transaction of this account took the nonce: this
+              // one can never land. Send the action again if it is still
+              // worth it. Its hashes stay, so it still counts as broadcast.
+              this.opts.lane.forget();
+              this.noteFailure("dropped", now);
+              delete op.nonce;
+              delete op.sentAt;
+              delete op.gasLimit;
+              op.bumps = 0;
+              op.attempts += 1;
+              if (now < op.deadline && op.attempts < MAX_SEND_ATTEMPTS) {
+                op.state = "queued";
+                op.nextAttemptAt = now;
+                this.dirty = true;
+              } else {
+                this.finish(op, "skipped", "dropped");
+              }
+              this.opts.log(`registry ${label} was dropped by the node`);
+              return;
+          }
+        };
+      },
+    };
+  }
+
+  /** One step of following a sent transaction: its receipt and
+   *  confirmations, a nonce another transaction took, a lost or stuck
+   *  transaction, and the recovery send at its nonce. */
+  private async follow(
+    t: Followed,
+    head: number,
+    now: number,
+    nonce: { mined?: bigint },
+  ): Promise<void> {
+    const op = t.op;
+    // Only a receipt identifies the winner at a shared nonce. Check both
+    // sets of hashes even after preparing or broadcasting a recovery.
+    const candidates = [...op.hashes, ...(op.clear?.hashes ?? [])].reverse();
+    let receipt = null;
+    let hash = "";
+    for (const candidate of candidates) {
+      receipt = await this.opts.chain.receipt(candidate);
+      if (receipt !== null) {
+        hash = candidate;
+        break;
+      }
+    }
+    if (op.minedHash !== undefined && op.minedHash !== hash) {
+      this.spend = this.spend.filter((entry) => entry.hash !== op.minedHash);
+      delete op.minedHash;
+      delete op.gasUsed;
+      this.dirty = true;
+    }
+    if (receipt !== null) {
+      this.receiptMissingSince.delete(t.key);
+      if (op.minedHash !== hash || op.block !== receipt.blockNumber) {
+        op.state = "mined";
+        op.minedHash = hash;
+        op.block = receipt.blockNumber;
+        op.gasUsed = receipt.gasUsed.toString();
+        if (!receipt.success) op.reason = "reverted";
+        this.recordSpend(hash, receipt.gasUsed, receipt.effectiveGasPrice, now);
+        this.dirty = true;
+      }
+      if (head - receipt.blockNumber < this.opts.cfg.confirmations) return;
+      const cleared = op.clear?.hashes.includes(hash) === true;
+      const apply = await t.settle(
+        !receipt.success ? "reverted" : cleared ? "cleared" : "confirmed",
+        now,
+      );
+      delete op.clear;
+      apply();
+      return;
+    }
+    if (op.state === "mined") {
+      op.state = "sent";
+      delete op.block;
+      if (op.reason === "reverted") delete op.reason;
+      this.dirty = true;
+    }
+    if (
+      op.clear === undefined &&
+      now < t.late() &&
+      now - (op.sentAt ?? now) < STALE_SENT_S
+    )
+      return;
+    nonce.mined ??= await this.opts.chain.minedNonce();
+    if (nonce.mined > BigInt(op.nonce ?? "0")) {
+      // The transaction may have landed between the two RPC reads.
+      for (const candidate of candidates) {
+        if ((await this.opts.chain.receipt(candidate)) !== null) return;
       }
       if (op.clear !== undefined) {
-        if (
-          op.clear.hashes.length === 0 ||
-          now - op.clear.sentAt >= REPLACE_AFTER_S
-        ) {
-          await this.sendClear(op, now);
+        // The previous journal format dropped mined recovery hashes.
+        // An already consumed legacy nonce cannot be replaced again.
+        if (op.data === undefined && op.clear.hashes.length === 0) {
+          const apply = await t.settle("nonce-used", now);
+          delete op.clear;
+          apply();
+          return;
         }
-        continue;
+        // A competing transaction or a lagging receipt endpoint. Never
+        // attribute the nonce to a successful clear without its receipt.
+        // Past the wait the nonce is given up as used by another send.
+        const since = this.receiptMissingSince.get(t.key) ?? now;
+        this.receiptMissingSince.set(t.key, since);
+        if (now - since >= RECEIPT_MISSING_GIVE_UP_S || now > t.retainUntil) {
+          const apply = await t.settle("nonce-used", now);
+          this.receiptMissingSince.delete(t.key);
+          delete op.clear;
+          apply();
+          this.opts.lane.forget();
+          this.opts.log(
+            `ATTENTION registry nonce ${op.nonce} used by a transaction with no receipt found; ${t.label} given up`,
+          );
+          return;
+        }
+        if (op.reason !== "receipt-missing") {
+          op.reason = "receipt-missing";
+          this.noteFailure(op.reason, now);
+          this.dirty = true;
+        }
+        return;
       }
-      const reason = this.obsolete(record, op);
+      (await t.settle("dropped", now))();
+      return;
+    }
+    if (op.clear !== undefined) {
       if (
-        reason !== undefined ||
-        (op.bumps >= MAX_FEE_BUMPS &&
-          now - (op.sentAt ?? now) >= REPLACE_AFTER_S)
+        op.clear.hashes.length === 0 ||
+        now - op.clear.sentAt >= REPLACE_AFTER_S
       ) {
-        await this.beginClear(op, reason ?? "stuck", now);
-        continue;
+        await this.sendClear(op, now);
       }
-      const lastHash = op.hashes[op.hashes.length - 1];
-      const known =
-        lastHash !== undefined && (await this.opts.chain.isKnown(lastHash));
-      if (!known) {
-        await this.resend(record, op, false, now);
-      } else if (now - (op.sentAt ?? now) >= REPLACE_AFTER_S) {
-        await this.resend(record, op, true, now);
-      }
+      return;
+    }
+    const reason = t.obsolete();
+    if (
+      reason !== undefined ||
+      (op.bumps >= MAX_FEE_BUMPS && now - (op.sentAt ?? now) >= REPLACE_AFTER_S)
+    ) {
+      await this.beginClear(op, reason ?? "stuck", now);
+      return;
+    }
+    const lastHash = op.hashes[op.hashes.length - 1];
+    const known =
+      lastHash !== undefined && (await this.opts.chain.isKnown(lastHash));
+    if (!known) {
+      await this.resend(t, false, now);
+    } else if (now - (op.sentAt ?? now) >= REPLACE_AFTER_S) {
+      await this.resend(t, true, now);
     }
   }
 
   /** Sign the action again with its own nonce: unchanged fees for a
    *  transaction the node lost, 25% more for one that is stuck. */
-  private async resend(
-    record: RegistryJournalRecord,
-    op: RegistryOp,
-    bump: boolean,
-    now: number,
-  ): Promise<void> {
+  private async resend(t: Followed, bump: boolean, now: number): Promise<void> {
+    const op = t.op;
     if (
       op.data === undefined ||
       op.nonce === undefined ||
@@ -1165,13 +1174,13 @@ export class RegistryPublisher {
     const data = op.data;
     const nonce = BigInt(op.nonce);
     const gas = BigInt(op.gasLimit);
-    if (!withinBudget(gas, tip, maxFee, MAX_REGISTRY_GAS)) {
+    if (!withinBudget(gas, tip, maxFee, t.gasCap)) {
       await this.beginClear(op, "fee-limit", now);
       return;
     }
     const obsolete = await this.opts.lane.exclusive(async () => {
       if (this.stopped) return undefined;
-      const reason = this.obsolete(record, op);
+      const reason = t.obsolete();
       if (reason !== undefined) return reason;
       const signed = await this.opts.chain.sign({
         data,
@@ -1180,7 +1189,7 @@ export class RegistryPublisher {
         maxFeePerGas: maxFee,
         maxPriorityFeePerGas: tip,
       });
-      const afterSign = this.obsolete(record, op);
+      const afterSign = t.obsolete();
       if (afterSign !== undefined) return afterSign;
       if (!op.hashes.includes(signed.hash)) op.hashes.push(signed.hash);
       op.sentAt = this.opts.nowS();
@@ -1193,9 +1202,7 @@ export class RegistryPublisher {
       } catch (error) {
         // A replacement the node refused leaves the earlier one in place.
         this.noteFailure(errorCode(error), now);
-        this.opts.log(
-          `registry ${op.kind} of order ${short(record.orderId)} re-send refused: ${message(error)}`,
-        );
+        this.opts.log(`registry ${t.label} re-send refused: ${message(error)}`);
       }
       return undefined;
     });
