@@ -61,10 +61,10 @@ const MAKER =
   "Q6153d37fa4da7193e6219dcbd2bbe62fa12905b1799cdaa753386a8413d6fb6104b40db2ae6d2b832c656d86e84b2dbd82d2896fa1a2f3155aad9e7d10be3298";
 
 describe("the pinned registry", () => {
-  it("is the RC1 batch OrderRegistry of the recorded smoke run, in QIP-55 form", () => {
-    expect(QRL_ORDER_REGISTRY).toBe(batchFixture.registry);
+  it("is the RC1 OrderRegistry of the recorded smoke run, in QIP-55 form", () => {
+    expect(QRL_ORDER_REGISTRY).toBe(fixture.registry);
     expect(isQip55QrlAddress(QRL_ORDER_REGISTRY)).toBe(true);
-    expect(batchFixture.chainId).toBe(QRL_LEG.chainIdHex);
+    expect(fixture.chainId).toBe(QRL_LEG.chainIdHex);
   });
 
   it("reads a window that covers the longest order lifetime at 60 s slots", () => {

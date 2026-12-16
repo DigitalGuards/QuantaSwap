@@ -297,7 +297,7 @@ void describe("registry RPC client", () => {
     });
   });
 
-  void it("counts a 4xx answer of the route as a refused send and a 5xx answer as unknown", async () => {
+  void it("counts a 413 or 429 answer of the route as a refused send and other HTTP errors as unknown", async () => {
     const chain = client();
     for (const status of [413, 429]) {
       httpStatus.qrl_sendRawTransaction = status;
@@ -307,12 +307,16 @@ void describe("registry RPC client", () => {
         return error.message.includes(`HTTP ${status}`);
       });
     }
-    httpStatus.qrl_sendRawTransaction = 502;
-    await assert.rejects(chain.sendRaw("0x02"), (error: unknown) => {
-      assert.ok(error instanceof Error);
-      assert.equal(error instanceof RegistryRefusedError, false);
-      return error.message.includes("HTTP 502");
-    });
+    // A provider may answer a node's error with a 400: it may hold the
+    // transaction, so the send is followed.
+    for (const status of [400, 502]) {
+      httpStatus.qrl_sendRawTransaction = status;
+      await assert.rejects(chain.sendRaw("0x02"), (error: unknown) => {
+        assert.ok(error instanceof Error);
+        assert.equal(error instanceof RegistryRefusedError, false);
+        return error.message.includes(`HTTP ${status}`);
+      });
+    }
   });
 
   void it("tells a revert from an RPC failure when estimating", async () => {

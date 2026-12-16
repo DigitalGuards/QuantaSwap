@@ -629,8 +629,8 @@ one action (fee raises, replacement of a stuck nonce). When it reverts, is
 dropped or is replaced, each order's record on chain decides: an action
 already there counts as done, the rest go out one by one and never in a
 batch again. A batch over the spend guard's room shrinks to what fits; one
-the endpoint refuses (a node error, or a 4xx answer of the RPC route such as
-a request over its size limit) goes out as single actions. To go back to a
+the endpoint refuses (a node error, or the RPC route refusing the request as
+too large or rate limited) goes out as single actions. To go back to a
 kit without batches, first set `MM_REGISTRY_BATCH_MAX=1` and wait until the
 registry part of `/health` shows nothing pending: an older kit does not
 follow a batch from the journal.

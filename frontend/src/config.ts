@@ -30,11 +30,11 @@ export const QRL_LEG = {
   explorerAddress: "https://shorscan.com/address/",
 };
 
-// The OrderRegistry on the RC1 Testnet (docs/DEPLOYMENTS.md, deployed 16 Dec
-// 2026; it also takes batches of orders). Makers can list orders there. It
-// holds no funds, has no owner and cannot be changed.
+// The OrderRegistry on the RC1 Testnet (docs/DEPLOYMENTS.md, deployed 14 Dec
+// 2026). Makers can list orders there. It holds no funds, has no owner and
+// cannot be changed.
 export const QRL_ORDER_REGISTRY =
-  "Q80739C30C7AdB2BB96Dd5960CcecB07FfFfd4c86613efD807218319a16E9d9B032002B7Ec9f1C6756059429f635E8278a663b90ADF0c2026a6912556f2EBaf2C";
+  "QfFf52aa5ad8736777207a57EF6cbC658e9883b928C1833938257a54C0Bb3B8f3ADe62663220E2c41FD5BD9f2f7F043f963aF729B6815c0d56682fF7e0782A64C";
 
 export const ETH_LEG = {
   key: "eth" as const,

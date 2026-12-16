@@ -90,8 +90,8 @@ export interface RegistryChain {
   /** Broadcast a signed transaction. A node that already holds it counts
    *  as sent. RegistryRefusedError (and RegistryNonceError, a nonce the node
    *  refused) means the node answered and does not hold it, or the route
-   *  in front of it refused the request with a 4xx status; any other error
-   *  leaves the outcome unknown. */
+   *  in front of it refused the request as too large (413) or rate limited
+   *  (429); any other error leaves the outcome unknown. */
   sendRaw(raw: string): Promise<void>;
   /** The registry's `IntentPosted` logs naming this account as maker, in
    *  blocks `from` to `to`. Logs the node marks removed are left out. */
@@ -438,12 +438,13 @@ export class Web3RegistryChain implements RegistryChain {
     try {
       await this.call("qrl_sendRawTransaction", [raw]);
     } catch (error) {
-      // A 4xx status (a body over the route's limit, a rate limit) refuses
+      // A body over the route's limit (413) or a rate limit (429) refuses
       // the request before a node reads it, so the transaction was not sent.
+      // Other HTTP errors may carry a node's answer: the outcome stays
+      // unknown.
       if (
         error instanceof RpcHttpError &&
-        error.status >= 400 &&
-        error.status < 500
+        (error.status === 413 || error.status === 429)
       ) {
         throw new RegistryRefusedError(error.message);
       }
