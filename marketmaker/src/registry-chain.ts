@@ -6,7 +6,7 @@
 
 import { Web3, type Transaction } from "@theqrl/web3";
 import { suggestedQrlTip, txHashHex } from "./chains.js";
-import { isRecord } from "./guards.js";
+import { isArray, isRecord } from "./guards.js";
 import { assertQrlRuntime, rpc, type LegRpc } from "./htlc.js";
 import {
   decodeRegistryStatus,
@@ -15,6 +15,10 @@ import {
   runtimeDigest,
   type RegistryRecordStatus,
 } from "./registry-calls.js";
+import {
+  registryAccountTopic,
+  registryEventTopic,
+} from "./registry-payload.js";
 
 export interface RegistryReceipt {
   success: boolean;
@@ -36,6 +40,26 @@ export interface SignedRegistryTx {
   raw: string;
   hash: string;
 }
+
+/** An `IntentPosted` log of the registry, with its place on chain. */
+export interface RegistryIntentLog {
+  topics: string[];
+  data: string;
+  blockNumber: number;
+  blockHash: string;
+  logIndex: number;
+  transactionHash: string;
+}
+
+export interface RegistryBlock {
+  number: number;
+  hash: string;
+  timestamp: number;
+}
+
+/** The most logs one read may return. The reader splits a range that
+ *  answers more, down to single blocks. */
+export const MAX_INTENT_LOGS = 2048;
 
 /** The chain as the publisher sees it. Every method may throw on an RPC
  *  failure; estimateGas throws RegistryRevertError when the call reverts. */
@@ -67,6 +91,11 @@ export interface RegistryChain {
    *  refused) means the node answered and does not hold it; any other error
    *  leaves the outcome unknown. */
   sendRaw(raw: string): Promise<void>;
+  /** The registry's `IntentPosted` logs naming this account as maker, in
+   *  blocks `from` to `to`. Logs the node marks removed are left out. */
+  intentLogs(from: number, to: number): Promise<RegistryIntentLog[]>;
+  /** A block's hash and timestamp; null when the node has no such block. */
+  block(number: number): Promise<RegistryBlock | null>;
 }
 
 export class RegistryRevertError extends Error {
@@ -79,6 +108,11 @@ export class RegistryRefusedError extends Error {
 
 export class RegistryNonceError extends RegistryRefusedError {
   override readonly name = "RegistryNonceError";
+}
+
+/** A log read answered more logs than one read takes: read fewer blocks. */
+export class RegistryLogBoundError extends Error {
+  override readonly name = "RegistryLogBoundError";
 }
 
 const QUANTITY_RE = /^0x[0-9a-fA-F]{1,64}$/;
@@ -97,6 +131,58 @@ function safeNumber(raw: unknown, what: string): number {
     throw new Error(`QRL RPC returned an out-of-range ${what}`);
   }
   return Number(value);
+}
+
+function hash(raw: unknown, what: string): string {
+  if (typeof raw !== "string" || !HASH_RE.test(raw)) {
+    throw new Error(`QRL RPC returned a malformed ${what}`);
+  }
+  return raw.toLowerCase();
+}
+
+const TOPIC_RE = /^0x[0-9a-fA-F]{128}$/;
+const DATA_RE = /^0x(?:[0-9a-fA-F]{2})*$/;
+
+/** One log of a `qrl_getLogs` answer, refused unless it is exactly a log of
+ *  `registry`; null for a log the node marks removed. */
+export function parseIntentLog(
+  raw: unknown,
+  registry: string,
+): RegistryIntentLog | null {
+  if (!isRecord(raw)) throw new Error("QRL RPC returned a malformed log");
+  if (
+    typeof raw.address !== "string" ||
+    raw.address.toLowerCase() !== registry.toLowerCase()
+  ) {
+    throw new Error("QRL RPC returned a log of another contract");
+  }
+  const removed = raw.removed ?? false;
+  if (typeof removed !== "boolean") {
+    throw new Error("QRL RPC returned a malformed log removed flag");
+  }
+  const topics = raw.topics;
+  if (
+    !isArray(topics) ||
+    topics.length > 4 ||
+    !topics.every(
+      (topic): topic is string =>
+        typeof topic === "string" && TOPIC_RE.test(topic),
+    )
+  ) {
+    throw new Error("QRL RPC returned malformed log topics");
+  }
+  if (typeof raw.data !== "string" || !DATA_RE.test(raw.data)) {
+    throw new Error("QRL RPC returned malformed log data");
+  }
+  if (removed) return null;
+  return {
+    topics: topics.map((topic) => topic.toLowerCase()),
+    data: raw.data.toLowerCase(),
+    blockNumber: safeNumber(raw.blockNumber, "log block number"),
+    blockHash: hash(raw.blockHash, "log block hash"),
+    logIndex: safeNumber(raw.logIndex, "log index"),
+    transactionHash: hash(raw.transactionHash, "log transaction hash"),
+  };
 }
 
 class RpcFault extends Error {
@@ -285,6 +371,50 @@ export class Web3RegistryChain implements RegistryChain {
     const hash = txHashHex(signed.transactionHash);
     if (!HASH_RE.test(hash)) throw new Error("signed transaction lacks a hash");
     return { raw: signed.rawTransaction, hash: hash.toLowerCase() };
+  }
+
+  async intentLogs(from: number, to: number): Promise<RegistryIntentLog[]> {
+    const raw = await this.call("qrl_getLogs", [
+      {
+        address: this.opts.registry,
+        fromBlock: `0x${from.toString(16)}`,
+        toBlock: `0x${to.toString(16)}`,
+        topics: [
+          registryEventTopic("IntentPosted"),
+          registryAccountTopic(this.account),
+        ],
+      },
+    ]);
+    if (!isArray(raw)) throw new Error("QRL RPC returned malformed logs");
+    if (raw.length > MAX_INTENT_LOGS) {
+      throw new RegistryLogBoundError(
+        "QRL RPC returned more logs than one read takes",
+      );
+    }
+    const logs: RegistryIntentLog[] = [];
+    for (const item of raw) {
+      const log = parseIntentLog(item, this.opts.registry);
+      if (log !== null) logs.push(log);
+    }
+    return logs;
+  }
+
+  async block(number: number): Promise<RegistryBlock | null> {
+    const raw = await this.call("qrl_getBlockByNumber", [
+      `0x${number.toString(16)}`,
+      false,
+    ]);
+    if (raw === null) return null;
+    if (!isRecord(raw)) throw new Error("QRL RPC returned a malformed block");
+    const block = {
+      number: safeNumber(raw.number, "block number"),
+      hash: hash(raw.hash, "block hash"),
+      timestamp: safeNumber(raw.timestamp, "block timestamp"),
+    };
+    if (block.number !== number) {
+      throw new Error("QRL RPC returned another block than the one asked for");
+    }
+    return block;
   }
 
   async sendRaw(raw: string): Promise<void> {

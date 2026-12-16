@@ -10,8 +10,10 @@ Status: stage 1 of moving discovery off the book server. The contract, its
 tests and a live smoke exist. It is deployed on the QRL v2.0 RC1 Testnet
 (`docs/DEPLOYMENTS.md`), and an older instance runs on chain 3151910 (see
 "Changes since the chain 3151910 instance"). The book server can index it as
-an optional, read-only source (see "Indexing"). Wallet clients do not read it
-yet.
+an optional, read-only source (see "Indexing"). Stage 2, maker side: the LP
+kit can answer fill requests takers post with `intent`, so a swap can finish
+while the book server is down (`MM_REGISTRY_INTENTS`, see "Publishing from the
+LP kit").
 
 ## Model
 
@@ -214,7 +216,8 @@ for it. Limits:
 The market maker (`marketmaker/`) can publish to the registry from the
 maker's own QRL account. It is off unless the operator sets
 `MM_REGISTRY_ADDRESS` and `MM_REGISTRY_POST=true`; `MM_REGISTRY_FILL=true`
-adds fills (`marketmaker/README.md`, "Publishing to the OrderRegistry").
+adds fills, and `MM_REGISTRY_INTENTS=true` (which needs both) answers requests
+posted on chain (`marketmaker/README.md`, "Publishing to the OrderRegistry").
 
 - **Post.** Each public ladder order with sufficient life remaining gets
   `post(orderId, expiresAt, order)`, with the unsigned bytes of the OrderV2 it
@@ -254,6 +257,86 @@ adds fills (`marketmaker/README.md`, "Publishing to the OrderRegistry").
 
 With posting on and fills off, a filled order stays Open on chain until it
 expires. A reader that also follows the book sees the fill there.
+
+### Requests posted on chain (`MM_REGISTRY_INTENTS`)
+
+A taker that cannot reach the book sends
+`intent(maker, orderId, intentId, expiresAt, intentData)`: `intentData` is the
+unsigned canonical FillIntentV2 message and `intentId` its SHA-256 digest. It
+then waits for the maker's `OrderFilled` naming its own account as `taker`,
+checks it with the reader checks above (holding both the order and its
+intent), and locks only after its own confirmation depth.
+
+- **Reading.** The kit reads `IntentPosted` with the `maker` topic set to its
+  own account every 5 seconds, at the head of the chain, rereads the last 3
+  blocks each pass, and keeps its cursor and the live requests beside the
+  state file. A request lives at most 120 seconds, so waiting for
+  confirmations would let it expire unread.
+- **Checks.** Each request passes `verifyIntentPosted` against the order bytes
+  the maker posted, then the acceptance checks the kit applies to a proposal
+  on the book (order digest, accounts, window inside the order's, 120-second
+  lifetime, issued no later than now).
+- **One fill per order.** The earliest valid request by block and log index
+  wins; the rest are ignored. A valid proposal on the book goes first while
+  the book answers; a book that cannot list the proposals holds up no
+  request. The kit answers only while the order has more than 135
+  seconds of life left.
+- **Answer.** The FillV2 is built as for a book proposal (response window 300
+  seconds, capped at the order's expiry) and sent with `fill` through the
+  registry lane. Before sending, the kit checks it against the request, as
+  the taker will. The book is not told of the fill. The kit locks its HTLC
+  leg to that taker once the `fill` transaction is mined with success.
+- **Failure and restarts.** A `fill` that reverts (`AlreadyFinal`, `Expired`)
+  or misses its deadline is not sent again; the order is dropped without a
+  lock, and the publisher cancels its record on chain while more than 3
+  minutes of its life are left. The selection, the fill and the lock are
+  saved before they are acted on, and the publisher's journal holds the
+  transaction, so a restart neither fills nor locks twice.
+
+Timing (blocks are 60 seconds). The kit sends `fill` about 5 to 10 seconds
+after its node has the request's block, and within about 30 seconds when the
+book hangs (one 20-second book timeout in the pass that is running). Each
+swap taken on the book and still in progress adds one more book timeout to
+that pass. When eight registry transactions already wait to be mined, or a
+stuck nonce is being cleared, the fill waits for a block; fills go first in
+the queue. The fill lands in the next block or the one after. A request
+therefore needs the full 120-second life, signed right before it is sent,
+and an order with more than about 4 minutes left.
+
+Maker-side risks, accepted for stage 2:
+
+- Requests are read at depth 0, so a reorg can remove a request the kit has
+  already answered.
+- A fill counts as final once mined, without confirmations, so a reorg can
+  undo it after the kit has locked.
+
+Either way the exposure is the maker's own lock, which refunds at its
+timeout (t1). The taker is protected by its own confirmation-depth check of
+the fill before it locks.
+
+Once the kit selects a request, it withdraws the order's book listing with a
+signed cancellation, best effort and without waiting for the book; the fill
+goes out either way, and the record on chain is never cancelled for it. A
+book row this does not reach stays open until it expires, unless the book's
+cross-effect above closes it once the fill has its confirmations. A proposal
+sent to the book for it in the meantime goes unanswered.
+
+### With the book down
+
+With posting on (`MM_REGISTRY_POST=true`, with `MM_REGISTRY_INTENTS` on or
+off), the registry side of the ladder runs without the book. Quotes are still
+signed and posted on schedule. A reprice or drain withdraws a
+quote with a signed cancellation and cancels it on chain when more than 3
+minutes are left, and a refresh near expiry posts the replacement. Requests
+posted on chain are answered when `MM_REGISTRY_INTENTS` is on, and swaps
+already under way settle. Book listings, heartbeats and book proposals stop
+until the book answers again. It then gets the live quotes (after its
+admission backoff) and the signed cancellations of the quotes it listed. The
+same holds while the book defers new listings after a failed create, an HTTP
+429 rate or capacity limit included: new quotes go on chain alone until the
+admission backoff ends (15 seconds, doubling to 5 minutes). The kit's
+`/health` is degraded with `bookUnavailable: true` while the book does not
+answer. With posting off, nothing changes: quotes wait for the book.
 
 ## Changes since the chain 3151910 instance
 

@@ -508,11 +508,19 @@ void describe("registry settings", () => {
       address,
       post: true,
       fill: true,
+      intents: false,
       maxGasPerHour: 20_000_000n,
       confirmations: 3,
       minPostLifeS: 480,
     });
     assert.equal(cfg.orderLifetimeS, 600);
+    const answering = configWith({
+      MM_REGISTRY_ADDRESS: address,
+      MM_REGISTRY_POST: "true",
+      MM_REGISTRY_FILL: "true",
+      MM_REGISTRY_INTENTS: "true",
+    });
+    assert.equal(answering.registry?.intents, true);
     const tuned = configWith({
       MM_REGISTRY_ADDRESS: address.toLowerCase().replace(/^q/, "Q"),
       MM_REGISTRY_POST: "true",
@@ -554,6 +562,32 @@ void describe("registry settings", () => {
     const cases: [Record<string, string>, RegExp][] = [
       [{ MM_REGISTRY_POST: "true" }, /need MM_REGISTRY_ADDRESS/],
       [{ MM_REGISTRY_FILL: "true" }, /need MM_REGISTRY_ADDRESS/],
+      [{ MM_REGISTRY_INTENTS: "true" }, /need MM_REGISTRY_ADDRESS/],
+      [
+        {
+          MM_REGISTRY_ADDRESS: address,
+          MM_REGISTRY_POST: "true",
+          MM_REGISTRY_INTENTS: "true",
+        },
+        /needs MM_REGISTRY_POST=true and MM_REGISTRY_FILL=true/,
+      ],
+      [
+        {
+          MM_REGISTRY_ADDRESS: address,
+          MM_REGISTRY_FILL: "true",
+          MM_REGISTRY_INTENTS: "true",
+        },
+        /needs MM_REGISTRY_POST=true/,
+      ],
+      [
+        {
+          MM_REGISTRY_ADDRESS: address,
+          MM_REGISTRY_POST: "true",
+          MM_REGISTRY_FILL: "true",
+          MM_REGISTRY_INTENTS: "1",
+        },
+        /true or false/,
+      ],
       [{ MM_REGISTRY_ADDRESS: address }, /both false/],
       [
         { MM_REGISTRY_ADDRESS: address, MM_REGISTRY_FILL: "true" },

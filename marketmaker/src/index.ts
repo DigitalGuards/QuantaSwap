@@ -42,11 +42,16 @@ import {
 import { listenHealthServer, MakerHealth } from "./health.js";
 import { AdmissionBackoff } from "./admission.js";
 
-import { createMakerEngine, type EngineControl } from "./maker-engine.js";
+import {
+  createMakerEngine,
+  type EngineControl,
+  type EngineRegistry,
+} from "./maker-engine.js";
 import { RequestMaker, type BalanceReader } from "./request-mode.js";
 import { rpc } from "./htlc.js";
 import { assertRegistryRuntime, Web3RegistryChain } from "./registry-chain.js";
 import { QrlNonceLane } from "./registry-lane.js";
+import { RegistryIntentReader } from "./registry-intents.js";
 import { RegistryPublisher } from "./registry-publisher.js";
 
 const cfg: Config = loadConfig();
@@ -152,6 +157,24 @@ const feed = new PriceFeed({
 let requestMaker: RequestMaker | undefined;
 // Set in main() once the registry passed its boot check.
 let registryPublisher: RegistryPublisher | undefined;
+let intentReader: RegistryIntentReader | undefined;
+
+// The registry as the engine sees it. With it on, the registry side of each
+// quote goes on while the book does not answer.
+const engineRegistry: EngineRegistry | undefined =
+  cfg.registry === null
+    ? undefined
+    : {
+        ...(cfg.registry.intents
+          ? {
+              requests: (orderId: string) =>
+                intentReader?.requestsFor(orderId) ?? [],
+            }
+          : {}),
+        canRecordFill: (orderId) =>
+          registryPublisher?.canRecordFill(orderId) ?? false,
+        fillState: (orderId) => registryPublisher?.fillState(orderId) ?? "none",
+      };
 
 const engine = createMakerEngine({
   cfg,
@@ -173,6 +196,7 @@ const engine = createMakerEngine({
   requestStep: async () => {
     await requestMaker?.step();
   },
+  ...(engineRegistry === undefined ? {} : { registry: engineRegistry }),
 });
 if (cfg.requestMode !== null) {
   const balances: BalanceReader = {
@@ -231,6 +255,20 @@ async function pollRequests(): Promise<void> {
 
 let tickTimer: ReturnType<typeof setInterval> | undefined;
 let healthServer: Server | undefined;
+
+// A pass of the publisher right after each tick sends a fill the tick just
+// signed before the next tick locks; it never waits on the tick. A request
+// read on chain while a tick runs gets another tick right after that one.
+let requestWaiting = false;
+function runTick(): void {
+  void engine.tick().then(() => {
+    void registryPublisher?.pump();
+    if (requestWaiting && !control.running && !control.stopping) {
+      requestWaiting = false;
+      runTick();
+    }
+  });
+}
 
 async function main(): Promise<void> {
   if (protocolSigner.address.toLowerCase() !== qrl.address.toLowerCase()) {
@@ -304,8 +342,29 @@ async function main(): Promise<void> {
         health.markRegistry(info);
       },
     });
+    if (cfg.registry.intents) {
+      intentReader = new RegistryIntentReader({
+        chain,
+        chainId: cfg.qrlChainId,
+        registry: cfg.registry.address,
+        cursorFile: `${cfg.stateFile}.registry-intents`,
+        orders: () => state.all(),
+        assertOwned: () => {
+          stateLease.assertOwned();
+        },
+        nowS,
+        log,
+        // A new request is answered by a tick right away. Until the loop
+        // starts, the first tick answers it.
+        onRequest: () => {
+          if (tickTimer === undefined) return;
+          if (control.running) requestWaiting = true;
+          else runTick();
+        },
+      });
+    }
     log(
-      `registry ${cfg.registry.address.slice(0, 12)}...: posting ${cfg.registry.post ? "on" : "off"}, fills ${cfg.registry.fill ? "on" : "off"}, at most ${cfg.registry.maxGasPerHour} gas per hour, ${cfg.registry.confirmations} confirmation(s)`,
+      `registry ${cfg.registry.address.slice(0, 12)}...: posting ${cfg.registry.post ? "on" : "off"}, fills ${cfg.registry.fill ? "on" : "off"}, requests ${cfg.registry.intents ? "answered" : "off"}, at most ${cfg.registry.maxGasPerHour} gas per hour, ${cfg.registry.confirmations} confirmation(s)`,
     );
   }
   health.markRuntimeVerified();
@@ -367,18 +426,12 @@ async function main(): Promise<void> {
     );
   }
   log(`managing ${state.all().length} persisted order(s)`);
+  await intentReader?.poll();
   await engine.tick();
   if (!control.stopping) {
     registryPublisher?.start();
-    // A pass of the publisher right after each tick sends a fill the tick
-    // just signed before the next tick locks; it never waits on the tick.
-    tickTimer = setInterval(
-      () =>
-        void engine.tick().then(() => {
-          void registryPublisher?.pump();
-        }),
-      cfg.tickMs,
-    );
+    intentReader?.start();
+    tickTimer = setInterval(runTick, cfg.tickMs);
     if (requestMaker !== undefined) {
       log("request mode: publishing quotes and answering requests");
       pollTimer = setInterval(() => void pollRequests(), REQUEST_POLL_MS);
@@ -416,6 +469,7 @@ async function stop(reason: string, exitCode: number): Promise<void> {
   while (control.running) {
     await new Promise<void>((resolve) => setTimeout(resolve, 25));
   }
+  await intentReader?.stop();
   await registryPublisher?.stop();
   protocolSigner.close();
   if (healthServer !== undefined) {

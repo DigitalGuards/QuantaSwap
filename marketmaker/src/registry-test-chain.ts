@@ -1,0 +1,366 @@
+// A QRL node and an OrderRegistry in memory, for the registry publisher and
+// intent tests. Test-only; nothing here ships in the daemon.
+
+import { createHash } from "node:crypto";
+import { qrvmSelector } from "./qrvmHtlc.js";
+import { RegistryStatus } from "./registry-calls.js";
+import {
+  RegistryLogBoundError,
+  RegistryNonceError,
+  RegistryRefusedError,
+  RegistryRevertError,
+  type RegistryBlock,
+  type RegistryChain,
+  type RegistryIntentLog,
+  type RegistryReceipt,
+  type RegistryTxFields,
+  type SignedRegistryTx,
+} from "./registry-chain.js";
+import {
+  bytesToHex,
+  registryAccountTopic,
+  registryBytes32Topic,
+  registryEventTopic,
+  sha256Hex,
+} from "./registry-payload.js";
+
+export const GAS: Record<string, bigint> = {
+  post: 88_586n,
+  cancel: 28_992n,
+  fill: 74_627n,
+  clear: 21_000n,
+};
+export const SELECTORS: Record<string, string> = {
+  [qrvmSelector("post(bytes32,uint64,bytes)")]: "post",
+  [qrvmSelector("cancel(bytes32)")]: "cancel",
+  [qrvmSelector("fill(bytes32,bytes32,address,bytes32,bytes)")]: "fill",
+};
+export const TIP = 2_500_000_000n;
+export const BASE_FEE = 7n;
+
+export interface FakeTx extends RegistryTxFields {
+  hash: string;
+  kind: string;
+}
+
+/** A QRL node and an OrderRegistry in memory. Transactions wait in a pool,
+ *  one per nonce, until `mine()` puts every consecutive one into a block. */
+export class FakeRegistryChain implements RegistryChain {
+  head = 100;
+  minedCount = 0n;
+  readonly pool = new Map<bigint, FakeTx>();
+  readonly receipts = new Map<string, RegistryReceipt>();
+  readonly mined: FakeTx[] = [];
+  readonly statuses = new Map<string, { status: number; expiresAt: bigint }>();
+  private readonly signed = new Map<string, FakeTx>();
+  down = false;
+  interrupt: string | null = null;
+  refuseSends = 0;
+  /** Broadcasts the node takes while the answer is lost (a timeout). */
+  loseAnswers = 0;
+  calls: string[] = [];
+  private counter = 0;
+  /** Block timestamps, set as blocks are made. */
+  readonly blockTimes = new Map<number, number>();
+  /** `intent` calls of takers, in the block they were mined in (or the next
+   *  one, until it is mined). */
+  readonly intentPosts: RegistryIntentLog[] = [];
+  /** Bumped per height by a reorg: the block there gets a new hash. */
+  private readonly forks = new Map<number, number>();
+  /** The most logs one `intentLogs` answer may hold, as the client bounds it. */
+  maxLogs = Infinity;
+
+  constructor(
+    readonly account: string,
+    private readonly clock: () => number,
+  ) {}
+
+  private use(method: string): void {
+    this.calls.push(method);
+    if (this.interrupt === method) {
+      this.interrupt = null;
+      throw new Error("temporary " + method + " failure");
+    }
+    if (this.down) throw new Error("connect ECONNREFUSED");
+  }
+
+  pendingCount(): bigint {
+    let next = this.minedCount;
+    while (this.pool.has(next)) next += 1n;
+    return next;
+  }
+
+  blockNumber(): Promise<number> {
+    this.use("blockNumber");
+    return Promise.resolve(this.head);
+  }
+
+  minedNonce(): Promise<bigint> {
+    this.use("minedNonce");
+    return Promise.resolve(this.minedCount);
+  }
+
+  receipt(hash: string): Promise<RegistryReceipt | null> {
+    this.use("receipt");
+    return Promise.resolve(this.receipts.get(hash) ?? null);
+  }
+
+  isKnown(hash: string): Promise<boolean> {
+    this.use("isKnown");
+    return Promise.resolve(
+      this.receipts.has(hash) ||
+        [...this.pool.values()].some((tx) => tx.hash === hash),
+    );
+  }
+
+  estimateGas(data: string): Promise<bigint> {
+    this.use("estimateGas");
+    const kind = this.apply(data, true);
+    if (kind === null) {
+      return Promise.reject(new RegistryRevertError("execution reverted"));
+    }
+    return Promise.resolve(GAS[kind] ?? 0n);
+  }
+
+  statusOf(orderId: string): Promise<{ status: number; expiresAt: bigint }> {
+    this.use("statusOf");
+    return Promise.resolve(
+      this.statuses.get(orderId) ?? { status: 0, expiresAt: 0n },
+    );
+  }
+
+  fees(): Promise<{ baseFee: bigint; tip: bigint }> {
+    this.use("fees");
+    return Promise.resolve({ baseFee: BASE_FEE, tip: TIP });
+  }
+
+  sign(tx: RegistryTxFields): Promise<SignedRegistryTx> {
+    this.use("sign");
+    this.counter += 1;
+    const hash = `0x${createHash("sha512")
+      .update(
+        `${tx.data}:${tx.nonce}:${tx.maxPriorityFeePerGas}:${this.counter}`,
+      )
+      .digest("hex")}`;
+    const raw = `0x${Buffer.from(`raw:${hash}`).toString("hex")}`;
+    this.signed.set(raw, {
+      ...tx,
+      hash,
+      kind: SELECTORS[tx.data.slice(0, 10)] ?? "unknown",
+    });
+    return Promise.resolve({ raw, hash });
+  }
+
+  estimateClearGas(): Promise<bigint> {
+    this.use("estimateClearGas");
+    return Promise.resolve(21_000n);
+  }
+
+  signClear(tx: {
+    gas: bigint;
+    nonce: bigint;
+    maxFeePerGas: bigint;
+    maxPriorityFeePerGas: bigint;
+  }): Promise<SignedRegistryTx> {
+    this.use("signClear");
+    this.counter += 1;
+    const hash = `0x${createHash("sha512")
+      .update(`clear:${tx.nonce}:${tx.maxPriorityFeePerGas}:${this.counter}`)
+      .digest("hex")}`;
+    const raw = `0x${Buffer.from(`raw:${hash}`).toString("hex")}`;
+    this.signed.set(raw, {
+      ...tx,
+      data: "0x",
+      hash,
+      kind: "clear",
+    });
+    return Promise.resolve({ raw, hash });
+  }
+
+  sendRaw(raw: string): Promise<void> {
+    this.use("sendRaw");
+    if (this.refuseSends > 0) {
+      this.refuseSends -= 1;
+      return Promise.reject(new RegistryRefusedError("insufficient funds"));
+    }
+    const tx = this.signed.get(raw);
+    if (tx === undefined) return Promise.reject(new Error("unknown raw"));
+    const lost = this.loseAnswers > 0;
+    if (lost) this.loseAnswers -= 1;
+    if (tx.nonce < this.minedCount) {
+      return Promise.reject(new RegistryNonceError("nonce too low"));
+    }
+    const existing = this.pool.get(tx.nonce);
+    if (existing !== undefined && existing.hash !== tx.hash) {
+      if (tx.maxPriorityFeePerGas * 10n < existing.maxPriorityFeePerGas * 11n) {
+        return Promise.reject(
+          new RegistryNonceError("replacement transaction underpriced"),
+        );
+      }
+    }
+    this.pool.set(tx.nonce, tx);
+    if (lost) {
+      return Promise.reject(new Error("qrl_sendRawTransaction timed out"));
+    }
+    return Promise.resolve();
+  }
+
+  /** The contract's effect of `data`, or null when it reverts. */
+  private apply(data: string, dry: boolean): string | null {
+    if (data === "0x") return "clear";
+    const kind = SELECTORS[data.slice(0, 10)];
+    const orderId = `0x${data.slice(10, 74)}`;
+    const record = this.statuses.get(orderId) ?? { status: 0, expiresAt: 0n };
+    const now = BigInt(this.clock());
+    let next: { status: number; expiresAt: bigint };
+    if (kind === "post") {
+      const expiresAt = BigInt(`0x${data.slice(138, 266)}`);
+      if (record.status !== RegistryStatus.None || expiresAt <= now)
+        return null;
+      next = { status: RegistryStatus.Open, expiresAt };
+    } else if (kind === "cancel") {
+      if (record.status >= RegistryStatus.Cancelled) return null;
+      next = { ...record, status: RegistryStatus.Cancelled };
+    } else if (kind === "fill") {
+      if (record.status >= RegistryStatus.Cancelled) return null;
+      if (record.status === RegistryStatus.Open && record.expiresAt <= now) {
+        return null;
+      }
+      next = { ...record, status: RegistryStatus.Filled };
+    } else {
+      return null;
+    }
+    if (!dry) this.statuses.set(orderId, next);
+    return kind;
+  }
+
+  intentLogs(from: number, to: number): Promise<RegistryIntentLog[]> {
+    this.use("intentLogs");
+    const logs = this.intentPosts
+      .filter((log) => log.blockNumber >= from && log.blockNumber <= to)
+      .map((log) => ({ ...log, topics: [...log.topics] }));
+    if (logs.length > this.maxLogs) {
+      return Promise.reject(new RegistryLogBoundError("too many logs"));
+    }
+    return Promise.resolve(logs);
+  }
+
+  block(number: number): Promise<RegistryBlock | null> {
+    this.use("block");
+    if (number > this.head) return Promise.resolve(null);
+    return Promise.resolve({
+      number,
+      hash: this.blockHash(number),
+      timestamp: this.blockTimes.get(number) ?? this.clock(),
+    });
+  }
+
+  blockHash(number: number): string {
+    return `0x${createHash("sha512")
+      .update(`block:${number}:${this.forks.get(number) ?? 0}`)
+      .digest("hex")}`;
+  }
+
+  /**
+   * A taker's `intent(maker, orderId, intentId, expiresAt, intentData)`, as
+   * the contract runs it: the order must be open on chain and unexpired. Its
+   * log lands in the next block `mine()` makes.
+   */
+  postIntent(input: {
+    maker: string;
+    taker: string;
+    orderId: string;
+    payload: Uint8Array;
+    expiresAt: number;
+    /** A different id than the SHA-256 of the bytes, for a hostile poster. */
+    intentId?: string;
+  }): RegistryIntentLog {
+    const record = this.statuses.get(input.orderId);
+    const now = BigInt(this.clock());
+    if (
+      record?.status !== RegistryStatus.Open ||
+      record.expiresAt <= now ||
+      BigInt(input.expiresAt) <= now
+    ) {
+      throw new Error("the registry refuses this intent");
+    }
+    const blockNumber = this.head + 1;
+    const word = (value: bigint): string =>
+      value.toString(16).padStart(128, "0");
+    const body = bytesToHex(input.payload).slice(2);
+    const padded = body.padEnd(Math.ceil(body.length / 128) * 128, "0");
+    const intentId = input.intentId ?? sha256Hex(input.payload);
+    const log: RegistryIntentLog = {
+      topics: [
+        registryEventTopic("IntentPosted"),
+        registryAccountTopic(input.maker),
+        registryBytes32Topic(input.orderId),
+        registryAccountTopic(input.taker),
+      ],
+      data: `0x${intentId.slice(2)}${"0".repeat(64)}${word(BigInt(input.expiresAt))}${word(3n * 64n)}${word(BigInt(input.payload.length))}${padded}`,
+      blockNumber,
+      blockHash: this.blockHash(blockNumber),
+      logIndex: this.intentPosts.filter((l) => l.blockNumber === blockNumber)
+        .length,
+      transactionHash: `0x${createHash("sha512")
+        .update(`intent:${blockNumber}:${this.intentPosts.length}`)
+        .digest("hex")}`,
+    };
+    this.intentPosts.push(log);
+    return log;
+  }
+
+  /** The blocks from `height` on are replaced: their hashes change, and the
+   *  intents in them are gone. */
+  reorg(height: number): void {
+    for (let n = height; n <= this.head + 1; n += 1) {
+      this.forks.set(n, (this.forks.get(n) ?? 0) + 1);
+    }
+    for (let i = this.intentPosts.length - 1; i >= 0; i -= 1) {
+      const log = this.intentPosts[i];
+      if (log !== undefined && log.blockNumber >= height) {
+        this.intentPosts.splice(i, 1);
+      }
+    }
+  }
+
+  /** One block with every transaction that can run in nonce order. */
+  mine(): void {
+    this.head += 1;
+    this.blockTimes.set(this.head, this.clock());
+    for (;;) {
+      const tx = this.pool.get(this.minedCount);
+      if (tx === undefined) break;
+      this.pool.delete(this.minedCount);
+      const kind = this.apply(tx.data, false);
+      this.receipts.set(tx.hash, {
+        success: kind !== null,
+        blockNumber: this.head,
+        gasUsed: GAS[tx.kind] ?? 21_000n,
+        effectiveGasPrice: BASE_FEE + tx.maxPriorityFeePerGas,
+      });
+      this.mined.push(tx);
+      this.minedCount += 1n;
+    }
+  }
+
+  /** Blocks with nothing of ours in them. */
+  advanceBlocks(count: number): void {
+    for (let i = 0; i < count; i += 1) {
+      this.head += 1;
+      this.blockTimes.set(this.head, this.clock());
+    }
+  }
+
+  /** Another transaction of the account used the next nonces. */
+  takeNonces(count: number): void {
+    for (let i = 0; i < count; i += 1) {
+      this.pool.delete(this.minedCount);
+      this.minedCount += 1n;
+    }
+  }
+
+  kinds(txs: Iterable<FakeTx>): string[] {
+    return [...txs].map((tx) => tx.kind);
+  }
+}

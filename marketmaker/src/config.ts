@@ -70,6 +70,9 @@ export interface RegistryConfig {
   post: boolean;
   /** Record each fill this maker accepts for an order it posted. */
   fill: boolean;
+  /** Answer fill requests takers post on the registry (`intent`), so a
+   *  swap goes ahead while the order book does not answer. */
+  intents: boolean;
   /** The rolling hour guard holds new posts. All registry gas counts. */
   maxGasPerHour: bigint;
   /** Blocks on top of a registry transaction before it counts as done. */
@@ -421,15 +424,16 @@ export function loadRegistryConfig(
   const address = env("MM_REGISTRY_ADDRESS", "").trim();
   const post = envBool("MM_REGISTRY_POST", false);
   const fill = envBool("MM_REGISTRY_FILL", false);
+  const intents = envBool("MM_REGISTRY_INTENTS", false);
   const rawGas = env(
     "MM_REGISTRY_MAX_GAS_PER_HOUR",
     DEFAULT_REGISTRY_MAX_GAS_PER_HOUR.toString(),
   );
   const rawConfirmations = env("MM_REGISTRY_CONFIRMATIONS", "3");
   if (address === "") {
-    if (post || fill) {
+    if (post || fill || intents) {
       throw new Error(
-        "MM_REGISTRY_POST and MM_REGISTRY_FILL need MM_REGISTRY_ADDRESS",
+        "MM_REGISTRY_POST, MM_REGISTRY_FILL and MM_REGISTRY_INTENTS need MM_REGISTRY_ADDRESS",
       );
     }
     return null;
@@ -447,6 +451,11 @@ export function loadRegistryConfig(
   if (fill && !post) {
     throw new Error(
       "MM_REGISTRY_FILL records fills of orders this maker posted on chain, so it needs MM_REGISTRY_POST=true",
+    );
+  }
+  if (intents && !(post && fill)) {
+    throw new Error(
+      "MM_REGISTRY_INTENTS answers requests for orders this maker posted, with a fill recorded on chain, so it needs MM_REGISTRY_POST=true and MM_REGISTRY_FILL=true",
     );
   }
   if (requestMode !== null) {
@@ -478,6 +487,7 @@ export function loadRegistryConfig(
     address: canonicalQip55QrlAddress(address),
     post,
     fill,
+    intents,
     maxGasPerHour,
     confirmations,
     minPostLifeS: registryPostLifeS(confirmations, leadS, tickS),

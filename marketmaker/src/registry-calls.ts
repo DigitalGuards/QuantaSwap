@@ -11,6 +11,7 @@
 import { createHash } from "node:crypto";
 import type { ManagedOrder } from "./policy.js";
 import {
+  buildFillIntentV1Payload,
   buildFillV1Payload,
   buildOrderV1Payload,
   protocolMessageBytes,
@@ -24,8 +25,10 @@ import {
   registryOrderFromBytes,
   REGISTRY_MAX_PAYLOAD_BYTES,
   sha256Hex,
+  verifyIntentPosted,
   verifyOrderFilled,
   verifyOrderPosted,
+  type RegistryIntent,
   type RegistryOrder,
   type RegistryTermPolicy,
 } from "./registry-payload.js";
@@ -274,6 +277,7 @@ export function checkOwnFill(
   order: Uint8Array,
   fill: RegistryFillArgs,
   landsAt: number,
+  intent?: RegistryIntent,
 ): void {
   const held = registryOrderFromBytes(order, kitRegistryPolicy);
   verifyOrderFilled(
@@ -286,7 +290,37 @@ export function checkOwnFill(
       payload: fill.fill,
     },
     landsAt,
-    { order: held },
+    intent === undefined ? { order: held } : { order: held, intent },
+  );
+}
+
+/**
+ * The request a chain fill answers, as the taker's reader holds it: the
+ * registry reader checks run again on the posted bytes the kit rebuilds from
+ * its state, at the request's own issuance. Undefined for a fill that
+ * answers a book proposal, which has no request on chain. Throws
+ * RegistryCheckError when the rebuilt request would not pass.
+ */
+export function registryIntentOf(
+  maker: string,
+  managed: ManagedOrder,
+): RegistryIntent | undefined {
+  const chosen = managed.protocol?.registryIntent;
+  if (chosen === undefined) return undefined;
+  const payload = protocolMessageBytes(
+    buildFillIntentV1Payload(chosen.intent, chosen.terms),
+  );
+  return verifyIntentPosted(
+    {
+      maker: wireAccount(maker),
+      orderId: `0x${managed.id.toLowerCase()}`,
+      taker: wireAccount(chosen.intent.takerQrlAccount),
+      intentId: chosen.intentDigest,
+      expiresAt: BigInt(chosen.terms.expiresAt),
+      payload,
+    },
+    registryOrderFromBytes(registryPostArgs(managed).order, kitRegistryPolicy),
+    chosen.terms.issuedAt,
   );
 }
 

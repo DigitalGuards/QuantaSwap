@@ -17,10 +17,15 @@ import {
   RegistryStatus,
 } from "./registry-calls.js";
 import {
+  MAX_INTENT_LOGS,
   RegistryNonceError,
   RegistryRevertError,
   Web3RegistryChain,
 } from "./registry-chain.js";
+import {
+  registryAccountTopic,
+  registryEventTopic,
+} from "./registry-payload.js";
 import { QrlNonceLane } from "./registry-lane.js";
 import { RegistryPublisher } from "./registry-publisher.js";
 
@@ -350,6 +355,79 @@ void describe("registry RPC client", () => {
     await assert.rejects(chain.blockNumber(), /malformed/);
   });
 
+  void it("reads the requests naming its account as maker, and block hashes and times", async () => {
+    const chain = client();
+    const log = (extra: Record<string, unknown> = {}): unknown => ({
+      address: REGISTRY.toLowerCase(),
+      topics: [
+        registryEventTopic("IntentPosted"),
+        registryAccountTopic(chain.account),
+        `0x${"ab".repeat(64)}`,
+        `0x${"cd".repeat(64)}`,
+      ],
+      data: `0x${"00".repeat(64)}`,
+      blockNumber: "0x65",
+      blockHash: `0x${"EE".repeat(64)}`,
+      logIndex: "0x2",
+      transactionHash: `0x${"11".repeat(64)}`,
+      ...extra,
+    });
+    overrides.qrl_getLogs = { result: [log(), log({ removed: true })] };
+    const logs = await chain.intentLogs(0x60, 0x65);
+    assert.equal(logs.length, 1, "a removed log is left out");
+    assert.deepEqual(logs[0], {
+      topics: [
+        registryEventTopic("IntentPosted"),
+        registryAccountTopic(chain.account),
+        `0x${"ab".repeat(64)}`,
+        `0x${"cd".repeat(64)}`,
+      ],
+      data: `0x${"00".repeat(64)}`,
+      blockNumber: 0x65,
+      blockHash: `0x${"ee".repeat(64)}`,
+      logIndex: 2,
+      transactionHash: `0x${"11".repeat(64)}`,
+    });
+    const query = requests.find((r) => r.method === "qrl_getLogs");
+    assert.deepEqual(query?.params, [
+      {
+        address: REGISTRY,
+        fromBlock: "0x60",
+        toBlock: "0x65",
+        topics: [
+          registryEventTopic("IntentPosted"),
+          registryAccountTopic(chain.account),
+        ],
+      },
+    ]);
+    overrides.qrl_getLogs = {
+      result: [log({ address: `Q${"9".repeat(128)}` })],
+    };
+    await assert.rejects(chain.intentLogs(0x60, 0x65), /another contract/);
+    overrides.qrl_getLogs = { result: [log({ topics: ["0x12"] })] };
+    await assert.rejects(chain.intentLogs(0x60, 0x65), /topics/);
+    overrides.qrl_getLogs = {
+      result: Array.from({ length: MAX_INTENT_LOGS + 1 }, () => log()),
+    };
+    await assert.rejects(chain.intentLogs(0x60, 0x65), /more logs/);
+
+    overrides.qrl_getBlockByNumber = {
+      result: {
+        number: "0x65",
+        hash: `0x${"EE".repeat(64)}`,
+        timestamp: "0x6553f100",
+      },
+    };
+    assert.deepEqual(await chain.block(0x65), {
+      number: 0x65,
+      hash: `0x${"ee".repeat(64)}`,
+      timestamp: 0x6553f100,
+    });
+    await assert.rejects(chain.block(0x64), /another block/);
+    overrides.qrl_getBlockByNumber = { result: null };
+    assert.equal(await chain.block(0x66), null);
+  });
+
   void it("sends the ladder's posts through the client, follows them to their confirmations", async () => {
     const h = await makerHarness({ env: { MM_ORDER_LIFETIME_S: "600" } });
     try {
@@ -374,6 +452,7 @@ void describe("registry RPC client", () => {
           address: REGISTRY,
           post: true,
           fill: true,
+          intents: false,
           maxGasPerHour: 20_000_000n,
           confirmations: 3,
           minPostLifeS: 480,

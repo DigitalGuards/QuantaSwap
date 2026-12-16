@@ -355,7 +355,9 @@ docker compose logs --tail=100 marketmaker
 ```
 
 The endpoint returns `503` while starting or degraded and `200` after chain-id
-verification and a clean completed tick. Docker marks the container unhealthy
+verification and a clean completed tick. With registry posting on, it is also
+degraded while the order book does not answer (`bookUnavailable: true`); the
+tick error counts keep their meaning. Docker marks the container unhealthy
 after repeated failed checks, but Compose does not restart it merely for being
 unhealthy. Inspect the logs and recovery state before intervening.
 
@@ -586,11 +588,13 @@ is logged, counted and retried with backoff while the maker keeps working.
 | `MM_REGISTRY_ADDRESS` | empty (off) | The OrderRegistry on the QRL network of this deployment. RC1: see `docs/DEPLOYMENTS.md`. |
 | `MM_REGISTRY_POST` | `false` | Post each public order and cancel it on chain when the maker withdraws it. |
 | `MM_REGISTRY_FILL` | `false` | Record each fill the maker accepts. Needs `MM_REGISTRY_POST=true`. |
+| `MM_REGISTRY_INTENTS` | `false` | Answer fill requests takers post on chain (`intent`), so a swap can finish while the order book does not answer. Needs `MM_REGISTRY_POST=true` and `MM_REGISTRY_FILL=true`. |
 | `MM_REGISTRY_MAX_GAS_PER_HOUR` | `20000000` | Spend guard: posts wait while the last hour's registry gas would pass it. Minimum 250000. |
 | `MM_REGISTRY_CONFIRMATIONS` | `3` | Blocks above the inclusion block (1 to 64, subject to the lifetime limit). |
 
 The maker refuses to start when the settings disagree: a switch without an
-address, an address with both switches off, fills without posts, an address
+address, an address with both switches off, fills without posts, requests
+without posts and fills, an address
 that is not a 64-byte QRL address, a request-mode maker with a registry (its
 private orders are never published), or a guard below the minimum. At boot it
 checks the chain id and block 0 of the QRL endpoint and that the address holds
@@ -622,12 +626,15 @@ The maker publishes from its own QRL account.
   signed the FillV2 (within a few seconds), while the fill's response window
   has more than 2 minutes left. `fillData` is the unsigned FillV2 message.
   The lock does not wait for this transaction. A filled order is never cancelled on chain.
+  A fill that answers a request posted on chain is the exception: see
+  "Requests posted on chain" below.
 
 Before it sends a payload the kit runs it through the same reader checks as
 the book server (`src/registry-payload.ts`); a payload that would fail them is
-not sent. Every QRL transaction of the maker account, the HTLC sends
-included, takes its nonce from one shared, serialized lane while the registry
-is on. Sent transactions, their hashes, blocks and states are journalled next
+not sent. A fill that answers a request posted on chain is also checked
+against that request, as its taker checks it. Every QRL transaction of the
+maker account, the HTLC sends included, takes its nonce from one shared,
+serialized lane while the registry is on. Sent transactions, their hashes, blocks and states are journalled next
 to the state file (`<MM_STATE_FILE>.registry`), so a restart neither posts an
 order twice nor forgets a cancel. A transaction the node dropped is signed
 again, one stuck in the pool for 5 minutes is replaced with a 25% higher fee
@@ -678,6 +685,115 @@ A ladder of 28 orders refreshed every 10 minutes posts 168 orders an hour:
 every refresh would add 4.9 million gas an hour (0.012 Quanta), but refreshes
 near expiry need none. The default guard of 20 million gas an hour leaves room
 for repricing and fills on top of that ladder.
+
+### Requests posted on chain (`MM_REGISTRY_INTENTS=true`)
+
+A taker that cannot reach the order book can ask for a fill on chain. It
+sends `intent(maker, orderId, intentId, expiresAt, intentData)`, where
+`intentData` is the unsigned canonical FillIntentV2 message and `intentId` its
+SHA-256 digest. With this setting the kit answers such requests for the
+orders it posted:
+
+- **Reading.** Every 5 seconds the kit reads the `IntentPosted` logs that name
+  its own QRL account as maker, at the head of the chain: a request lives at
+  most 120 seconds and blocks come every 60 seconds, so it cannot wait for
+  confirmations. It rereads the last 3 blocks on every pass and drops a
+  request a reorg removed. The read position and the live requests are kept
+  in `<MM_STATE_FILE>.registry-intents`; after a restart it resumes from
+  there, at most 10 blocks back.
+- **Checks.** A request must pass the registry reader checks against the
+  order bytes the kit posted (`verifyIntentPosted`), then the acceptance
+  checks of a proposal on the book: it names this order, its window lies
+  inside the order's, it lives at most 120 seconds and it was issued no later
+  than now. A request that fails is logged once and ignored.
+- **One fill per order.** The earliest valid request by block and log index
+  wins and the rest are ignored. While the book answers, a valid proposal on
+  the book goes first; a book that cannot list the proposals holds up no
+  request. The kit answers only while the order has more than
+  135 seconds of life left (two slots and a tick).
+- **Answer.** The FillV2 is built exactly as for a book proposal: a fresh
+  secret, the same timeouts, a response window of 300 seconds capped at the
+  order's expiry. The selection and the signed fill reach the state file
+  before anything is sent. The publisher then sends
+  `fill(orderId, intentId, taker, hashlock, fillData)` through the registry
+  lane, with its nonce lane, gas cap, fee limits and recovery. The book is
+  not told of the fill: the taker reads it from the chain.
+- **Lock.** The kit locks its HTLC leg to that taker once its `fill`
+  transaction is mined with success, without waiting for confirmations, and
+  the swap settles as one taken on the book.
+- **A fill that fails.** A `fill` that reverts (the record is already final,
+  or expired) or cannot be sent before its deadline is not sent again. The
+  kit drops the order without a lock. While more than 3 minutes of its life
+  are left, the publisher cancels its record on chain through the registry
+  lane, so takers stop posting requests for it; otherwise the record expires
+  on chain.
+- **Restarts.** The selection, the fill and the lock are on disk before they
+  are acted on, and the publisher's journal holds the `fill` transaction, so a
+  restart neither fills nor locks twice.
+
+Timing. The kit sends the fill about 5 to 10 seconds after its node has the
+request's block: one read every 5 seconds, then an immediate pass of the
+engine and the publisher (a request read during a pass gets another pass
+right after it). Three things add to this:
+
+- A book that hangs costs one book timeout (`MM_NET_TIMEOUT_MS`, 20 seconds)
+  in the pass that is running, so the fill goes out within about 30 seconds.
+- Each swap taken on the book that is still in progress adds one more book
+  timeout to that pass, since such a swap keeps reading the book.
+- When eight registry transactions already wait to be mined, or a stuck
+  nonce is being cleared, the fill waits for a block. Fills go first in the
+  queue.
+
+The fill then lands in the next block or the one after. A taker should sign
+its request right before sending it, with the full 120-second life, and pick
+orders with more than about 4 minutes of life left.
+
+Risks to the maker. Requests are read at depth 0, so a reorg can remove a
+request the kit already answered. A fill counts as final once mined, so a
+reorg can undo it after the kit locked. Either way the exposure is the
+maker's own lock, which refunds at its timeout (t1); the taker locks only
+after its own confirmation-depth check of the fill.
+
+The book row. Once the kit selects a request, it withdraws the order's book
+listing with a signed cancellation, best effort and without waiting for the
+book: the fill goes out either way, and the cancellation stays out of the
+order's state and off the chain. A row this does not reach (the book was
+down) stays open until the order expires, unless the book closes it from the
+registry (`ORDERBOOK_REGISTRY_WITHDRAW_SIGNED_ORDERS`, once the fill has its
+confirmations). A proposal sent to the book for it meanwhile gets no answer.
+
+### With the order book down
+
+With posting on, the registry side of the ladder goes on by itself while the
+order book does not answer. This holds for every maker with
+`MM_REGISTRY_POST=true`, with `MM_REGISTRY_INTENTS` on or off. It also holds
+while the book defers new listings: after a create fails with a transport
+error, an HTTP 5xx or an HTTP 429 (rate or capacity limit), the admission
+backoff (15 seconds, doubling to 5 minutes) holds new listings, and new
+quotes are posted on chain alone until it ends. Without posting, the ladder
+signs no new quotes during that backoff, as before.
+
+- What continues: quotes are signed on schedule and posted on chain. A
+  reprice or a drain withdraws a quote with a signed cancellation, and the
+  publisher cancels it on chain while it has more than 3 minutes to live. A
+  rung near its expiry is refreshed and its replacement posted. With
+  `MM_REGISTRY_INTENTS=true`, requests posted on chain are answered and their
+  swaps settle. Swaps already under way settle as before.
+- What stops: listings on the book, heartbeats and book proposals. Once the
+  book answers again it gets the quotes still live (after its admission
+  backoff, at most 5 minutes) and the signed cancellations of those it
+  listed. A withdrawn quote the book never listed leaves the state at its
+  signed expiry.
+- Each tick asks the book once for its quotes while the book is down, so a
+  book that hangs costs one timeout a tick. The other quotes skip their read
+  and count as book errors in `/health`, as before. Swaps taken on the book
+  that are still in progress read it each tick, as before.
+- `/health` reports `bookUnavailable: true` and the status `degraded` for as
+  long as the book does not answer, also in a tick whose quotes all went on
+  without it.
+
+With posting off, the kit behaves as before: quotes wait for the book and
+leave at their signed expiry.
 
 `/health` carries a `registry` block: `enabled`, `posting`, `recordingFills`,
 `posted`, `cancelled`, `filled` (confirmed counts since start), `failures`, `cleared`,

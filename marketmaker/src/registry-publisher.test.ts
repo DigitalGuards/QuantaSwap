@@ -3,7 +3,6 @@
 // nonce recovery, restarts, and isolation from quoting when the chain fails.
 
 import { strict as assert } from "node:assert";
-import { createHash } from "node:crypto";
 import { writeFileSync } from "node:fs";
 import { after, describe, it } from "node:test";
 import {
@@ -18,17 +17,7 @@ import {
   type MakerHarness,
 } from "./maker-test-harness.js";
 import { protocolV2Config } from "./protocol-v2-config.js";
-import { qrvmSelector } from "./qrvmHtlc.js";
 import { RegistryStatus } from "./registry-calls.js";
-import {
-  RegistryNonceError,
-  RegistryRefusedError,
-  RegistryRevertError,
-  type RegistryChain,
-  type RegistryReceipt,
-  type RegistryTxFields,
-  type SignedRegistryTx,
-} from "./registry-chain.js";
 import { LOCAL_NONCE_TRUST_MS, QrlNonceLane } from "./registry-lane.js";
 import {
   INCLUSION_ALLOWANCE_S,
@@ -41,244 +30,12 @@ import {
   STALE_SENT_S,
   type RegistryJournalRecord,
 } from "./registry-publisher.js";
-
-const GAS: Record<string, bigint> = {
-  post: 88_586n,
-  cancel: 28_992n,
-  fill: 74_627n,
-  clear: 21_000n,
-};
-const SELECTORS: Record<string, string> = {
-  [qrvmSelector("post(bytes32,uint64,bytes)")]: "post",
-  [qrvmSelector("cancel(bytes32)")]: "cancel",
-  [qrvmSelector("fill(bytes32,bytes32,address,bytes32,bytes)")]: "fill",
-};
-const TIP = 2_500_000_000n;
-const BASE_FEE = 7n;
-
-interface FakeTx extends RegistryTxFields {
-  hash: string;
-  kind: string;
-}
-
-/** A QRL node and an OrderRegistry in memory. Transactions wait in a pool,
- *  one per nonce, until `mine()` puts every consecutive one into a block. */
-class FakeRegistryChain implements RegistryChain {
-  head = 100;
-  minedCount = 0n;
-  readonly pool = new Map<bigint, FakeTx>();
-  readonly receipts = new Map<string, RegistryReceipt>();
-  readonly mined: FakeTx[] = [];
-  readonly statuses = new Map<string, { status: number; expiresAt: bigint }>();
-  private readonly signed = new Map<string, FakeTx>();
-  down = false;
-  interrupt: string | null = null;
-  refuseSends = 0;
-  /** Broadcasts the node takes while the answer is lost (a timeout). */
-  loseAnswers = 0;
-  calls: string[] = [];
-  private counter = 0;
-
-  constructor(
-    readonly account: string,
-    private readonly clock: () => number,
-  ) {}
-
-  private use(method: string): void {
-    this.calls.push(method);
-    if (this.interrupt === method) {
-      this.interrupt = null;
-      throw new Error("temporary " + method + " failure");
-    }
-    if (this.down) throw new Error("connect ECONNREFUSED");
-  }
-
-  pendingCount(): bigint {
-    let next = this.minedCount;
-    while (this.pool.has(next)) next += 1n;
-    return next;
-  }
-
-  blockNumber(): Promise<number> {
-    this.use("blockNumber");
-    return Promise.resolve(this.head);
-  }
-
-  minedNonce(): Promise<bigint> {
-    this.use("minedNonce");
-    return Promise.resolve(this.minedCount);
-  }
-
-  receipt(hash: string): Promise<RegistryReceipt | null> {
-    this.use("receipt");
-    return Promise.resolve(this.receipts.get(hash) ?? null);
-  }
-
-  isKnown(hash: string): Promise<boolean> {
-    this.use("isKnown");
-    return Promise.resolve(
-      this.receipts.has(hash) ||
-        [...this.pool.values()].some((tx) => tx.hash === hash),
-    );
-  }
-
-  estimateGas(data: string): Promise<bigint> {
-    this.use("estimateGas");
-    const kind = this.apply(data, true);
-    if (kind === null) {
-      return Promise.reject(new RegistryRevertError("execution reverted"));
-    }
-    return Promise.resolve(GAS[kind] ?? 0n);
-  }
-
-  statusOf(orderId: string): Promise<{ status: number; expiresAt: bigint }> {
-    this.use("statusOf");
-    return Promise.resolve(
-      this.statuses.get(orderId) ?? { status: 0, expiresAt: 0n },
-    );
-  }
-
-  fees(): Promise<{ baseFee: bigint; tip: bigint }> {
-    this.use("fees");
-    return Promise.resolve({ baseFee: BASE_FEE, tip: TIP });
-  }
-
-  sign(tx: RegistryTxFields): Promise<SignedRegistryTx> {
-    this.use("sign");
-    this.counter += 1;
-    const hash = `0x${createHash("sha512")
-      .update(
-        `${tx.data}:${tx.nonce}:${tx.maxPriorityFeePerGas}:${this.counter}`,
-      )
-      .digest("hex")}`;
-    const raw = `0x${Buffer.from(`raw:${hash}`).toString("hex")}`;
-    this.signed.set(raw, {
-      ...tx,
-      hash,
-      kind: SELECTORS[tx.data.slice(0, 10)] ?? "unknown",
-    });
-    return Promise.resolve({ raw, hash });
-  }
-
-  estimateClearGas(): Promise<bigint> {
-    this.use("estimateClearGas");
-    return Promise.resolve(21_000n);
-  }
-
-  signClear(tx: {
-    gas: bigint;
-    nonce: bigint;
-    maxFeePerGas: bigint;
-    maxPriorityFeePerGas: bigint;
-  }): Promise<SignedRegistryTx> {
-    this.use("signClear");
-    this.counter += 1;
-    const hash = `0x${createHash("sha512")
-      .update(`clear:${tx.nonce}:${tx.maxPriorityFeePerGas}:${this.counter}`)
-      .digest("hex")}`;
-    const raw = `0x${Buffer.from(`raw:${hash}`).toString("hex")}`;
-    this.signed.set(raw, {
-      ...tx,
-      data: "0x",
-      hash,
-      kind: "clear",
-    });
-    return Promise.resolve({ raw, hash });
-  }
-
-  sendRaw(raw: string): Promise<void> {
-    this.use("sendRaw");
-    if (this.refuseSends > 0) {
-      this.refuseSends -= 1;
-      return Promise.reject(new RegistryRefusedError("insufficient funds"));
-    }
-    const tx = this.signed.get(raw);
-    if (tx === undefined) return Promise.reject(new Error("unknown raw"));
-    const lost = this.loseAnswers > 0;
-    if (lost) this.loseAnswers -= 1;
-    if (tx.nonce < this.minedCount) {
-      return Promise.reject(new RegistryNonceError("nonce too low"));
-    }
-    const existing = this.pool.get(tx.nonce);
-    if (existing !== undefined && existing.hash !== tx.hash) {
-      if (tx.maxPriorityFeePerGas * 10n < existing.maxPriorityFeePerGas * 11n) {
-        return Promise.reject(
-          new RegistryNonceError("replacement transaction underpriced"),
-        );
-      }
-    }
-    this.pool.set(tx.nonce, tx);
-    if (lost) {
-      return Promise.reject(new Error("qrl_sendRawTransaction timed out"));
-    }
-    return Promise.resolve();
-  }
-
-  /** The contract's effect of `data`, or null when it reverts. */
-  private apply(data: string, dry: boolean): string | null {
-    if (data === "0x") return "clear";
-    const kind = SELECTORS[data.slice(0, 10)];
-    const orderId = `0x${data.slice(10, 74)}`;
-    const record = this.statuses.get(orderId) ?? { status: 0, expiresAt: 0n };
-    const now = BigInt(this.clock());
-    let next: { status: number; expiresAt: bigint };
-    if (kind === "post") {
-      const expiresAt = BigInt(`0x${data.slice(138, 266)}`);
-      if (record.status !== RegistryStatus.None || expiresAt <= now)
-        return null;
-      next = { status: RegistryStatus.Open, expiresAt };
-    } else if (kind === "cancel") {
-      if (record.status >= RegistryStatus.Cancelled) return null;
-      next = { ...record, status: RegistryStatus.Cancelled };
-    } else if (kind === "fill") {
-      if (record.status >= RegistryStatus.Cancelled) return null;
-      if (record.status === RegistryStatus.Open && record.expiresAt <= now) {
-        return null;
-      }
-      next = { ...record, status: RegistryStatus.Filled };
-    } else {
-      return null;
-    }
-    if (!dry) this.statuses.set(orderId, next);
-    return kind;
-  }
-
-  /** One block with every transaction that can run in nonce order. */
-  mine(): void {
-    this.head += 1;
-    for (;;) {
-      const tx = this.pool.get(this.minedCount);
-      if (tx === undefined) break;
-      this.pool.delete(this.minedCount);
-      const kind = this.apply(tx.data, false);
-      this.receipts.set(tx.hash, {
-        success: kind !== null,
-        blockNumber: this.head,
-        gasUsed: GAS[tx.kind] ?? 21_000n,
-        effectiveGasPrice: BASE_FEE + tx.maxPriorityFeePerGas,
-      });
-      this.mined.push(tx);
-      this.minedCount += 1n;
-    }
-  }
-
-  /** Blocks with nothing of ours in them. */
-  advanceBlocks(count: number): void {
-    this.head += count;
-  }
-
-  /** Another transaction of the account used the next nonces. */
-  takeNonces(count: number): void {
-    for (let i = 0; i < count; i += 1) {
-      this.pool.delete(this.minedCount);
-      this.minedCount += 1n;
-    }
-  }
-
-  kinds(txs: Iterable<FakeTx>): string[] {
-    return [...txs].map((tx) => tx.kind);
-  }
-}
+import {
+  BASE_FEE,
+  FakeRegistryChain,
+  GAS,
+  TIP,
+} from "./registry-test-chain.js";
 
 interface Rig {
   h: MakerHarness;
@@ -302,8 +59,16 @@ async function rig(
     lifetimeS?: number;
   } = {},
 ): Promise<Rig> {
+  // The engine gets the registry hooks the daemon gives it whenever the
+  // publisher is on; requests posted on chain stay off here.
+  const live: { publisher?: RegistryPublisher } = {};
   const h = await makerHarness({
     env: { MM_ORDER_LIFETIME_S: String(options.lifetimeS ?? 1800) },
+    engineRegistry: {
+      canRecordFill: (orderId) =>
+        live.publisher?.canRecordFill(orderId) ?? false,
+      fillState: (orderId) => live.publisher?.fillState(orderId) ?? "none",
+    },
   });
   const chain = new FakeRegistryChain(h.maker.address, h.clock);
   const lane = new QrlNonceLane(() => Promise.resolve(chain.pendingCount()));
@@ -313,12 +78,13 @@ async function rig(
     address: protocolV2Config.qrlHtlc,
     post: true,
     fill: options.fill ?? true,
+    intents: false,
     maxGasPerHour: options.maxGasPerHour ?? 20_000_000n,
     confirmations: options.confirmations ?? 3,
     minPostLifeS: registryPostLifeS(options.confirmations ?? 3, 90, 15),
   };
   let writeFailure = false;
-  const make = (): RegistryPublisher =>
+  const build = (): RegistryPublisher =>
     new RegistryPublisher({
       cfg,
       chain,
@@ -340,6 +106,10 @@ async function rig(
         h.health.markRegistry(info);
       },
     });
+  const make = (): RegistryPublisher => {
+    live.publisher = build();
+    return live.publisher;
+  };
   const r: Rig = {
     h,
     chain,
@@ -1050,6 +820,7 @@ void describe("registry failure isolation", () => {
         address: protocolV2Config.qrlHtlc,
         post: true,
         fill: true,
+        intents: false,
         maxGasPerHour: 20_000_000n,
         confirmations: 3,
         minPostLifeS: 480,

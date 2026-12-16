@@ -38,6 +38,9 @@ export interface HealthSnapshot {
   lastTickErrorAt: string | null;
   lastTickErrorCount: number;
   consecutiveFailedTicks: number;
+  /** Registry on: the order book did not answer at its last read. The
+   *  registry side goes on alone meanwhile, and the status is degraded. */
+  bookUnavailable: boolean;
   quoteAdmission: {
     state: "active" | "waiting-retention" | "backoff";
     retainedOrders: number;
@@ -77,6 +80,7 @@ export class MakerHealth {
   private lastTickErrorAtMs: number | null = null;
   private lastTickErrorCount = 0;
   private consecutiveFailedTicks = 0;
+  private bookUnavailable = false;
   private retainedOrders = 0;
   private admissionRetryAt = 0;
   private strandedCredits = 0;
@@ -122,6 +126,12 @@ export class MakerHealth {
     this.registry = { ...info };
   }
 
+  /** Set after each tick by a maker with the registry on: whether the order
+   *  book failed its last read. It leaves the tick error counts alone. */
+  markBookUnavailable(unavailable: boolean): void {
+    this.bookUnavailable = unavailable;
+  }
+
   markQuoteAdmission(retainedOrders: number, retryAt: number): void {
     this.retainedOrders = retainedOrders;
     this.admissionRetryAt = retryAt;
@@ -157,6 +167,7 @@ export class MakerHealth {
     if (
       (progressAt !== null && now - progressAt > this.opts.staleAfterMs) ||
       this.lastTickErrorCount > 0 ||
+      this.bookUnavailable ||
       this.admissionRetryAt * 1000 > now
     ) {
       status = "degraded";
@@ -175,6 +186,7 @@ export class MakerHealth {
       lastTickErrorAt: iso(this.lastTickErrorAtMs),
       lastTickErrorCount: this.lastTickErrorCount,
       consecutiveFailedTicks: this.consecutiveFailedTicks,
+      bookUnavailable: this.bookUnavailable,
       quoteAdmission: {
         state:
           this.admissionRetryAt * 1000 > now

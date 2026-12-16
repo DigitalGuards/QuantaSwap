@@ -62,7 +62,11 @@ Run a client against the order book API. You have two starting points:
   the book, checked with the readers' own rules before they are sent. It costs
   QRL gas (a post is about 0.00022 Quanta on the RC1 testnet, a 28-order ladder
   about 0.9 Quanta a day), stays under an hourly spend guard, and never holds
-  up quoting or settlement. See
+  up quoting or settlement. While the order book does not answer, the posted
+  ladder stays live on chain: quotes are reposted, repriced and refreshed
+  there. `MM_REGISTRY_INTENTS=true` (off by default, needs posts and fills)
+  also answers fill requests takers post on chain, so a swap can finish
+  while the order book server is down. See
   [Publishing to the OrderRegistry](../marketmaker/README.md#publishing-to-the-orderregistry-optional).
 - **Write your own**: the API is small. Portable authority is ML-DSA-87 signed;
   bearer capabilities remain only for origin-local presence and private rows.
