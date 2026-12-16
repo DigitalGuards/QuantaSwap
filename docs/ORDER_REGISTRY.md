@@ -92,8 +92,12 @@ authenticates: the FillV2 `respondBy`. The protocol caps `respondBy` at the
 order's expiry, but a reader can check that cap only when it holds the order
 (from `OrderPosted` or from another source). Without the order, the deadline
 is only the maker's own claim, and a reader shows such a fill as unverified.
-The maker re-checks its price at fill time, so a resting order that is
-a block or two old gives takers no free option.
+Before it answers a proposal or a request, the maker checks its price
+again: the pair's mid must be at most `MM_FILL_PRICE_MAX_AGE_S` (30 s by
+default) old, so an older one is fetched first, and a mid past the reprice
+threshold withdraws the order. Without a fresh price the maker does not
+answer. A taker therefore cannot fill a resting order at a price older than
+that bound.
 
 ## Reader checks (mandatory)
 

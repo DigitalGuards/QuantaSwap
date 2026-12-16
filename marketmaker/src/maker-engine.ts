@@ -141,6 +141,14 @@ export interface MakerEngine {
   publishSignedOrder(managed: ManagedOrder): Promise<OrderView | null>;
 }
 
+/** The maker's last look at the price before it answers a taker: go on,
+ *  wait for a fresh price (the taker's proposal or request stays
+ *  unanswered), or withdraw the order at the moved mid. */
+type LastLook =
+  | { kind: "go" }
+  | { kind: "wait"; why: string }
+  | { kind: "reprice"; mid: bigint };
+
 export function createMakerEngine(deps: EngineDeps): MakerEngine {
   const {
     cfg,
@@ -351,6 +359,58 @@ export function createMakerEngine(deps: EngineDeps): MakerEngine {
     return null;
   }
 
+  /** The last look before a ladder order answers a taker. The reprice check
+   *  of a tick reads the cached mid, which can be minutes old; here the
+   *  pair's mid must be at most MM_FILL_PRICE_MAX_AGE_S old, and an older
+   *  one is fetched again first. A made-to-size order keeps its own terms. */
+  async function lastLook(managed: ManagedOrder): Promise<LastLook> {
+    if (managed.request !== undefined) return { kind: "go" };
+    await feed.refreshIfOlder(nowS(), managed.asset, cfg.fillPriceMaxAgeS);
+    const now = nowS();
+    const fresh = feed.currentWithAge(now, managed.asset);
+    if (fresh === null) return { kind: "wait", why: "no price" };
+    if (fresh.atS !== null && now - fresh.atS > cfg.fillPriceMaxAgeS) {
+      return { kind: "wait", why: `price ${now - fresh.atS}s old` };
+    }
+    if (
+      managed.quotedMidMilli === null ||
+      needsReprice(
+        BigInt(managed.quotedMidMilli),
+        fresh.milli,
+        cfg.repriceThresholdBps,
+      )
+    ) {
+      return { kind: "reprice", mid: fresh.milli };
+    }
+    return { kind: "go" };
+  }
+
+  /** Cancel a listing whose pair's mid moved past the threshold; refill
+   *  reposts the rung at the current price. A failed cancel keeps the
+   *  managed record so the next tick retries: a stale-priced ghost row left
+   *  open on the book is one a taker could take and then wait on forever. */
+  async function repriceOffBook(
+    managed: ManagedOrder,
+    mid: bigint,
+    when: string,
+  ): Promise<void> {
+    try {
+      await cancelManaged(managed);
+    } catch (err) {
+      if (!(err instanceof OrderGoneError)) {
+        log(
+          `order ${short(managed.id)} reprice cancel failed, keeping to retry:`,
+          err instanceof Error ? err.message : err,
+        );
+        return;
+      }
+    }
+    state.delete(managed.id);
+    log(
+      `order ${short(managed.id)} repriced off the book${when} (quoted mid ${managed.quotedMidMilli ?? "unknown"}, now ${mid})`,
+    );
+  }
+
   /** The signed life left on a ladder rung due for its refresh: withdrawn
    *  near its expiry and reposted, since a take in its last minute would
    *  meet the expiry check of the fill. The extra tick covers a skipped one.
@@ -508,26 +568,22 @@ export function createMakerEngine(deps: EngineDeps): MakerEngine {
     })();
   }
 
-  /**
-   * Answer the earliest valid request a taker posted on chain for this quote
-   * (MM_REGISTRY_INTENTS), with the acceptance checks of a book proposal:
-   * the same window, order and taker rules, the same secret and swap terms,
-   * the same FillV2. True once a request is selected and its fill signed;
-   * the publisher sends `fill` from there.
-   */
-  function answerRegistryRequest(
+  /** The earliest valid request a taker posted on chain for this quote
+   *  (MM_REGISTRY_INTENTS) that the maker can still answer, with the
+   *  acceptance checks of a book proposal: the same window, order and taker
+   *  rules. Null when there is none. */
+  function registryRequestToAnswer(
     managed: ManagedOrder,
     protocol: ManagedProtocolV1,
-  ): boolean {
+  ): RegistryIntentV1 | null {
     const requests = registryRequests(managed);
-    if (registry === undefined || requests.length === 0) return false;
+    if (registry === undefined || requests.length === 0) return null;
     const now = nowS();
     // A quote this close to its expiry takes no request: the fill could not
     // reach the chain before its response deadline. Its refresh withdraws it.
-    if (fillRespondBy(now, protocol) - now <= REGISTRY_FILL_LEAD_S)
-      return false;
-    if (!registry.canRecordFill(managed.id)) return false;
-    const chosen = earliestValidRegistryIntent(
+    if (fillRespondBy(now, protocol) - now <= REGISTRY_FILL_LEAD_S) return null;
+    if (!registry.canRecordFill(managed.id)) return null;
+    return earliestValidRegistryIntent(
       requests,
       protocol.orderDigest,
       now,
@@ -543,7 +599,32 @@ export function createMakerEngine(deps: EngineDeps): MakerEngine {
           },
         ),
     );
-    if (chosen === null) return false;
+  }
+
+  /**
+   * Answer the earliest valid request posted on chain for this quote after
+   * the last look at the price, with the same secret and swap terms and the
+   * same FillV2 as a book proposal. "answered" once a request is selected
+   * and its fill signed; the publisher sends `fill` from there. A price past
+   * the reprice threshold returns the mid to withdraw the quote at; "none"
+   * leaves any request unanswered for now.
+   */
+  async function answerRegistryRequest(
+    managed: ManagedOrder,
+    protocol: ManagedProtocolV1,
+  ): Promise<"answered" | "none" | { reprice: bigint }> {
+    if (registryRequestToAnswer(managed, protocol) === null) return "none";
+    const look = await lastLook(managed);
+    if (look.kind === "reprice") return { reprice: look.mid };
+    if (look.kind === "wait") {
+      log(
+        `order ${short(managed.id)} leaves a request posted on chain for now: no fresh price (${look.why})`,
+      );
+      return "none";
+    }
+    // The last look waited on the feed: choose again on what holds now.
+    const chosen = registryRequestToAnswer(managed, protocol);
+    if (chosen === null) return "none";
     // As for a book proposal: the secret and the selection reach disk before
     // the fill is signed, and the fill before anything is sent.
     adoptProposal(managed, chosen.intent);
@@ -553,7 +634,7 @@ export function createMakerEngine(deps: EngineDeps): MakerEngine {
       `order ${short(managed.id)} selected the earliest valid request posted on chain (block ${chosen.block}, log ${chosen.logIndex})`,
     );
     signRegistryFill(managed, protocol);
-    return protocol.fillProof !== undefined;
+    return protocol.fillProof !== undefined ? "answered" : "none";
   }
 
   /** Sign the fill of a request selected on chain, or forget the selection
@@ -641,12 +722,13 @@ export function createMakerEngine(deps: EngineDeps): MakerEngine {
 
   /** Registry on: one pass over an undecided quote while the book does not
    *  answer, in the book's own order: drain and reprice withdraw it, then a
-   *  request posted on chain is answered, then a rung near its expiry is
+   *  request posted on chain is answered (or the quote withdrawn when the
+   *  last look finds the price moved), then a rung near its expiry is
    *  refreshed. True once it no longer holds its rung. */
-  function advanceQuoteWithoutBook(
+  async function advanceQuoteWithoutBook(
     managed: ManagedOrder,
     protocol: ManagedProtocolV1,
-  ): boolean {
+  ): Promise<boolean> {
     const reason = cfg.drain
       ? "drain"
       : repriceMid(managed) !== null
@@ -656,7 +738,16 @@ export function createMakerEngine(deps: EngineDeps): MakerEngine {
       withdrawWithoutBook(managed, protocol, reason);
       return true;
     }
-    if (answerRegistryRequest(managed, protocol)) return true;
+    const answer = await answerRegistryRequest(managed, protocol);
+    if (answer === "answered") return true;
+    if (answer !== "none") {
+      withdrawWithoutBook(
+        managed,
+        protocol,
+        `reprice at the last look, now ${answer.reprice}`,
+      );
+      return true;
+    }
     if (refreshDue(managed, protocol) !== null) {
       withdrawWithoutBook(managed, protocol, "refresh");
       return true;
@@ -1004,7 +1095,7 @@ export function createMakerEngine(deps: EngineDeps): MakerEngine {
         quote !== undefined &&
         (quote.withdrawn
           ? withdrawnWithoutBook(managed, quote.protocol)
-          : advanceQuoteWithoutBook(managed, quote.protocol))
+          : await advanceQuoteWithoutBook(managed, quote.protocol))
       ) {
         return null;
       }
@@ -1052,7 +1143,7 @@ export function createMakerEngine(deps: EngineDeps): MakerEngine {
       if (
         quote !== undefined &&
         !quote.withdrawn &&
-        advanceQuoteWithoutBook(managed, quote.protocol)
+        (await advanceQuoteWithoutBook(managed, quote.protocol))
       ) {
         return null;
       }
@@ -1171,24 +1262,7 @@ export function createMakerEngine(deps: EngineDeps): MakerEngine {
     if (bookStatus === "open" && protocol?.fillProof === undefined) {
       const mid = repriceMid(managed);
       if (mid !== null) {
-        try {
-          await cancelManaged(managed);
-        } catch (err) {
-          if (!(err instanceof OrderGoneError)) {
-            // Cancel failed: keep the managed record so next tick retries.
-            // A stale-priced ghost row left open on the book is one a taker
-            // could take and then wait on forever.
-            log(
-              `order ${short(managed.id)} reprice cancel failed, keeping to retry:`,
-              err instanceof Error ? err.message : err,
-            );
-            return view;
-          }
-        }
-        state.delete(managed.id);
-        log(
-          `order ${short(managed.id)} repriced off the book (quoted mid ${managed.quotedMidMilli ?? "unknown"}, now ${mid})`,
-        );
+        await repriceOffBook(managed, mid, "");
         return view;
       }
       // Liveness ping so the listing stays in the take-by-terms matchable
@@ -1258,12 +1332,17 @@ export function createMakerEngine(deps: EngineDeps): MakerEngine {
         );
         if (selectedNow === null) {
           // No valid book proposal: a request posted on chain comes next.
-          if (
-            quote !== undefined &&
-            !quote.withdrawn &&
-            answerRegistryRequest(managed, quote.protocol)
-          ) {
-            return null;
+          if (quote !== undefined && !quote.withdrawn) {
+            const answer = await answerRegistryRequest(managed, quote.protocol);
+            if (answer === "answered") return null;
+            if (answer !== "none") {
+              await repriceOffBook(
+                managed,
+                answer.reprice,
+                " at the last look",
+              );
+              return view;
+            }
           }
           // Proposals are served above, so this runs only when none is
           // valid. A ladder rung near its signed expiry is withdrawn here and
@@ -1291,6 +1370,21 @@ export function createMakerEngine(deps: EngineDeps): MakerEngine {
           log(
             `order ${short(managed.id)} refreshed off the book with ${lifeLeftS}s of signed life left`,
           );
+          return view;
+        }
+
+        // The last look runs before the selection reaches disk, as the fill
+        // gate below does: without a fresh price the proposal stays on the
+        // book for a later tick, and a moved price withdraws the order.
+        const look = await lastLook(managed);
+        if (look.kind === "wait") {
+          log(
+            `order ${short(managed.id)} leaves a proposal for now: no fresh price (${look.why})`,
+          );
+          return view;
+        }
+        if (look.kind === "reprice") {
+          await repriceOffBook(managed, look.mid, " at the last look");
           return view;
         }
 

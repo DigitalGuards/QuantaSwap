@@ -6,6 +6,7 @@ import { describe, it } from "node:test";
 import {
   BICONOMY_TICKERS_URL,
   COINPAPRIKA_TICKER_URL,
+  ON_DEMAND_REFRESH_GAP_S,
   PriceFeed,
   biconomySource,
   coingeckoSource,
@@ -628,5 +629,96 @@ void describe("currentWithAge", () => {
       atS: null,
     });
     assert.equal(feed.currentWithAge(0, "USDC"), null);
+  });
+});
+
+void describe("refreshIfOlder", () => {
+  const MOVED: UsdQuotes = {
+    qrl: { usd: 0.5 },
+    assets: { ETH: { usd: 3000 }, USDC: { usd: 1 } },
+  };
+
+  void it("fetches inside the refresh interval when the mid is older than asked", async () => {
+    const source = scripted("primary", 0, [QUOTES, MOVED]);
+    const feed = feedWith([source]);
+    await feed.maybeRefresh(1000);
+    await feed.maybeRefresh(1040);
+    assert.equal(source.calls.length, 1, "the 300 s interval still runs");
+    await feed.refreshIfOlder(1040, "ETH", 30);
+    assert.equal(source.calls.length, 2);
+    assert.deepEqual(feed.currentWithAge(1040, "ETH"), {
+      milli: 6_000_000n,
+      atS: 1040,
+    });
+  });
+
+  void it("leaves a mid young enough alone", async () => {
+    const source = scripted("primary", 0, [QUOTES]);
+    const feed = feedWith([source]);
+    await feed.maybeRefresh(1000);
+    await feed.refreshIfOlder(1030, "ETH", 30);
+    assert.equal(source.calls.length, 1);
+  });
+
+  void it("fetches a mid it never had", async () => {
+    const source = scripted("primary", 0, [QUOTES]);
+    const feed = feedWith([source]);
+    await feed.refreshIfOlder(1000, "ETH", 30);
+    assert.equal(source.calls.length, 1);
+    assert.equal(feed.current(1000, "ETH"), 4_000_000n);
+  });
+
+  void it("asks a source that is down at most once per gap and keeps the cache", async () => {
+    const down = new Error("HTTP 503");
+    const source = scripted("primary", 0, [QUOTES, down, down]);
+    const feed = feedWith([source]);
+    await feed.maybeRefresh(1000);
+    await feed.refreshIfOlder(1100, "ETH", 30);
+    await feed.refreshIfOlder(1100 + ON_DEMAND_REFRESH_GAP_S - 1, "ETH", 30);
+    assert.equal(source.calls.length, 2, "one attempt inside the gap");
+    assert.deepEqual(feed.currentWithAge(1105, "ETH"), {
+      milli: 4_000_000n,
+      atS: 1000,
+    });
+    await feed.refreshIfOlder(1100 + ON_DEMAND_REFRESH_GAP_S, "ETH", 30);
+    assert.equal(source.calls.length, 3);
+  });
+
+  void it("restarts the refresh interval", async () => {
+    const source = scripted("primary", 0, [QUOTES, QUOTES, QUOTES]);
+    const feed = feedWith([source]);
+    await feed.maybeRefresh(1000);
+    await feed.refreshIfOlder(1250, "ETH", 30);
+    await feed.maybeRefresh(1310);
+    assert.equal(source.calls.length, 2, "300 s run from the last fetch");
+    await feed.maybeRefresh(1550);
+    assert.equal(source.calls.length, 3);
+  });
+
+  void it("keeps each source's own minimum interval", async () => {
+    const primary = scripted("primary", 0, [
+      new Error("HTTP 403"),
+      new Error("HTTP 403"),
+    ]);
+    const fallback = scripted("fallback", 900, [QUOTES]);
+    const feed = feedWith([primary, fallback]);
+    await feed.maybeRefresh(1000);
+    await feed.refreshIfOlder(1100, "ETH", 30);
+    assert.equal(primary.calls.length, 2);
+    assert.equal(fallback.calls.length, 1, "the fallback waits its 900 s");
+  });
+
+  void it("fetches nothing when the mid is pinned", async () => {
+    const source = scripted("primary", 0, [QUOTES]);
+    const feed = new PriceFeed({
+      sources: [source],
+      refreshS: 300,
+      maxAgeS: 1800,
+      staticMilli: 1_700_000n,
+      timeoutMs: 1000,
+      log: () => undefined,
+    });
+    await feed.refreshIfOlder(10_000, "ETH", 30);
+    assert.equal(source.calls.length, 0);
   });
 });

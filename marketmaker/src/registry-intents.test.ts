@@ -14,6 +14,7 @@ import {
   makerHarness,
   randomBytes32,
   type MakerHarness,
+  type UsdFeedControl,
 } from "./maker-test-harness.js";
 import type { ManagedOrder } from "./policy.js";
 import {
@@ -60,7 +61,14 @@ after(async () => {
   for (const r of rigs) await r.h.close();
 });
 
-async function rig(options: { lifetimeS?: number } = {}): Promise<Rig> {
+async function rig(
+  options: {
+    lifetimeS?: number;
+    /** A live USD feed refreshed every 300 s, where the default pins the
+     *  ETH mid. */
+    market?: UsdFeedControl;
+  } = {},
+): Promise<Rig> {
   const live: {
     publisher?: RegistryPublisher;
     reader?: RegistryIntentReader;
@@ -73,6 +81,13 @@ async function rig(options: { lifetimeS?: number } = {}): Promise<Rig> {
   const h = await makerHarness({
     env: { MM_ORDER_LIFETIME_S: String(options.lifetimeS ?? 600) },
     engineRegistry,
+    ...(options.market === undefined
+      ? {}
+      : {
+          usdFeed: true,
+          usdFeedControl: options.market,
+          usdFeedRefreshS: 300,
+        }),
   });
   const chain = new FakeRegistryChain(h.maker.address, h.clock);
   const logs: string[] = [];
@@ -824,5 +839,106 @@ void describe("the registry side with the book down", () => {
     for (const o of quotes(r)) {
       assert.equal(r.h.book.orders.get(o.id)?.status, "open", o.id);
     }
+  });
+});
+
+void describe("last look at the price before answering a request posted on chain", () => {
+  void it("withdraws the quote when the price moved past what the cached mid shows, with the book down", async () => {
+    const market: UsdFeedControl = { ethUsd: 2_000, down: false, fetches: 0 };
+    const r = await rig({ market });
+    const target = await posted(r);
+    assert.equal(target.quotedMidMilli, "2000000");
+    r.h.book.unavailable = true;
+    // The market moves 50% while the cached mid is 40 s old, inside the
+    // 300 s refresh.
+    r.h.advance(40);
+    market.ethUsd = 3_000;
+    request(r, target);
+    r.chain.mine();
+    await r.reader.poll();
+    assert.equal(r.reader.requestsFor(target.id).length, 1);
+
+    await r.h.engine.tick();
+    assert.equal(market.fetches, 2, "the last look fetched the price");
+    const withdrawn = order(r, target.id);
+    assert.ok(withdrawn !== undefined);
+    assert.equal(withdrawn.protocol?.fillProof, undefined, "no fill signed");
+    assert.equal(withdrawn.protocol?.registryIntent, undefined);
+    assert.ok(
+      withdrawn.protocol?.cancelProof !== undefined,
+      "withdrawn with a signed cancellation",
+    );
+    assert.ok(
+      r.h.logs.some((l) =>
+        l.includes(
+          "withdrawn without the book (reprice at the last look, now 3000000)",
+        ),
+      ),
+    );
+    await r.publisher.pump();
+    assert.equal(fillTxs(r, target.id), 0);
+    assert.equal(registryTxs(r, target.id, "cancel"), 1, "cancelled on chain");
+  });
+
+  void it("cancels the book listing when a request posted on chain meets a moved price, with the book up", async () => {
+    const market: UsdFeedControl = { ethUsd: 2_000, down: false, fetches: 0 };
+    const r = await rig({ market });
+    const target = await posted(r);
+    r.h.advance(40);
+    market.ethUsd = 3_000;
+    request(r, target);
+    r.chain.mine();
+    await r.reader.poll();
+
+    await r.h.engine.tick();
+    assert.equal(market.fetches, 2);
+    assert.equal(r.h.book.orders.get(target.id)?.status, "cancelled");
+    assert.equal(order(r, target.id), undefined, "the order left the state");
+    assert.ok(
+      r.h.logs.some((l) =>
+        l.includes("repriced off the book at the last look"),
+      ),
+    );
+    await r.publisher.pump();
+    assert.equal(fillTxs(r, target.id), 0);
+    assert.equal(registryTxs(r, target.id, "cancel"), 1, "cancelled on chain");
+  });
+
+  void it("leaves a request unanswered while the feed is down and answers it once a fresh price comes", async () => {
+    const market: UsdFeedControl = { ethUsd: 2_000, down: false, fetches: 0 };
+    const r = await rig({ market });
+    const target = await posted(r);
+    r.h.book.unavailable = true;
+    r.h.advance(40);
+    market.down = true;
+    const posted1 = request(r, target);
+    r.chain.mine();
+    await r.reader.poll();
+
+    await r.h.engine.tick();
+    assert.equal(market.fetches, 2, "one attempt");
+    const held = order(r, target.id);
+    assert.ok(held !== undefined);
+    assert.equal(held.protocol?.fillProof, undefined, "no fill signed");
+    assert.equal(held.protocol?.registryIntent, undefined);
+    assert.equal(held.protocol?.cancelProof, undefined, "the quote stays");
+    assert.ok(
+      r.h.logs.some((l) =>
+        l.includes(
+          "leaves a request posted on chain for now: no fresh price (price 40s old)",
+        ),
+      ),
+    );
+
+    market.down = false;
+    r.h.advance(15);
+    await r.h.engine.tick();
+    assert.equal(market.fetches, 3);
+    const answered = order(r, target.id);
+    assert.equal(
+      answered?.protocol?.registryIntent?.intentDigest,
+      posted1.intentId,
+    );
+    assert.ok(answered.protocol.fillProof !== undefined, "fill signed");
   });
 });

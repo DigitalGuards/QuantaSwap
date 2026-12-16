@@ -31,6 +31,11 @@ export const MAX_BICONOMY_SPREAD_RATIO = 0.15;
  *  apart (about 8,600 calls a month at worst). */
 export const MIN_FALLBACK_INTERVAL_S = 900;
 
+/** At most one refresh on demand (refreshIfOlder) per this many seconds, so
+ *  proposals waiting for a fresh price do not send every order of a tick to
+ *  a source that is down. */
+export const ON_DEMAND_REFRESH_GAP_S = 10;
+
 const USER_AGENT = "quantaswap-marketmaker/0.1";
 
 /** /simple/price for QRL plus the given CoinGecko ids, with upstream
@@ -341,6 +346,7 @@ export class PriceFeed {
   >();
   private readonly lastAttemptAtS = new Map<string, number>();
   private lastFetchAtS = 0;
+  private lastOnDemandAtS = Number.NEGATIVE_INFINITY;
 
   constructor(
     private readonly opts: {
@@ -358,13 +364,34 @@ export class PriceFeed {
     },
   ) {}
 
-  /** Fetch if the refresh interval elapsed; errors keep the caches. Each
-   *  feed-backed asset updates independently, so one unusable quote never
-   *  blanks the others, and whatever a source left unpriced goes to the
-   *  next one. */
+  /** Fetch if the refresh interval elapsed. */
   async maybeRefresh(nowS: number): Promise<void> {
     if (this.opts.staticMilli !== null) return;
     if (nowS - this.lastFetchAtS < this.opts.refreshS) return;
+    await this.refresh(nowS);
+  }
+
+  /** Refresh now, whatever the refresh interval, when `asset`'s mid is
+   *  missing or older than `maxAgeS`: the maker is about to answer a taker
+   *  at that mid. Each source keeps its own minimum interval, and at most
+   *  one such refresh runs every ON_DEMAND_REFRESH_GAP_S. */
+  async refreshIfOlder(
+    nowS: number,
+    asset: AssetSymbol,
+    maxAgeS: number,
+  ): Promise<void> {
+    if (this.opts.staticMilli !== null) return;
+    const cached = this.mids.get(asset);
+    if (cached !== undefined && nowS - cached.atS <= maxAgeS) return;
+    if (nowS - this.lastOnDemandAtS < ON_DEMAND_REFRESH_GAP_S) return;
+    this.lastOnDemandAtS = nowS;
+    await this.refresh(nowS);
+  }
+
+  /** One fetch round; errors keep the caches. Each feed-backed asset updates
+   *  independently, so one unusable quote never blanks the others, and
+   *  whatever a source left unpriced goes to the next one. */
+  private async refresh(nowS: number): Promise<void> {
     this.lastFetchAtS = nowS;
     const pending = new Set(FEED_SYMBOLS);
     const errors: string[] = [];

@@ -525,6 +525,14 @@ export class FakeMakerBook extends OrderBookClient {
   }
 }
 
+/** The market behind the harness's USD feed: the ETH price in USD (QRL
+ *  stays at 1 USD), whether the source is down, and how often it was asked. */
+export interface UsdFeedControl {
+  ethUsd: number;
+  down: boolean;
+  fetches: number;
+}
+
 export interface MakerHarnessOptions {
   /** "request" builds a request maker; the default is the ladder maker. */
   mode?: "ladder" | "request";
@@ -538,6 +546,10 @@ export interface MakerHarnessOptions {
   usdFeed?: boolean;
   /** Age of the upstream prices of that feed, in seconds. */
   usdFeedAgeS?: number;
+  /** That feed's market, which a test changes between ticks. */
+  usdFeedControl?: UsdFeedControl;
+  /** That feed's refresh interval (MM_PRICE_REFRESH_S); 1 s by default. */
+  usdFeedRefreshS?: number;
   /** A client the engine and the request maker use where the tests use the
    *  in-memory book, for a run against a real order book process. */
   engineBook?: OrderBookClient;
@@ -702,20 +714,24 @@ export async function makerHarness(
             {
               name: "test",
               minIntervalS: 0,
-              fetch: () =>
-                Promise.resolve({
-                  qrl: { usd: 1, atS: clock() - (options.usdFeedAgeS ?? 0) },
+              fetch: () => {
+                const market = options.usdFeedControl;
+                if (market !== undefined) {
+                  market.fetches += 1;
+                  if (market.down) return Promise.reject(new Error("down"));
+                }
+                const atS = clock() - (options.usdFeedAgeS ?? 0);
+                return Promise.resolve({
+                  qrl: { usd: 1, atS },
                   assets: {
-                    ETH: {
-                      usd: 2_000,
-                      atS: clock() - (options.usdFeedAgeS ?? 0),
-                    },
-                    USDC: { usd: 1, atS: clock() - (options.usdFeedAgeS ?? 0) },
+                    ETH: { usd: market?.ethUsd ?? 2_000, atS },
+                    USDC: { usd: 1, atS },
                   },
-                }),
+                });
+              },
             },
           ],
-          refreshS: 1,
+          refreshS: options.usdFeedRefreshS ?? 1,
           maxAgeS: 1_800,
           staticMilli: null,
           timeoutMs: 1_000,

@@ -1,0 +1,160 @@
+// The maker's last look at the price before it answers a taker on a ladder
+// order. The reprice check of a tick reads the cached mid, which is fetched
+// every MM_PRICE_REFRESH_S (300 s by default), so a market move can sit
+// unseen for minutes. Before a proposal is selected, the pair's mid must be
+// at most MM_FILL_PRICE_MAX_AGE_S (30 s) old: an older one is fetched again,
+// a moved one withdraws the order, and without a fresh one the proposal
+// waits for a later tick.
+
+import { strict as assert } from "node:assert";
+import { describe, it } from "node:test";
+import {
+  makerHarness,
+  propose,
+  type MakerHarness,
+  type UsdFeedControl,
+} from "./maker-test-harness.js";
+
+/** A ladder maker on a live USD feed refreshed every 300 s, its first rungs
+ *  posted at ETH 2000 USD (QRL 1 USD): a mid of 2,000,000 milli-QRL. */
+async function ladder(): Promise<{ h: MakerHarness; market: UsdFeedControl }> {
+  const market: UsdFeedControl = { ethUsd: 2_000, down: false, fetches: 0 };
+  const h = await makerHarness({
+    usdFeed: true,
+    usdFeedControl: market,
+    usdFeedRefreshS: 300,
+  });
+  await h.engine.tick();
+  assert.equal(market.fetches, 1);
+  return { h, market };
+}
+
+/** An eth->qrl rung open on the book. */
+function openAsk(h: MakerHarness): string {
+  const ask = h.state
+    .all()
+    .find(
+      (o) =>
+        o.direction === "eth->qrl" &&
+        h.book.orders.get(o.id)?.status === "open",
+    );
+  assert.ok(ask !== undefined, "an open eth->qrl rung");
+  assert.equal(ask.quotedMidMilli, "2000000");
+  return ask.id;
+}
+
+void describe("last look at the price before a fill", () => {
+  void it("withdraws the order a taker proposes on after a 50% move the cached price missed", async () => {
+    const { h, market } = await ladder();
+    try {
+      const ask = openAsk(h);
+      // The market moves 50% while the cached mid is 40 s old: inside the
+      // 300 s refresh, so the tick fetches nothing and reprices nothing.
+      h.advance(40);
+      market.ethUsd = 3_000;
+      await h.engine.tick();
+      assert.equal(market.fetches, 1);
+      assert.equal(h.book.orders.get(ask)?.status, "open");
+
+      propose(h, ask);
+      h.advance(15);
+      await h.engine.tick();
+
+      assert.equal(market.fetches, 2, "the last look fetched the price");
+      const row = h.book.orders.get(ask);
+      assert.equal(row?.status, "cancelled");
+      assert.equal(row.fill, null, "no fill signed");
+      assert.equal(
+        h.state.all().some((o) => o.id === ask),
+        false,
+      );
+      assert.ok(
+        h.logs.some(
+          (l) =>
+            l.includes("repriced off the book at the last look") &&
+            l.includes("now 3000000"),
+        ),
+      );
+      // Refill posts the rung again at the new mid in the same tick.
+      assert.ok(
+        h.state
+          .all()
+          .some(
+            (o) => o.direction === "eth->qrl" && o.quotedMidMilli === "3000000",
+          ),
+      );
+    } finally {
+      await h.close();
+    }
+  });
+
+  void it("fetches the price again and fills when it has not moved", async () => {
+    const { h, market } = await ladder();
+    try {
+      const ask = openAsk(h);
+      h.advance(40);
+      await h.engine.tick();
+      propose(h, ask);
+      h.advance(15);
+      await h.engine.tick();
+
+      assert.equal(market.fetches, 2);
+      assert.equal(h.book.orders.get(ask)?.status, "locking");
+    } finally {
+      await h.close();
+    }
+  });
+
+  void it("answers on a price young enough without fetching it again", async () => {
+    const { h, market } = await ladder();
+    try {
+      const ask = openAsk(h);
+      propose(h, ask);
+      h.advance(15);
+      await h.engine.tick();
+
+      assert.equal(market.fetches, 1);
+      assert.equal(h.book.orders.get(ask)?.status, "locking");
+    } finally {
+      await h.close();
+    }
+  });
+
+  void it("leaves the proposal on the book while the feed is down and fills once a fresh price comes", async () => {
+    const { h, market } = await ladder();
+    try {
+      const ask = openAsk(h);
+      h.advance(40);
+      await h.engine.tick();
+      market.down = true;
+      propose(h, ask);
+      h.advance(15);
+      await h.engine.tick();
+
+      assert.equal(market.fetches, 2, "one attempt");
+      const waiting = h.book.orders.get(ask);
+      assert.equal(waiting?.status, "open", "the order stays listed");
+      assert.equal(waiting.fill, null, "no fill signed");
+      assert.equal(
+        h.state.all().find((o) => o.id === ask)?.protocol?.selectedIntent,
+        undefined,
+        "no selection on disk",
+      );
+      assert.ok(
+        h.logs.some((l) =>
+          l.includes(
+            "leaves a proposal for now: no fresh price (price 55s old)",
+          ),
+        ),
+      );
+
+      market.down = false;
+      h.advance(15);
+      await h.engine.tick();
+      assert.equal(market.fetches, 3);
+      assert.equal(h.book.orders.get(ask)?.status, "locking");
+    } finally {
+      await h.close();
+    }
+  });
+});
