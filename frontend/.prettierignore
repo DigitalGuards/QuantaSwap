@@ -4,3 +4,4 @@ coverage
 package-lock.json
 # Shared protocol encoder retains the sibling packages' exact source bytes.
 src/lib/protocol-v2-wire.ts
+src/lib/registry-payload.ts

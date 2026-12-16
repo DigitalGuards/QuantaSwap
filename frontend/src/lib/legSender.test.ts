@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { BrowserProvider } from "ethers";
-import { ETH_LEG, QRL_LEG } from "../config";
+import { ETH_LEG, QRL_LEG, QRL_ORDER_REGISTRY } from "../config";
 import { errorMessage } from "../utils/errorMessage";
 import {
   DELIVERY_GAS_LIMIT,
@@ -14,6 +14,7 @@ import {
   makePreflightedClaimSender,
   CLAIM_BALANCE_RECHECK_MS,
   makeSettlementSender,
+  sendRegistryIntent,
   type LegSenderHandles,
 } from "./legSender";
 
@@ -473,6 +474,76 @@ describe("qualified QRL sends", () => {
         });
     },
   );
+});
+
+describe("the order registry request", () => {
+  const walletLog = (events: string[]) =>
+    vi.fn(({ method }: { method: string }): Promise<unknown> => {
+      events.push(method);
+      if (method === "qrl_chainId") return Promise.resolve(QRL_LEG.chainIdHex);
+      if (method === "qrl_getBlockByNumber")
+        return Promise.resolve({ number: "0x0", hash: QRL_LEG.genesisHash });
+      if (method === "qrl_sendTransaction") return Promise.resolve(`0x${"12".repeat(64)}`);
+      return Promise.reject(new Error("Unexpected wallet request"));
+    });
+
+  it("sends intent() to the pinned registry with no value, after every check", async () => {
+    vi.stubGlobal("fetch", settlementFetch());
+    const events: string[] = [];
+    const qrlRequest = walletLog(events);
+    const onSent = vi.fn();
+    await sendRegistryIntent(
+      {
+        browserProvider: null,
+        ensureSepolia: vi.fn(),
+        qrlAccount: QRL_ACCOUNT,
+        qrlTransport: "extension",
+        qrlRequest,
+        ownAccounts: { qrl: QRL_ACCOUNT },
+        liveQrlAccount: () => QRL_ACCOUNT,
+      },
+      DATA,
+      { beforeWallet: () => events.push("beforeWallet"), onSent },
+    );
+    expect(events.slice(-2)).toEqual(["beforeWallet", "qrl_sendTransaction"]);
+    expect(events.filter((method) => method === "qrl_chainId")).toHaveLength(2);
+    expect(qrlRequest).toHaveBeenLastCalledWith({
+      method: "qrl_sendTransaction",
+      params: [
+        {
+          from: QRL_ACCOUNT,
+          to: QRL_ORDER_REGISTRY,
+          chainId: QRL_LEG.chainIdHex,
+          value: "0",
+          data: DATA,
+          gas: Math.floor((0x10000 * 130) / 100),
+          gasLimit: Math.floor((0x10000 * 130) / 100),
+          type: "0x2",
+        },
+      ],
+    });
+    expect(onSent).toHaveBeenCalledWith(`0x${"12".repeat(64)}`);
+  });
+
+  it("never reaches the wallet, or the step before it, from another account", async () => {
+    const events: string[] = [];
+    const qrlRequest = walletLog(events);
+    await expect(
+      sendRegistryIntent(
+        {
+          browserProvider: null,
+          ensureSepolia: vi.fn(),
+          qrlAccount: QRL_ACCOUNT,
+          qrlTransport: null,
+          qrlRequest,
+          ownAccounts: { qrl: `Q${"3".repeat(128)}` },
+        },
+        DATA,
+        { beforeWallet: () => events.push("beforeWallet") },
+      ),
+    ).rejects.toThrow(/This step needs the swap's QRL 2.0 account/);
+    expect(events).toEqual([]);
+  });
 });
 
 describe("own lock and assign sender with the swap's own account", () => {

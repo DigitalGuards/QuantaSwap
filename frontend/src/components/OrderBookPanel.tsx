@@ -17,7 +17,7 @@
 // copy. This mirrors the wallet's financial-polarity pairing (text-success
 // with red-400/500). Depth fills stay translucent /10 token steps.
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { formatUnits } from "ethers";
 import {
   ETH_ASSETS,
@@ -29,8 +29,9 @@ import {
   type LegKey,
 } from "@/config";
 import { useLegBalance } from "@/hooks/useLegBalance";
+import type { QrlTransport } from "@/hooks/useQrlWallet";
 import type { SpotPrices } from "@/hooks/useSpotPrices";
-import { saveActiveSwap, type ActiveSwap } from "@/lib/activeSwap";
+import { clearActiveSwap, saveActiveSwap, type ActiveSwap } from "@/lib/activeSwap";
 import { prelockEscrowIssue } from "@/lib/prelock";
 import type { OrderDraft } from "@/components/PostOrderCard";
 import {
@@ -47,6 +48,22 @@ import {
   type OrderView,
 } from "@/lib/orderbook";
 import { shortAddr } from "@/lib/htlc";
+import {
+  SOURCE_LABEL,
+  estimateRegistryCallFee,
+  formatFeeQuanta,
+  mergeOrderSources,
+  registryRpc,
+  useChainBook,
+  type OrderSource,
+} from "@/lib/chainBook";
+import {
+  FEE_ESTIMATE_SECRET,
+  INSUFFICIENT_FUNDS_RE,
+  buildChainIntent,
+  chainTakeIssue,
+  takeChainOrder,
+} from "@/lib/chainTake";
 import { orderSigningSchemeForWallet, verifyOrderV1Auth } from "@/lib/orderSigning";
 import { takeSignedOrder } from "@/components/signedOrderFlow";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/UI/Card";
@@ -60,6 +77,8 @@ interface Props {
   qrlAccount: string | null;
   qrlRequest: (args: { method: string; params?: unknown[] }) => Promise<unknown>;
   qrlWalletRdns: string | null;
+  /** Active QRL transport, for a request sent on the QRL chain. */
+  qrlTransport?: QrlTransport | null;
   /** The maker's own listing renders marked ("yours") and untakeable. */
   ownOrderId: string | null;
   /** Taking is disabled while you have an order or swap of your own. */
@@ -127,6 +146,14 @@ function describeTake(
   };
 }
 
+// The chain request's fee is estimated before a wallet is connected with
+// these stand-ins; the fee does not depend on the accounts.
+const FEE_ESTIMATE_ETH = `0x${"0".repeat(39)}1`;
+const FEE_ESTIMATE_QRL = `Q${"0".repeat(127)}1`;
+const CHAIN_FEE_SHORT = "Your QRL wallet holds too little Quanta for the network fee.";
+const CHAIN_FEE_FAILED =
+  "The network fee could not be estimated, so the request cannot be sent right now.";
+
 // Server cap rejections that mean "you cannot take more right now", as
 // opposed to transient errors: surfaced as a blocking banner, not a small
 // line, so a full book does not read as takeable when it is not.
@@ -168,6 +195,7 @@ export function OrderBookPanel({
   qrlAccount,
   qrlRequest,
   qrlWalletRdns,
+  qrlTransport = null,
   ownOrderId,
   takeDisabled,
   onTaken,
@@ -199,12 +227,35 @@ export function OrderBookPanel({
     status: "checking" | "verified" | "unverified";
     issue: string | null;
   } | null>(null);
+  // Live fee estimate for a request sent on the QRL chain.
+  const [chainFee, setChainFee] = useState<{
+    id: string;
+    status: "checking" | "ready" | "failed";
+    units: bigint | null;
+  } | null>(null);
+  const qrlAccountRef = useRef(qrlAccount);
+  qrlAccountRef.current = qrlAccount;
+  const liveQrlAccount = useCallback(() => qrlAccountRef.current, []);
 
   const asset = ETH_ASSETS[pair];
   const ethUsd = pair === "ETH" ? (spotPrices?.eth?.usd ?? null) : null;
   const showUsd = ethUsd !== null && ethPriceUnit === "usd";
   const signingScheme = orderSigningSchemeForWallet(qrlWalletRdns);
-  const orders = book?.orders ?? null;
+  // Orders listed on the QRL chain join the book's orders, and an order the
+  // chain closed leaves the list. With no book answering, the chain's
+  // orders are all there is.
+  const chainBook = useChainBook();
+  const bookAnswers = summarizeMirrorAvailability(book?.mirrors ?? []).available > 0;
+  const { orders, sources } = useMemo(
+    () => mergeOrderSources(book?.orders ?? null, bookAnswers, chainBook),
+    [book, bookAnswers, chainBook],
+  );
+  const chainById = useMemo(
+    () => new Map(chainBook.orders.map((entry) => [entry.view.id, entry])),
+    [chainBook],
+  );
+  const chainByIdRef = useRef(chainById);
+  chainByIdRef.current = chainById;
   const ethBalance = useLegBalance("eth", ethAccount);
   const qrlBalance = useLegBalance("qrl", qrlAccount);
   const pendingPayLeg: LegKey | null =
@@ -263,14 +314,12 @@ export function OrderBookPanel({
   useEffect(() => {
     if (
       pending !== null &&
-      book !== null &&
-      !book.orders.some(
-        (order) => order.id === pending.id && order.orderDigest === pending.orderDigest,
-      )
+      orders !== null &&
+      !orders.some((order) => order.id === pending.id && order.orderDigest === pending.orderDigest)
     ) {
       setPending(null);
     }
-  }, [book, pending]);
+  }, [orders, pending]);
 
   const refresh = useCallback(async () => {
     try {
@@ -421,11 +470,56 @@ export function OrderBookPanel({
       .finally(() => setBusyId(null));
   };
 
+  // A request on the QRL chain: the taker's own intent() transaction. The
+  // swap record is saved right before the wallet prompt; a decline or a
+  // node refusal for want of fee money discards it again.
+  const takeFromChain = (view: OrderView) => {
+    const target = chainByIdRef.current.get(view.id);
+    if (!ethAccount || !qrlAccount || view.id === ownOrderId || target === undefined) return;
+    setError(null);
+    setBusyId(view.id);
+    let saved: ActiveSwap | null = null;
+    void takeChainOrder({
+      order: target,
+      asset: pair,
+      taker: { takerEthAccount: ethAccount, takerQrlAccount: qrlAccount },
+      handles: {
+        browserProvider: null,
+        ensureSepolia: () => Promise.resolve(),
+        qrlAccount,
+        qrlTransport,
+        qrlRequest,
+        ownAccounts: { qrl: qrlAccount },
+        liveQrlAccount,
+      },
+      reader: registryRpc,
+      save: (swap) => {
+        saveActiveSwap(swap);
+        saved = swap;
+      },
+      discard: () => {
+        saved = null;
+        clearActiveSwap();
+      },
+    })
+      .then((swap) => onTaken(swap))
+      .catch((err: unknown) => {
+        if (saved !== null) {
+          onTaken(saved);
+          return;
+        }
+        const message = errorMessage(err);
+        setError(INSUFFICIENT_FUNDS_RE.test(message) ? CHAIN_FEE_SHORT : message);
+      })
+      .finally(() => setBusyId(null));
+  };
+
   const confirmTake = () => {
     if (!pending || pendingMissingPayGas) return;
     const order = pending;
     setPending(null);
-    take(order);
+    if (takeOnChain) takeFromChain(order);
+    else take(order);
   };
 
   const { asks, bids, maxCum, mid, spreadPct } = useMemo(() => {
@@ -475,8 +569,74 @@ export function OrderBookPanel({
   const canTake =
     Boolean(ethAccount && qrlAccount) && !takeDisabled && !capBlocked && busyId === null;
   const mirrorSummary = summarizeMirrorAvailability(book?.mirrors ?? []);
-  const mirrorStatusText =
-    book === null
+  const bookDownWithChain = mirrorSummary.state === "unavailable" && chainBook.orders.length > 0;
+  const pendingSource: OrderSource | null = pending ? (sources.get(pending.id) ?? "book") : null;
+  // A request goes on the chain when the book cannot take it.
+  const takeOnChain = pendingSource === "chain" || (pending !== null && bookDownWithChain);
+  const pendingChainOrder = pending === null ? undefined : chainById.get(pending.id);
+  const chainIssue =
+    takeOnChain && pendingChainOrder !== undefined
+      ? chainTakeIssue(pendingChainOrder, Math.floor(Date.now() / 1000))
+      : null;
+  const chainFeeReady =
+    takeOnChain &&
+    pending !== null &&
+    chainFee?.id === pending.id &&
+    chainFee.status === "ready" &&
+    chainFee.units !== null
+      ? chainFee.units
+      : null;
+  const chainFeeFailed =
+    takeOnChain && pending !== null && chainFee?.id === pending.id && chainFee.status === "failed";
+  // The wallet reserves the fee at its price cap, which can reach about twice
+  // the estimate, before the node admits the transaction. An empty wallet is
+  // short even when the estimate failed.
+  const chainFeeShort =
+    takeOnChain &&
+    qrlBalance !== null &&
+    (chainFeeReady !== null ? qrlBalance < chainFeeReady * 2n : qrlBalance === 0n);
+
+  // Read the request's fee once when the take box opens. The estimate also
+  // fails when the order is no longer open on the chain.
+  const pendingId = pending?.id ?? null;
+  useEffect(() => {
+    if (pendingId === null || !takeOnChain) {
+      setChainFee(null);
+      return undefined;
+    }
+    const target = chainByIdRef.current.get(pendingId);
+    if (target === undefined) {
+      setChainFee({ id: pendingId, status: "failed", units: null });
+      return undefined;
+    }
+    let stale = false;
+    setChainFee({ id: pendingId, status: "checking", units: null });
+    const from = qrlAccountRef.current ?? FEE_ESTIMATE_QRL;
+    void (async () => {
+      const { data } = buildChainIntent({
+        order: target,
+        taker: {
+          takerEthAccount: ethAccount ?? FEE_ESTIMATE_ETH,
+          takerQrlAccount: from,
+        },
+        releaseSecret: FEE_ESTIMATE_SECRET,
+        now: Math.floor(Date.now() / 1000),
+      });
+      return estimateRegistryCallFee(from, data);
+    })()
+      .then((units) => {
+        if (!stale) setChainFee({ id: pendingId, status: "ready", units });
+      })
+      .catch(() => {
+        if (!stale) setChainFee({ id: pendingId, status: "failed", units: null });
+      });
+    return () => {
+      stale = true;
+    };
+  }, [pendingId, takeOnChain, ethAccount, qrlAccount]);
+  const mirrorStatusText = bookDownWithChain
+    ? "Order book not answering."
+    : book === null
       ? "Checking order discovery."
       : mirrorSummary.state === "all"
         ? `All mirrors available (${mirrorSummary.available} of ${mirrorSummary.total}).`
@@ -676,6 +836,25 @@ export function OrderBookPanel({
                 qrlAddress={pending.makerQrlAccount}
                 className="justify-items-start sm:justify-items-end"
               />
+              <span className="text-muted-foreground">Listed on</span>
+              <span className="sm:text-right">{SOURCE_LABEL[pendingSource ?? "book"]}</span>
+              {takeOnChain ? (
+                <>
+                  <span className="text-muted-foreground">Request goes to</span>
+                  <span className="sm:text-right">QRL chain</span>
+                  <span className="text-muted-foreground">Network fee</span>
+                  {chainFeeReady !== null ? (
+                    <span className="sm:text-right">
+                      about {formatFeeQuanta(chainFeeReady)}
+                      <span className="block text-muted-foreground">Quanta</span>
+                    </span>
+                  ) : (
+                    <span className="text-muted-foreground sm:text-right">
+                      {chainFeeFailed ? "not available" : "checking…"}
+                    </span>
+                  )}
+                </>
+              ) : null}
             </div>
             {pending.prelocked === true && escrow?.id === pending.id ? (
               escrow.status === "checking" ? (
@@ -698,7 +877,11 @@ export function OrderBookPanel({
                 </p>
               )
             ) : null}
-            {proof?.id === pending.id ? (
+            {pendingSource === "chain" ? (
+              <p className="text-xs text-success">
+                Posted on the QRL chain by the maker&apos;s own account; checked in this browser.
+              </p>
+            ) : proof?.id === pending.id ? (
               proof.status === "checking" ? (
                 <p className="text-xs text-muted-foreground">
                   Checking the maker&apos;s signature…
@@ -716,17 +899,24 @@ export function OrderBookPanel({
               )
             ) : null}
             <p className="text-xs text-muted-foreground">
-              {pending.makerAuth !== undefined
-                ? "Confirming asks your QRL wallet to sign a short request. The maker picks one request and signs a match before you lock anything. No funds move during either signature."
-                : pending.prelocked === true
-                  ? "Confirming reserves this order. The maker then names you as the receiver. It counts toward your daily limit whether or not you complete it."
-                  : "Confirming reserves this order and the maker starts locking. It counts toward your daily limit whether or not you complete it."}
+              {takeOnChain
+                ? `${pendingSource === "chain" && !bookDownWithChain ? "The order book does not list this order" : "The order book is not answering"}, so confirming sends your fill request on the QRL chain. The maker may answer it or may not. The network fee is paid either way. No swap funds move at this step.`
+                : pending.makerAuth !== undefined
+                  ? "Confirming asks your QRL wallet to sign a short request. The maker picks one request and signs a match before you lock anything. No funds move during either signature."
+                  : pending.prelocked === true
+                    ? "Confirming reserves this order. The maker then names you as the receiver. It counts toward your daily limit whether or not you complete it."
+                    : "Confirming reserves this order and the maker starts locking. It counts toward your daily limit whether or not you complete it."}
             </p>
             {pending.makerAuth !== undefined && signingScheme === null ? (
               <p className="text-xs text-amber-400">
                 Connect MyQRLWallet Extension or the MyQRLWallet web wallet for orders with a maker
                 signature.
               </p>
+            ) : null}
+            {chainIssue !== null ? (
+              <p className="text-xs text-amber-400">{chainIssue}</p>
+            ) : chainFeeFailed && !chainFeeShort ? (
+              <p className="text-xs text-amber-400">{CHAIN_FEE_FAILED}</p>
             ) : null}
             {pendingMissingPayGas ? (
               <p data-testid="take-zero-pay-warning" className="text-xs text-amber-400">
@@ -735,6 +925,10 @@ export function OrderBookPanel({
                   : asset.address === null
                     ? `You hold 0 ${ETH_LEG.display} on ${ETH_LEG.name}. Taking an ask needs ${ETH_LEG.display} to lock your side.`
                     : `You hold 0 ${ETH_LEG.display} on ${ETH_LEG.name}. Taking an ask needs a little ${ETH_LEG.display} for the fee.`}
+              </p>
+            ) : chainFeeShort ? (
+              <p data-testid="take-chain-fee-warning" className="text-xs text-amber-400">
+                {CHAIN_FEE_SHORT}
               </p>
             ) : pendingZeroReceiveGas ? (
               <p
@@ -757,11 +951,20 @@ export function OrderBookPanel({
                     escrow.issue !== null) ||
                   (proof?.id === pending.id &&
                     (proof.status === "checking" || proof.status === "invalid")) ||
-                  (pending.makerAuth !== undefined && signingScheme === null)
+                  (pending.makerAuth !== undefined && signingScheme === null) ||
+                  (takeOnChain &&
+                    (pendingChainOrder === undefined ||
+                      chainIssue !== null ||
+                      chainFeeReady === null ||
+                      chainFeeShort))
                 }
                 onClick={confirmTake}
               >
-                {pending.makerAuth !== undefined ? "Sign request" : "Confirm take"}
+                {takeOnChain
+                  ? "Send request on QRL chain"
+                  : pending.makerAuth !== undefined
+                    ? "Sign request"
+                    : "Confirm take"}
               </Button>
               {onPrefill ? (
                 <Button
@@ -798,6 +1001,12 @@ export function OrderBookPanel({
           </div>
         ) : null}
 
+        {bookDownWithChain ? (
+          <p className="px-2 pb-2 text-xs text-muted-foreground">
+            The order book is not answering, so these orders are read from the QRL chain.
+          </p>
+        ) : null}
+
         <div className="grid grid-cols-3 gap-2 px-2 pb-1.5 text-right text-[11px] text-muted-foreground">
           {ethUsd !== null ? (
             <button
@@ -823,7 +1032,7 @@ export function OrderBookPanel({
           <p className="px-2 py-3 text-sm text-muted-foreground">
             Checking configured order book mirrors…
           </p>
-        ) : mirrorSummary.available === 0 ? (
+        ) : mirrorSummary.available === 0 && !bookDownWithChain ? (
           <div className="space-y-1 px-2 py-3 text-sm">
             <p className="text-destructive">Order discovery unavailable.</p>
             <p className="text-muted-foreground">

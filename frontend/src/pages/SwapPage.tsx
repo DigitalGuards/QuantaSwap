@@ -9,6 +9,7 @@ import { PostOrderCard, type OrderDraft } from "@/components/PostOrderCard";
 import { MyOrderCard } from "@/components/MyOrderCard";
 import { OrderBookPanel } from "@/components/OrderBookPanel";
 import { AwaitHashlock } from "@/components/AwaitHashlock";
+import { ChainAwaitFill } from "@/components/ChainAwaitFill";
 import { markFreshSwap } from "@/lib/freshSwaps";
 import { SpotPriceStrip } from "@/components/SpotPriceStrip";
 import { useSpotPrices } from "@/hooks/useSpotPrices";
@@ -67,7 +68,21 @@ export function SwapPage({ eth, qrl, swap, setSwap }: Props) {
 
         {swap ? (
           <div className="space-y-4">
-            {swap.role === "taker" ? (
+            {swap.role === "taker" && swap.chainTake !== undefined ? (
+              <ChainAwaitFill
+                swap={swap}
+                onReady={(updated) => {
+                  setNotice(null);
+                  markFreshSwap(updated.hashlock);
+                  setSwap(updated);
+                  if (updated.hashlock) void navigate(`/swap/${updated.hashlock}`);
+                }}
+                onAbort={(reason) => {
+                  setNotice(reason);
+                  setSwap(null);
+                }}
+              />
+            ) : swap.role === "taker" ? (
               <AwaitHashlock
                 swap={swap}
                 onReady={(updated) => {
@@ -133,6 +148,7 @@ export function SwapPage({ eth, qrl, swap, setSwap }: Props) {
                 qrlAccount={qrl.account}
                 qrlRequest={qrl.request}
                 qrlWalletRdns={qrl.rdns}
+                qrlTransport={qrl.kind}
                 ownOrderId={myOrder?.id ?? null}
                 takeDisabled={Boolean(myOrder) || cardBusy}
                 onTaken={(taken) => {

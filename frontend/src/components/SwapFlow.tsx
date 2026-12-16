@@ -48,6 +48,7 @@ import {
 } from "@/lib/activeSwap";
 import { getLockSent, getOrder, type OrderView } from "@/lib/orderbook";
 import { verifyTakerFill } from "@/components/signedOrderFlow";
+import { chainFillIssue } from "@/lib/chainTake";
 import {
   CLAIM_CUTOFF_ISSUE,
   claimCutoffBlocked,
@@ -388,7 +389,9 @@ export function SwapFlow({
 
   // Poll the order-book view so a maker sees a taker's walk-away (released)
   // before committing funds. Best-effort: chain state remains authoritative.
-  const orderId = swap.orderId;
+  // A take sent on the QRL chain stays on the chain path: the book is never
+  // asked about it, even when it answers again.
+  const orderId = swap.chainTake === undefined ? swap.orderId : null;
   useEffect(() => {
     if (!orderId) return undefined;
     let stop = false;
@@ -635,6 +638,10 @@ export function SwapFlow({
         signedFillIssue = err instanceof Error ? err.message : "The match could not be verified.";
       }
     }
+  } else if (swap.role === "taker" && swap.chainTake !== undefined) {
+    // A fill read from the QRL chain: the same deadline gate, checked
+    // against the copy this browser accepted.
+    signedFillIssue = chainFillIssue(swap, nowS);
   }
   const requireBoundTerms = () => {
     if (!termsBound) {
@@ -648,7 +655,7 @@ export function SwapFlow({
     runAction(`lock-${leg}`, async (onSent) => {
       requireBoundTerms();
       if (
-        swap.intent !== undefined &&
+        (swap.intent !== undefined || swap.chainTake !== undefined) &&
         ((swap.role === "taker" && leg === rLeg) || (swap.role === "maker" && leg === iLeg))
       ) {
         if (signedFillIssue !== null) throw new Error(signedFillIssue);
