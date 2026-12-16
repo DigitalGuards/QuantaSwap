@@ -429,22 +429,27 @@ export function createMakerEngine(deps: EngineDeps): MakerEngine {
     );
   }
 
+  /** The maker's signed cancellation of this order, issued now. */
+  function cancellationOf(protocol: ManagedProtocolV1): SignedCancelV1 {
+    return protocolSigner.signCancelV1(
+      {
+        orderDigest: protocol.orderDigest,
+        reasonCode: CANCEL_REASON_OPERATOR,
+      },
+      {
+        orderNonce: protocol.orderAuth.nonce,
+        expiresAt: protocol.orderAuth.expiresAt,
+        issuedAt: nowS(),
+      },
+    );
+  }
+
   function signCancellation(
     managed: ManagedOrder,
     protocol: ManagedProtocolV1,
   ): SignedCancelV1 {
     if (protocol.cancelProof === undefined) {
-      protocol.cancelProof = protocolSigner.signCancelV1(
-        {
-          orderDigest: protocol.orderDigest,
-          reasonCode: CANCEL_REASON_OPERATOR,
-        },
-        {
-          orderNonce: protocol.orderAuth.nonce,
-          expiresAt: protocol.orderAuth.expiresAt,
-          issuedAt: nowS(),
-        },
-      );
+      protocol.cancelProof = cancellationOf(protocol);
       // A cancellation signature is a terminal maker decision. Persist the
       // exact proof before publishing it so every retry is byte-for-byte the
       // same after a timeout, disconnect, or process crash.
@@ -465,6 +470,42 @@ export function createMakerEngine(deps: EngineDeps): MakerEngine {
     log(
       `order ${short(managed.id)} withdrawn without the book (${reason}); the book gets the signed cancellation once it answers`,
     );
+  }
+
+  /**
+   * Once a request posted on chain is selected and its fill signed, the
+   * order's book listing is withdrawn with a signed cancellation, so a taker
+   * proposing there stops waiting on it. Best effort and never awaited: the
+   * fill goes out on chain whatever the book does. The cancellation stays out
+   * of the order's state, which holds the fill, so the registry record is
+   * never cancelled for it.
+   */
+  function withdrawBookListing(
+    managed: ManagedOrder,
+    protocol: ManagedProtocolV1,
+  ): void {
+    const id = managed.id;
+    const token = privateMakerToken(managed);
+    void (async () => {
+      try {
+        await book.cancelSigned(
+          id,
+          cancellationOf(protocol),
+          { order: protocol.order, auth: protocol.orderAuth },
+          token,
+        );
+        log(
+          `order ${short(id)} withdrawn from the book; its fill answers a request posted on chain`,
+        );
+      } catch (err) {
+        // A listing the book does not hold needs no withdrawal.
+        if (err instanceof OrderGoneError) return;
+        log(
+          `order ${short(id)} listing not withdrawn from the book:`,
+          err instanceof Error ? err.message : err,
+        );
+      }
+    })();
   }
 
   /**
@@ -552,6 +593,7 @@ export function createMakerEngine(deps: EngineDeps): MakerEngine {
     log(
       `order ${short(managed.id)} signed the fill of a request posted on chain; the registry sends it`,
     );
+    withdrawBookListing(managed, protocol);
   }
 
   /** A fill that answers a request posted on chain runs from the chain
@@ -1176,10 +1218,24 @@ export function createMakerEngine(deps: EngineDeps): MakerEngine {
         selected = undefined;
       }
       if (selected === undefined) {
-        const candidates = await book.intents(
-          managed.id,
-          privateMakerToken(managed),
-        );
+        let candidates: SelectedFillIntentV1[] = [];
+        try {
+          candidates = await book.intents(
+            managed.id,
+            privateMakerToken(managed),
+          );
+        } catch (err) {
+          // Registry on: a book that lists the quote but cannot serve its
+          // proposals holds up no request posted on chain. The quote goes on
+          // as one with no valid proposal. Otherwise the error stands.
+          if (
+            !(err instanceof OrderBookUnavailableError) ||
+            quote === undefined
+          ) {
+            throw err;
+          }
+          bookUnavailable = true;
+        }
         const selectedNow = earliestValidFillIntent(
           candidates,
           protocol.orderDigest,
@@ -2132,6 +2188,9 @@ export function createMakerEngine(deps: EngineDeps): MakerEngine {
       } catch {
         // A poisoned state file is already forcing process shutdown.
       }
+      // Registry on: a book that does not answer degrades the status, even
+      // in a tick whose quotes all went on without it.
+      health.markBookUnavailable(bookUnavailable);
       health.markTickCompleted(orderCount, errorCount);
       control.running = false;
     }

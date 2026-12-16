@@ -147,8 +147,11 @@ export interface RegistryClear {
 export interface RegistryJournalRecord {
   orderId: string;
   expiresAt: number;
-  /** The maker signed a fill for this order: it is never cancelled. */
+  /** The maker signed a fill for this order: it is never cancelled, unless
+   *  that fill answered a request posted on chain and can no longer land. */
   sawFill: boolean;
+  /** The fill answers a request posted on chain (MM_REGISTRY_INTENTS). */
+  chainIntent?: boolean;
   post: RegistryOp;
   cancel?: RegistryOp;
   fill?: RegistryOp;
@@ -220,6 +223,12 @@ const onChain = (op: RegistryOp): boolean =>
 /** The action was broadcast at least once, so it may be on chain. */
 const everSent = (op: RegistryOp): boolean =>
   op.hashes.length > 0 || onChain(op);
+/** A fill answering a request posted on chain that can no longer land. The
+ *  maker drops such an order without a lock, so its record is withdrawn on
+ *  chain like any other withdrawn order's. */
+const chainFillFailed = (record: RegistryJournalRecord): boolean =>
+  record.chainIntent === true &&
+  (record.fill?.state === "failed" || record.fill?.state === "skipped");
 const short = (id: string): string => id.slice(2, 10);
 /** When an action is too late: at its deadline while it waits to be sent,
  *  and an inclusion allowance later once it is broadcast at a nonce. */
@@ -361,18 +370,20 @@ function parseOp(raw: unknown): RegistryOp | null {
 
 function parseRecord(raw: unknown): RegistryJournalRecord | null {
   if (!isRecord(raw)) return null;
-  const { orderId, expiresAt, sawFill } = raw;
+  const { orderId, expiresAt, sawFill, chainIntent } = raw;
   if (
     typeof orderId !== "string" ||
     !BYTES32_RE.test(orderId) ||
     !safeInt(expiresAt) ||
-    typeof sawFill !== "boolean"
+    typeof sawFill !== "boolean" ||
+    (chainIntent !== undefined && typeof chainIntent !== "boolean")
   ) {
     return null;
   }
   const post = parseOp(raw.post);
   if (post?.kind !== "post") return null;
   const record: RegistryJournalRecord = { orderId, expiresAt, sawFill, post };
+  if (chainIntent === true) record.chainIntent = true;
   for (const key of ["cancel", "fill"] as const) {
     if (raw[key] === undefined) continue;
     const op = parseOp(raw[key]);
@@ -656,7 +667,8 @@ export class RegistryPublisher {
         this.planFill(record, managed, now);
         continue;
       }
-      if (record.sawFill || record.cancel !== undefined) continue;
+      if (record.cancel !== undefined) continue;
+      if (record.sawFill && !chainFillFailed(record)) continue;
       const withdrawn =
         managed === undefined || managed.protocol?.cancelProof !== undefined;
       if (!withdrawn) continue;
@@ -726,6 +738,9 @@ export class RegistryPublisher {
       this.finish(record.post, "skipped", "taken");
     }
     if (!isOpen(record.post) && !everSent(record.post)) return;
+    if (managed.protocol?.registryIntent !== undefined) {
+      record.chainIntent = true;
+    }
     let args;
     try {
       args = registryFillArgs(managed);
@@ -794,7 +809,9 @@ export class RegistryPublisher {
     const current = this.opts
       .orders()
       .find((order) => `0x${order.id.toLowerCase()}` === record.orderId);
-    const taken = record.sawFill || current?.protocol?.fillProof !== undefined;
+    const taken =
+      (record.sawFill && !chainFillFailed(record)) ||
+      current?.protocol?.fillProof !== undefined;
     if (op.kind === "cancel" && taken) return "taken";
     if (op.kind !== "post") return undefined;
     if (taken) return "taken";

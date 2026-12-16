@@ -204,6 +204,17 @@ function quotes(r: Rig): ManagedOrder[] {
     );
 }
 
+/** Let detached book calls finish. */
+function flush(): Promise<void> {
+  return new Promise((resolve) => setImmediate(resolve));
+}
+
+function registryTxs(r: Rig, id: string, kind: string): number {
+  return [...r.chain.mined, ...r.chain.pool.values()].filter(
+    (tx) => tx.kind === kind && tx.data.slice(10, 74) === id,
+  ).length;
+}
+
 function order(r: Rig, id: string): ManagedOrder | undefined {
   return r.h.state.all().find((o) => o.id === id);
 }
@@ -481,6 +492,115 @@ void describe("requests posted on the OrderRegistry", () => {
     assert.equal(r.h.makerSenders.eth.sent.length, ethSends, "no lock");
   });
 
+  void it("cancels on chain the record of an order whose fill could not be sent", async () => {
+    const r = await rig();
+    const target = await posted(r);
+    request(r, target);
+    r.chain.mine();
+    await r.reader.poll();
+    await r.h.engine.tick();
+    assert.ok(order(r, target.id)?.protocol?.fillProof !== undefined);
+    // The node refuses every send until the fill's deadline has passed.
+    r.chain.refuseSends = 1_000;
+    for (let i = 0; i < 20; i += 1) {
+      if (r.publisher.fillState(target.id) === "failed") break;
+      r.h.advance(15);
+      await r.publisher.pump();
+    }
+    assert.equal(r.publisher.fillState(target.id), "failed");
+    assert.equal(fillTxs(r, target.id), 0);
+    r.chain.refuseSends = 0;
+    r.h.advance(5);
+    await r.h.engine.tick();
+    assert.equal(order(r, target.id), undefined, "dropped without a lock");
+    const record = r.chain.statuses.get(`0x${target.id}`);
+    assert.ok(record !== undefined);
+    assert.ok(record.expiresAt - BigInt(r.h.now) > 180n, "life left to cancel");
+
+    // The record is withdrawn on chain once, through the lane, so takers
+    // stop posting requests the maker would ignore.
+    await r.publisher.pump();
+    r.chain.mine();
+    await r.publisher.pump();
+    assert.equal(
+      r.chain.statuses.get(`0x${target.id}`)?.status,
+      RegistryStatus.Cancelled,
+    );
+    assert.throws(() => request(r, target), /refuses this intent/);
+    r.restart();
+    for (let i = 0; i < 3; i += 1) {
+      r.h.advance(15);
+      r.chain.mine();
+      await r.publisher.pump();
+    }
+    assert.equal(registryTxs(r, target.id, "cancel"), 1);
+    assert.equal(fillTxs(r, target.id), 0);
+  });
+
+  void it("withdraws the book listing once it answers a request posted on chain, without waiting on the book", async () => {
+    const r = await rig();
+    const target = await posted(r);
+    assert.equal(r.h.book.orders.get(target.id)?.status, "open");
+    // The book hangs on this order's signed cancellation.
+    let release = (): void => undefined;
+    r.h.book.cancelGates.set(
+      target.id,
+      new Promise<void>((resolve) => {
+        release = resolve;
+      }),
+    );
+    const posted1 = request(r, target);
+    r.chain.mine();
+    await r.reader.poll();
+    await r.h.engine.tick();
+    await r.publisher.pump();
+    assert.equal(fillTxs(r, target.id), 1, "the fill did not wait");
+    assert.equal(r.h.book.orders.get(target.id)?.status, "open");
+    release();
+    await flush();
+    assert.equal(r.h.book.orders.get(target.id)?.status, "cancelled");
+    assert.ok(
+      r.h.logs.some((line) => line.includes("withdrawn from the book")),
+    );
+
+    // The cancellation stays off the order's state and off the chain: the
+    // fill lands, and the lock follows.
+    const answered = order(r, target.id);
+    assert.equal(answered?.protocol?.cancelProof, undefined);
+    r.chain.mine();
+    await r.publisher.pump();
+    r.h.advance(5);
+    await r.h.engine.tick();
+    const locked = order(r, target.id);
+    assert.ok(locked !== undefined);
+    assert.notEqual(locked.lockSentAt, null);
+    takerAccepts(r, locked, posted1.log);
+    for (let i = 0; i < 3; i += 1) {
+      r.h.advance(15);
+      r.chain.mine();
+      await r.publisher.pump();
+    }
+    assert.equal(registryTxs(r, target.id, "cancel"), 0);
+  });
+
+  void it("answers a request posted on chain while the book cannot list the quote's proposals", async () => {
+    const r = await rig();
+    const target = await posted(r);
+    r.h.book.failIntents = true;
+    const posted1 = request(r, target);
+    r.chain.mine();
+    await r.reader.poll();
+    await r.h.engine.tick();
+    const selected = order(r, target.id);
+    assert.equal(
+      selected?.protocol?.registryIntent?.intentDigest,
+      posted1.intentId,
+    );
+    assert.ok(selected.protocol.fillProof !== undefined);
+    await r.publisher.pump();
+    assert.equal(fillTxs(r, target.id), 1);
+  });
+
   void it("serves a proposal on the book first, and then leaves the chain's requests alone", async () => {
     const r = await rig();
     const target = await posted(r);
@@ -565,11 +685,14 @@ void describe("the request reader", () => {
 void describe("the registry side with the book down", () => {
   void it("keeps posting, cancelling and reposting registry orders while the book does not answer", async () => {
     const r = await rig();
+    r.h.health.markRuntimeVerified();
     await r.h.engine.tick();
     await r.publisher.pump();
     await settle(r);
+    assert.equal(r.h.health.snapshot().bookUnavailable, false);
     r.h.book.unavailable = true;
     const bookCalls = (): number => r.h.book.calls.length;
+    const statuses = new Set<string>();
     const openOnChain = (): string[] =>
       [...r.chain.statuses.entries()]
         .filter(
@@ -599,6 +722,9 @@ void describe("the registry side with the book down", () => {
       const ticked = bookCalls();
       await r.h.engine.tick();
       readsPerTick.push(bookCalls() - ticked);
+      const health = r.h.health.snapshot();
+      assert.equal(health.bookUnavailable, true);
+      statuses.add(health.status);
       await r.publisher.pump();
       if (i % 4 === 3) {
         r.chain.mine();
@@ -636,6 +762,9 @@ void describe("the registry side with the book down", () => {
     assert.ok(
       r.h.logs.some((line) => line.includes("withdrawn without the book")),
     );
+    // Degraded at every tick of the outage, the reprice tick included,
+    // whose quotes all went on without the book and counted no error.
+    assert.deepEqual([...statuses], ["degraded"]);
 
     // The book answers again: it lists the live quotes, and the quotes
     // withdrawn while it was down leave at their signed expiry.
@@ -651,6 +780,9 @@ void describe("the registry side with the book down", () => {
       assert.equal(r.h.book.orders.get(o.id)?.status, "open", o.id);
     }
     assert.equal(r.h.state.all().length, 4, "withdrawn quotes are gone");
+    const recovered = r.h.health.snapshot();
+    assert.equal(recovered.bookUnavailable, false);
+    assert.equal(recovered.status, "ok");
   });
 
   void it("keeps one quote per rung while the book refuses new listings", async () => {

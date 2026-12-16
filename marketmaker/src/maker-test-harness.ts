@@ -160,6 +160,12 @@ export class FakeMakerBook extends OrderBookClient {
   /** Fail the publication of a signed cancellation as an unreachable book
    *  does, leaving every other route working. */
   failCancel = false;
+  /** Hold the signed cancellation of these orders until the promise
+   *  settles, as a book that hangs on that route. */
+  readonly cancelGates = new Map<string, Promise<void>>();
+  /** Fail the list of an order's proposals as an unreachable book does,
+   *  leaving every other route working. */
+  failIntents = false;
   /** Refuse a signed cancellation once the order's signed life is over, with
    *  the real book's 400. */
   refuseExpiredCancel = false;
@@ -298,6 +304,10 @@ export class FakeMakerBook extends OrderBookClient {
   ): Promise<Record<string, unknown>> {
     // Yield once, as a real transport does, then answer from memory.
     await Promise.resolve();
+    const held = /^\/orders\/([0-9a-f]{64})\/cancel\/signed$/.exec(path);
+    const gate =
+      held === null ? undefined : this.cancelGates.get(held[1] ?? "");
+    if (gate !== undefined) await gate;
     return this.route(method, path, body, headers, options);
   }
 
@@ -362,6 +372,9 @@ export class FakeMakerBook extends OrderBookClient {
       return { order: this.view(this.find(id, headers, false)) };
     }
     if (method === "GET" && action === "intents") {
+      if (this.failIntents) {
+        throw new OrderBookUnavailableError("order book is down");
+      }
       const row = this.find(id, headers, true);
       return { intents: row.intents };
     }

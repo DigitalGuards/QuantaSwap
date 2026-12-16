@@ -355,7 +355,9 @@ docker compose logs --tail=100 marketmaker
 ```
 
 The endpoint returns `503` while starting or degraded and `200` after chain-id
-verification and a clean completed tick. Docker marks the container unhealthy
+verification and a clean completed tick. With registry posting on, it is also
+degraded while the order book does not answer (`bookUnavailable: true`); the
+tick error counts keep their meaning. Docker marks the container unhealthy
 after repeated failed checks, but Compose does not restart it merely for being
 unhealthy. Inspect the logs and recovery state before intervening.
 
@@ -706,7 +708,8 @@ orders it posted:
   than now. A request that fails is logged once and ignored.
 - **One fill per order.** The earliest valid request by block and log index
   wins and the rest are ignored. While the book answers, a valid proposal on
-  the book goes first. The kit answers only while the order has more than
+  the book goes first; a book that cannot list the proposals holds up no
+  request. The kit answers only while the order has more than
   135 seconds of life left (two slots and a tick).
 - **Answer.** The FillV2 is built exactly as for a book proposal: a fresh
   secret, the same timeouts, a response window of 300 seconds capped at the
@@ -714,13 +717,16 @@ orders it posted:
   before anything is sent. The publisher then sends
   `fill(orderId, intentId, taker, hashlock, fillData)` through the registry
   lane, with its nonce lane, gas cap, fee limits and recovery. The book is
-  not told: the taker reads the fill from the chain.
+  not told of the fill: the taker reads it from the chain.
 - **Lock.** The kit locks its HTLC leg to that taker once its `fill`
   transaction is mined with success, without waiting for confirmations, and
   the swap settles as one taken on the book.
 - **A fill that fails.** A `fill` that reverts (the record is already final,
   or expired) or cannot be sent before its deadline is not sent again. The
-  kit drops the order without a lock, and the order expires on chain.
+  kit drops the order without a lock. While more than 3 minutes of its life
+  are left, the publisher cancels its record on chain through the registry
+  lane, so takers stop posting requests for it; otherwise the record expires
+  on chain.
 - **Restarts.** The selection, the fill and the lock are on disk before they
   are acted on, and the publisher's journal holds the `fill` transaction, so a
   restart neither fills nor locks twice.
@@ -748,8 +754,11 @@ reorg can undo it after the kit locked. Either way the exposure is the
 maker's own lock, which refunds at its timeout (t1); the taker locks only
 after its own confirmation-depth check of the fill.
 
-The book row. The book does not see a fill answered on chain. The order's
-row stays open there until it expires, unless the book closes it from the
+The book row. Once the kit selects a request, it withdraws the order's book
+listing with a signed cancellation, best effort and without waiting for the
+book: the fill goes out either way, and the cancellation stays out of the
+order's state and off the chain. A row this does not reach (the book was
+down) stays open until the order expires, unless the book closes it from the
 registry (`ORDERBOOK_REGISTRY_WITHDRAW_SIGNED_ORDERS`, once the fill has its
 confirmations). A proposal sent to the book for it meanwhile gets no answer.
 
@@ -779,6 +788,9 @@ signs no new quotes during that backoff, as before.
   book that hangs costs one timeout a tick. The other quotes skip their read
   and count as book errors in `/health`, as before. Swaps taken on the book
   that are still in progress read it each tick, as before.
+- `/health` reports `bookUnavailable: true` and the status `degraded` for as
+  long as the book does not answer, also in a tick whose quotes all went on
+  without it.
 
 With posting off, the kit behaves as before: quotes wait for the book and
 leave at their signed expiry.

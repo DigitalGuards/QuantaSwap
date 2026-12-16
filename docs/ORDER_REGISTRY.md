@@ -278,18 +278,20 @@ intent), and locks only after its own confirmation depth.
   lifetime, issued no later than now).
 - **One fill per order.** The earliest valid request by block and log index
   wins; the rest are ignored. A valid proposal on the book goes first while
-  the book answers. The kit answers only while the order has more than 135
+  the book answers; a book that cannot list the proposals holds up no
+  request. The kit answers only while the order has more than 135
   seconds of life left.
 - **Answer.** The FillV2 is built as for a book proposal (response window 300
   seconds, capped at the order's expiry) and sent with `fill` through the
   registry lane. Before sending, the kit checks it against the request, as
-  the taker will. The book is not told. The kit locks its HTLC leg to that
-  taker once the `fill` transaction is mined with success.
+  the taker will. The book is not told of the fill. The kit locks its HTLC
+  leg to that taker once the `fill` transaction is mined with success.
 - **Failure and restarts.** A `fill` that reverts (`AlreadyFinal`, `Expired`)
   or misses its deadline is not sent again; the order is dropped without a
-  lock. The selection, the fill and the lock are saved before they are acted
-  on, and the publisher's journal holds the transaction, so a restart neither
-  fills nor locks twice.
+  lock, and the publisher cancels its record on chain while more than 3
+  minutes of its life are left. The selection, the fill and the lock are
+  saved before they are acted on, and the publisher's journal holds the
+  transaction, so a restart neither fills nor locks twice.
 
 Timing (blocks are 60 seconds). The kit sends `fill` about 5 to 10 seconds
 after its node has the request's block, and within about 30 seconds when the
@@ -312,10 +314,12 @@ Either way the exposure is the maker's own lock, which refunds at its
 timeout (t1). The taker is protected by its own confirmation-depth check of
 the fill before it locks.
 
-The book never sees a fill answered on chain: the order's book row stays
-open until it expires, unless the book's cross-effect above closes it once
-the fill has its confirmations. A proposal sent to the book for it in the
-meantime goes unanswered.
+Once the kit selects a request, it withdraws the order's book listing with a
+signed cancellation, best effort and without waiting for the book; the fill
+goes out either way, and the record on chain is never cancelled for it. A
+book row this does not reach stays open until it expires, unless the book's
+cross-effect above closes it once the fill has its confirmations. A proposal
+sent to the book for it in the meantime goes unanswered.
 
 ### With the book down
 
@@ -330,8 +334,9 @@ until the book answers again. It then gets the live quotes (after its
 admission backoff) and the signed cancellations of the quotes it listed. The
 same holds while the book defers new listings after a failed create, an HTTP
 429 rate or capacity limit included: new quotes go on chain alone until the
-admission backoff ends (15 seconds, doubling to 5 minutes). With posting off,
-nothing changes: quotes wait for the book.
+admission backoff ends (15 seconds, doubling to 5 minutes). The kit's
+`/health` is degraded with `bookUnavailable: true` while the book does not
+answer. With posting off, nothing changes: quotes wait for the book.
 
 ## Changes since the chain 3151910 instance
 
