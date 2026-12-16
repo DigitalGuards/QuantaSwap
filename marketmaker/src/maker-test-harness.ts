@@ -21,7 +21,11 @@ import {
   type LegRpc,
 } from "./htlc.js";
 import { MakerHealth } from "./health.js";
-import { createMakerEngine, type MakerEngine } from "./maker-engine.js";
+import {
+  createMakerEngine,
+  type EngineRegistry,
+  type MakerEngine,
+} from "./maker-engine.js";
 import {
   OrderBookClient,
   OrderBookConflictError,
@@ -527,6 +531,8 @@ export interface MakerHarnessOptions {
   /** Start of the harness clock; the wall clock for a run against a real
    *  order book, which judges time by its own. */
   startS?: number;
+  /** The OrderRegistry hooks the engine gets when the publisher is on. */
+  engineRegistry?: EngineRegistry;
 }
 
 const KEEP_ENV = [
@@ -540,6 +546,7 @@ const KEEP_ENV = [
   "MM_REGISTRY_ADDRESS",
   "MM_REGISTRY_POST",
   "MM_REGISTRY_FILL",
+  "MM_REGISTRY_INTENTS",
   "MM_REGISTRY_MAX_GAS_PER_HOUR",
   "MM_REGISTRY_CONFIRMATIONS",
 ];
@@ -753,6 +760,9 @@ export async function makerHarness(
       requestStep: async () => {
         await requestMaker?.step();
       },
+      ...(options.engineRegistry === undefined
+        ? {}
+        : { registry: options.engineRegistry }),
     });
     if (cfg.requestMode !== null) {
       requestMaker = new RequestMaker({

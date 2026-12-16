@@ -33,6 +33,7 @@ import {
   encodeRegistryPost,
   isRegistryPublishable,
   registryFillArgs,
+  registryIntentOf,
   registryPostArgs,
   RegistryStatus,
 } from "./registry-calls.js";
@@ -100,6 +101,10 @@ const HOUR_S = 3600;
 const DEFAULT_PUMP_MS = 5_000;
 
 export type RegistryOpKind = "post" | "cancel" | "fill";
+/** Where an order's registry fill stands, as the engine reads it: none
+ *  planned yet, on its way, on chain (mined with success, or seen there), or
+ *  never going to land. */
+export type RegistryFillState = "none" | "pending" | "on-chain" | "failed";
 export type RegistryOpState =
   "queued" | "sent" | "mined" | "observed" | "confirmed" | "failed" | "skipped";
 
@@ -744,11 +749,14 @@ export class RegistryPublisher {
     }
     try {
       const order = registryPostArgs(managed).order;
+      // A fill that answers a request posted on chain is also checked
+      // against that request, as its taker reads it.
       checkOwnFill(
         this.opts.chain.account,
         order,
         args,
         now + 2 * REGISTRY_SLOT_S,
+        registryIntentOf(this.opts.chain.account, managed),
       );
       fill.data = encodeRegistryFill(args);
     } catch (error) {
@@ -1500,6 +1508,30 @@ export class RegistryPublisher {
           ? null
           : new Date(this.lastError.at * 1000).toISOString(),
     };
+  }
+
+  /** Where the fill of this order stands. The engine locks after a fill
+   *  that answers a request posted on chain only once it is on chain, and
+   *  drops the order without a lock when it failed. */
+  fillState(orderId: string): RegistryFillState {
+    const fill = this.records.get(`0x${orderId.toLowerCase()}`)?.fill;
+    if (fill === undefined) return "none";
+    if (onChain(fill)) return "on-chain";
+    if (fill.state === "failed" || fill.state === "skipped") return "failed";
+    return "pending";
+  }
+
+  /** Whether this publisher can still record a fill of the order: fills are
+   *  on, its post went out, and neither a cancel nor a fill is planned. */
+  canRecordFill(orderId: string): boolean {
+    const record = this.records.get(`0x${orderId.toLowerCase()}`);
+    return (
+      this.opts.cfg.fill &&
+      record !== undefined &&
+      record.cancel === undefined &&
+      record.fill === undefined &&
+      everSent(record.post)
+    );
   }
 
   /** The journal records, for tests and the operator's own checks. */

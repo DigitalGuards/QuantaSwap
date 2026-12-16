@@ -9,6 +9,7 @@ import { SwapStatus, sameAddr, type LegState } from "./htlc.js";
 import type {
   CanonicalOrderV1Body,
   FillIntentV1Body,
+  FillIntentWindowV1,
   MakerOrderAuthV1,
   SignedCancelV1,
   SignedFillV1,
@@ -38,6 +39,24 @@ export interface SelectedFillIntentV1 {
   receivedAt: number;
 }
 
+/** A fill request a taker posted on the OrderRegistry (`IntentPosted`): the
+ *  unsigned canonical FillIntentV2, authenticated by the taker's own
+ *  `intent` transaction. Retained with the locally generated secret before
+ *  a FillV2 is signed, exactly like a selected book intent. */
+export interface RegistryIntentV1 {
+  /** SHA-256 of the canonical FillIntentV2 bytes: the event's intentId. */
+  intentDigest: string;
+  intent: FillIntentV1Body;
+  terms: FillIntentWindowV1;
+  /** Where the log sits on chain: requests are first come by block and log
+   *  index. */
+  block: number;
+  logIndex: number;
+  txHash: string;
+  /** When this maker read it. */
+  receivedAt: number;
+}
+
 /** Portable protocol state is optional so deployment-bound unsigned
  *  records from earlier releases remain recoverable through their legacy
  *  endpoints. Every present proof is persisted exactly for safe retries. */
@@ -51,6 +70,10 @@ export interface ManagedProtocolV1 {
   /** Sticky authenticated release observation. */
   releaseObserved: boolean;
   selectedIntent?: SelectedFillIntentV1;
+  /** The request posted on the OrderRegistry that this order's fill
+   *  answers; it excludes selectedIntent. Such an order never consults the
+   *  book again: the taker reads the fill from the chain. */
+  registryIntent?: RegistryIntentV1;
   fillProof?: SignedFillV1;
   cancelProof?: SignedCancelV1;
 }
@@ -74,9 +97,7 @@ export function earliestValidFillIntent(
 ): SelectedFillIntentV1 | null {
   const valid = intents.filter(
     (candidate) =>
-      candidate.intent.orderDigest === orderDigest &&
-      candidate.auth.issuedAt <= now &&
-      candidate.auth.expiresAt > now &&
+      intentIsLive(candidate.intent, candidate.auth, orderDigest, now) &&
       verify(candidate),
   );
   valid.sort(
@@ -86,6 +107,38 @@ export function earliestValidFillIntent(
       a.intentDigest.localeCompare(b.intentDigest),
   );
   return valid[0] ?? null;
+}
+
+/** The same selection for requests posted on the OrderRegistry. The chain
+ *  orders them: the earliest valid one by block and log index wins, and the
+ *  rest are ignored. */
+export function earliestValidRegistryIntent(
+  intents: readonly RegistryIntentV1[],
+  orderDigest: string,
+  now: number,
+  verify: (intent: RegistryIntentV1) => boolean,
+): RegistryIntentV1 | null {
+  const valid = intents.filter(
+    (candidate) =>
+      intentIsLive(candidate.intent, candidate.terms, orderDigest, now) &&
+      verify(candidate),
+  );
+  valid.sort((a, b) => a.block - b.block || a.logIndex - b.logIndex);
+  return valid[0] ?? null;
+}
+
+/** A proposal may be selected while its own window is open. */
+function intentIsLive(
+  intent: FillIntentV1Body,
+  window: Pick<FillIntentWindowV1, "issuedAt" | "expiresAt">,
+  orderDigest: string,
+  now: number,
+): boolean {
+  return (
+    intent.orderDigest === orderDigest &&
+    window.issuedAt <= now &&
+    window.expiresAt > now
+  );
 }
 
 /** What a made-to-size order carries besides the signed order: the pieces

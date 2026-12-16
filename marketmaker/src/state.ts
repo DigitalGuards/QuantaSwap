@@ -37,6 +37,7 @@ import type {
   ManagedOrder,
   ManagedProtocolV1,
   ManagedRequestV1,
+  RegistryIntentV1,
   SelectedFillIntentV1,
 } from "./policy.js";
 import {
@@ -55,8 +56,10 @@ import {
   isRestricted,
   verifyFillIntentV1,
   verifyOfficialV1Proof,
+  verifyRegistryFillIntentV1,
   type CanonicalOrderV1Body,
   type FillIntentV1Body,
+  type FillIntentWindowV1,
   type MakerOrderAuthV1,
   type ProtocolAuthV1,
   type SignedCancelV1,
@@ -1334,12 +1337,100 @@ function parseSelectedIntent(
   };
 }
 
+const TX_HASH_RE = /^0x[0-9a-f]{128}$/;
+
+function parseIntentWindow(raw: unknown, field: string): FillIntentWindowV1 {
+  const terms = proofObject(raw, field);
+  exactProofKeys(terms, ["issuedAt", "expiresAt", "nonce"], field);
+  const { issuedAt: rawIssuedAt, expiresAt: rawExpiresAt, nonce } = terms;
+  const issuedAt = proofInteger(rawIssuedAt, `${field}.issuedAt`);
+  const expiresAt = proofInteger(rawExpiresAt, `${field}.expiresAt`);
+  if (expiresAt <= issuedAt || expiresAt - issuedAt > 120) {
+    throw new Error(`${field} lifetime is malformed`);
+  }
+  return {
+    issuedAt,
+    expiresAt,
+    nonce: proofString(nonce, BYTES32_RE, `${field}.nonce`),
+  };
+}
+
+/** A request read from the OrderRegistry and selected for this order. It is
+ *  re-checked on every load with the rules applied when it was selected. */
+function parseRegistryIntent(
+  raw: unknown,
+  field: string,
+  orderDigest: string,
+  orderAuth: MakerOrderAuthV1,
+): RegistryIntentV1 {
+  const selected = proofObject(raw, field);
+  exactProofKeys(
+    selected,
+    [
+      "intentDigest",
+      "intent",
+      "terms",
+      "block",
+      "logIndex",
+      "txHash",
+      "receivedAt",
+    ],
+    field,
+  );
+  const {
+    intent: rawIntent,
+    terms: rawTerms,
+    intentDigest: rawDigest,
+    block,
+    logIndex,
+    txHash,
+    receivedAt,
+  } = selected;
+  const intent = parseIntentBody(rawIntent, `${field}.intent`);
+  const terms = parseIntentWindow(rawTerms, `${field}.terms`);
+  const intentDigest = proofString(
+    rawDigest,
+    BYTES32_RE,
+    `${field}.intentDigest`,
+  );
+  if (intent.orderDigest !== orderDigest)
+    throw new Error(`${field} references another order`);
+  if (computeFillIntentDigest(intent, terms) !== intentDigest) {
+    throw new Error(`${field} digest is malformed`);
+  }
+  if (
+    !verifyRegistryFillIntentV1(intent, terms, orderDigest, {
+      now: terms.issuedAt,
+      orderIssuedAt: orderAuth.issuedAt,
+      orderExpiresAt: orderAuth.expiresAt,
+    })
+  ) {
+    throw new Error(`${field} is malformed`);
+  }
+  return {
+    intentDigest,
+    intent,
+    terms,
+    block: proofInteger(block, `${field}.block`),
+    logIndex: proofInteger(logIndex, `${field}.logIndex`),
+    txHash: proofString(txHash, TX_HASH_RE, `${field}.txHash`),
+    receivedAt: proofInteger(receivedAt, `${field}.receivedAt`),
+  };
+}
+
+/** The proposal a fill answers, from the book or from the OrderRegistry. */
+interface AnsweredIntent {
+  intentDigest: string;
+  intent: FillIntentV1Body;
+  window: { issuedAt: number; expiresAt: number };
+}
+
 function parseFillProof(
   raw: unknown,
   field: string,
   order: CanonicalOrderV1Body,
   orderAuth: MakerOrderAuthV1,
-  selected: SelectedFillIntentV1,
+  selected: AnsweredIntent,
   makerQrlAccount: string,
 ): SignedFillV1 {
   const wrapper = proofObject(raw, field);
@@ -1423,8 +1514,8 @@ function parseFillProof(
     auth.scheme !== orderAuth.scheme ||
     auth.publicKey !== orderAuth.publicKey ||
     auth.descriptor !== orderAuth.descriptor ||
-    auth.issuedAt < selected.auth.issuedAt ||
-    auth.issuedAt >= selected.auth.expiresAt ||
+    auth.issuedAt < selected.window.issuedAt ||
+    auth.issuedAt >= selected.window.expiresAt ||
     auth.expiresAt > orderAuth.expiresAt ||
     auth.expiresAt - auth.issuedAt < 60 ||
     auth.expiresAt - auth.issuedAt > 900 ||
@@ -1574,6 +1665,7 @@ function parseProtocol(
     "fillAcknowledged",
     "releaseObserved",
     "selectedIntent",
+    "registryIntent",
     "fillProof",
     "cancelProof",
   ]);
@@ -1688,10 +1780,42 @@ function parseProtocol(
   ) {
     throw new Error(`${field}.selectedIntent is not from an allowed taker`);
   }
+  const { registryIntent: rawRegistryIntent } = protocol;
+  const registryIntent =
+    rawRegistryIntent === undefined || rawRegistryIntent === null
+      ? undefined
+      : parseRegistryIntent(
+          rawRegistryIntent,
+          `${field}.registryIntent`,
+          orderDigest,
+          orderAuth,
+        );
+  if (
+    registryIntent !== undefined &&
+    (selectedIntent !== undefined || request !== undefined)
+  ) {
+    throw new Error(
+      `${field}.registryIntent conflicts with a book selection or a request order`,
+    );
+  }
+  const answered: AnsweredIntent | undefined =
+    selectedIntent !== undefined
+      ? {
+          intentDigest: selectedIntent.intentDigest,
+          intent: selectedIntent.intent,
+          window: selectedIntent.auth,
+        }
+      : registryIntent !== undefined
+        ? {
+            intentDigest: registryIntent.intentDigest,
+            intent: registryIntent.intent,
+            window: registryIntent.terms,
+          }
+        : undefined;
   const fillProof =
     protocol["fillProof"] === undefined || protocol["fillProof"] === null
       ? undefined
-      : selectedIntent === undefined
+      : answered === undefined
         ? (() => {
             throw new Error(`${field}.fillProof has no selected intent`);
           })()
@@ -1700,7 +1824,7 @@ function parseProtocol(
             `${field}.fillProof`,
             orderBody,
             orderAuth,
-            selectedIntent,
+            answered,
             orderBody.makerQrlAccount,
           );
   const cancelProof =
@@ -1722,14 +1846,14 @@ function parseProtocol(
   if (releaseObserved && (!fillAcknowledged || fillProof === undefined)) {
     throw new Error(`${field}.releaseObserved has no acknowledged fill proof`);
   }
-  if (selectedIntent !== undefined) {
+  if (answered !== undefined) {
     if (
       order.preimage === null ||
       order.hashlock === null ||
       order.initiatorTimeout === null ||
       order.responderTimeout === null ||
-      order.takerEthAccount !== selectedIntent.intent.takerEthAccount ||
-      order.takerQrlAccount !== selectedIntent.intent.takerQrlAccount
+      order.takerEthAccount !== answered.intent.takerEthAccount ||
+      order.takerQrlAccount !== answered.intent.takerQrlAccount
     ) {
       throw new Error(`${field} selected intent projection is malformed`);
     }
@@ -1752,7 +1876,7 @@ function parseProtocol(
   ) {
     throw new Error(`${field} fill projection is malformed`);
   }
-  if (cancelProof !== undefined && selectedIntent !== undefined) {
+  if (cancelProof !== undefined && answered !== undefined) {
     throw new Error(`${field} cancellation follows an intent selection`);
   }
   return {
@@ -1763,6 +1887,7 @@ function parseProtocol(
     fillAcknowledged,
     releaseObserved,
     ...(selectedIntent === undefined ? {} : { selectedIntent }),
+    ...(registryIntent === undefined ? {} : { registryIntent }),
     ...(fillProof === undefined ? {} : { fillProof }),
     ...(cancelProof === undefined ? {} : { cancelProof }),
   };
