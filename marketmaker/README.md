@@ -757,7 +757,12 @@ confirmations). A proposal sent to the book for it meanwhile gets no answer.
 
 With posting on, the registry side of the ladder goes on by itself while the
 order book does not answer. This holds for every maker with
-`MM_REGISTRY_POST=true`, with `MM_REGISTRY_INTENTS` on or off.
+`MM_REGISTRY_POST=true`, with `MM_REGISTRY_INTENTS` on or off. It also holds
+while the book defers new listings: after a create fails with a transport
+error, an HTTP 5xx or an HTTP 429 (rate or capacity limit), the admission
+backoff (15 seconds, doubling to 5 minutes) holds new listings, and new
+quotes are posted on chain alone until it ends. Without posting, the ladder
+signs no new quotes during that backoff, as before.
 
 - What continues: quotes are signed on schedule and posted on chain. A
   reprice or a drain withdraws a quote with a signed cancellation, and the

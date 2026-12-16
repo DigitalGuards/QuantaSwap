@@ -327,8 +327,11 @@ minutes are left, and a refresh near expiry posts the replacement. Requests
 posted on chain are answered when `MM_REGISTRY_INTENTS` is on, and swaps
 already under way settle. Book listings, heartbeats and book proposals stop
 until the book answers again. It then gets the live quotes (after its
-admission backoff) and the signed cancellations of the quotes it listed. With
-posting off, nothing changes: quotes wait for the book.
+admission backoff) and the signed cancellations of the quotes it listed. The
+same holds while the book defers new listings after a failed create, an HTTP
+429 rate or capacity limit included: new quotes go on chain alone until the
+admission backoff ends (15 seconds, doubling to 5 minutes). With posting off,
+nothing changes: quotes wait for the book.
 
 ## Changes since the chain 3151910 instance
 
