@@ -34,6 +34,7 @@ import {
 import {
   BASE_FEE,
   BATCH_GAS,
+  SELECTORS,
   FakeRegistryChain,
   GAS,
   TIP,
@@ -1229,6 +1230,80 @@ void describe("registry batches", () => {
       [],
     );
     assert.equal(r.h.health.snapshot().registry.lastError, "reverted");
+  });
+
+  void it("takes back a batch the endpoint refuses and sends its orders one by one from the same nonce", async () => {
+    const r = await rig({ batchMax: 32 });
+    await r.h.engine.tick();
+    const orders = r.h.state.all();
+    assert.equal(orders.length, 2);
+    r.chain.refuseSends = 1;
+    await r.publisher.pump();
+    assert.equal(r.chain.pool.size, 0);
+    assert.equal(r.publisher.batchSnapshot().length, 0);
+    for (const order of orders) {
+      const post = stateOf(r, order.id).post;
+      assert.equal(post.state, "queued");
+      assert.equal(post.attempts, 1);
+      assert.equal(post.batch, undefined);
+      assert.equal(post.viaBatch, undefined);
+      assert.deepEqual(post.hashes, []);
+    }
+    assert.ok(
+      r.logs.some((l) =>
+        l.includes("post batch of 2 orders not sent: insufficient funds"),
+      ),
+    );
+    // After the backoff each order goes out alone, and the first takes the
+    // nonce the refused batch had: the lane skipped none.
+    r.h.advance(15);
+    await r.publisher.pump();
+    const pending = [...r.chain.pool.values()].sort((a, b) =>
+      a.nonce < b.nonce ? -1 : 1,
+    );
+    assert.deepEqual(r.chain.kinds(pending), ["post", "post"]);
+    assert.deepEqual(
+      pending.map((tx) => tx.nonce),
+      [0n, 1n],
+    );
+    assert.equal(r.publisher.batchSnapshot().length, 0);
+  });
+
+  void it("sends the orders one by one in the same pass when the batch estimate fails", async () => {
+    const r = await rig({ batchMax: 32 });
+    await r.h.engine.tick();
+    r.chain.interrupt = "estimateGas";
+    await r.publisher.pump();
+    assert.deepEqual(r.chain.kinds(r.chain.pool.values()), ["post", "post"]);
+    assert.equal(r.publisher.batchSnapshot().length, 0);
+    assert.ok(
+      r.logs.some((l) =>
+        l.includes(
+          "post batch of 2 orders not sent (temporary estimateGas failure); its orders go out one by one (1 so far)",
+        ),
+      ),
+    );
+  });
+
+  void it("leaves the orders to the single path when one is withdrawn while the batch is prepared", async () => {
+    const r = await rig({ batchMax: 32 });
+    await r.h.engine.tick();
+    const [a, b] = r.h.state.all();
+    assert.ok(a !== undefined && b !== undefined);
+    const estimate = r.chain.estimateGas.bind(r.chain);
+    r.chain.estimateGas = (data: string) => {
+      if (SELECTORS[data.slice(0, 10)] === "postMany") r.h.state.delete(b.id);
+      return estimate(data);
+    };
+    await r.publisher.pump();
+    assert.equal(r.publisher.batchSnapshot().length, 0);
+    assert.deepEqual(r.chain.kinds(r.chain.pool.values()), ["post"]);
+    const postA = stateOf(r, a.id).post;
+    assert.equal(postA.state, "sent");
+    assert.equal(postA.nonce, "0");
+    assert.equal(postA.viaBatch, undefined);
+    assert.equal(stateOf(r, b.id).post.state, "skipped");
+    assert.equal(stateOf(r, b.id).post.reason, "withdrawn");
   });
 
   void it("sends the orders of a batch whose nonce another transaction took one by one", async () => {

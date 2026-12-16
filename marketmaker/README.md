@@ -592,7 +592,7 @@ is logged, counted and retried with backoff while the maker keeps working.
 | `MM_REGISTRY_MAX_GAS_PER_HOUR` | `20000000` | Spend guard: posts wait while the last hour's registry gas would pass it. Minimum 250000. |
 | `MM_REGISTRY_CONFIRMATIONS` | `3` | Blocks above the inclusion block (1 to 64, subject to the lifetime limit). |
 | `MM_REGISTRY_BATCH_MAX` | `1` | Orders per `postMany` or `cancelMany` transaction (1 to 32). `1` sends one transaction per action. |
-| `MM_REGISTRY_BATCH_MAX_BYTES` | `16384` | Calldata bytes per batch (4096 to 120000). The default fits an RPC route with a 50 KB request limit. |
+| `MM_REGISTRY_BATCH_MAX_BYTES` | `16384` | Calldata bytes per batch (4096 to 120000). The default keeps each request under 50 KB. Through the public wallet RPC route or a node of your own, 100000 fits. |
 
 The maker refuses to start when the settings disagree: a switch without an
 address, an address with both switches off, fills without posts, requests
@@ -629,7 +629,11 @@ one action (fee raises, replacement of a stuck nonce). When it reverts, is
 dropped or is replaced, each order's record on chain decides: an action
 already there counts as done, the rest go out one by one and never in a
 batch again. A batch over the spend guard's room shrinks to what fits; one
-the endpoint refuses goes out as single actions.
+the endpoint refuses (a node error, or a 4xx answer of the RPC route such as
+a request over its size limit) goes out as single actions. To go back to a
+kit without batches, first set `MM_REGISTRY_BATCH_MAX=1` and wait until the
+registry part of `/health` shows nothing pending: an older kit does not
+follow a batch from the journal.
 
 - `post(orderId, expiresAt, order)` for each public ladder order with enough
   life remaining. `order` is the unsigned canonical OrderV2
