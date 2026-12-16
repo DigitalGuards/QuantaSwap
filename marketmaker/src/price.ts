@@ -340,9 +340,11 @@ const FEED_SYMBOLS: readonly AssetSymbol[] = ASSET_SYMBOLS.filter(
 );
 
 export class PriceFeed {
+  /** `atS` is the upstream time the mid's age runs from; `fetchedAtS` is
+   *  when this maker last fetched it (its own clock). */
   private readonly mids = new Map<
     AssetSymbol,
-    { milli: bigint; atS: number }
+    { milli: bigint; atS: number; fetchedAtS: number }
   >();
   private readonly lastAttemptAtS = new Map<string, number>();
   private lastFetchAtS = 0;
@@ -368,13 +370,16 @@ export class PriceFeed {
   async maybeRefresh(nowS: number): Promise<void> {
     if (this.opts.staticMilli !== null) return;
     if (nowS - this.lastFetchAtS < this.opts.refreshS) return;
-    await this.refresh(nowS);
+    this.lastFetchAtS = nowS;
+    await this.fetchRound(nowS, false);
   }
 
-  /** Refresh now, whatever the refresh interval, when `asset`'s mid is
-   *  missing or older than `maxAgeS`: the maker is about to answer a taker
-   *  at that mid. Each source keeps its own minimum interval, and at most
-   *  one such refresh runs every ON_DEMAND_REFRESH_GAP_S. */
+  /** Fetch now, whatever the refresh interval, when this maker last fetched
+   *  `asset`'s mid more than `maxAgeS` ago (or never): it is about to answer
+   *  a taker at that mid. The regular refresh keeps its own schedule, a
+   *  source with a minimum interval between attempts (a call budget) is
+   *  left to it, and at most one such fetch runs every
+   *  ON_DEMAND_REFRESH_GAP_S. */
   async refreshIfOlder(
     nowS: number,
     asset: AssetSymbol,
@@ -382,17 +387,23 @@ export class PriceFeed {
   ): Promise<void> {
     if (this.opts.staticMilli !== null) return;
     const cached = this.mids.get(asset);
-    if (cached !== undefined && nowS - cached.atS <= maxAgeS) return;
+    if (cached !== undefined && nowS - cached.fetchedAtS <= maxAgeS) return;
     if (nowS - this.lastOnDemandAtS < ON_DEMAND_REFRESH_GAP_S) return;
     this.lastOnDemandAtS = nowS;
-    await this.refresh(nowS);
+    await this.fetchRound(nowS, true);
+  }
+
+  /** When this maker last fetched a usable mid for `asset`, on its own
+   *  clock; null before the first one, and for a pinned mid. */
+  fetchedAtS(asset: AssetSymbol): number | null {
+    if (this.opts.staticMilli !== null) return null;
+    return this.mids.get(asset)?.fetchedAtS ?? null;
   }
 
   /** One fetch round; errors keep the caches. Each feed-backed asset updates
    *  independently, so one unusable quote never blanks the others, and
    *  whatever a source left unpriced goes to the next one. */
-  private async refresh(nowS: number): Promise<void> {
-    this.lastFetchAtS = nowS;
+  private async fetchRound(nowS: number, onDemand: boolean): Promise<void> {
     const pending = new Set(FEED_SYMBOLS);
     const errors: string[] = [];
     const perSourceMs = Math.max(
@@ -401,6 +412,10 @@ export class PriceFeed {
     );
     for (const source of this.opts.sources) {
       if (pending.size === 0) break;
+      if (onDemand && source.minIntervalS > 0) {
+        errors.push(`${source.name}: regular refresh only`);
+        continue;
+      }
       const lastAttemptS = this.lastAttemptAtS.get(source.name);
       if (
         lastAttemptS !== undefined &&
@@ -473,7 +488,7 @@ export class PriceFeed {
           `${symbol} mid moved ${prev.milli} -> ${milli} milli-QRL/${symbol}`,
         );
       }
-      this.mids.set(symbol, { milli, atS });
+      this.mids.set(symbol, { milli, atS, fetchedAtS: nowS });
       priced.push(symbol);
     }
     for (const symbol of priced) pending.delete(symbol);

@@ -1,10 +1,10 @@
 // The maker's last look at the price before it answers a taker on a ladder
 // order. The reprice check of a tick reads the cached mid, which is fetched
 // every MM_PRICE_REFRESH_S (300 s by default), so a market move can sit
-// unseen for minutes. Before a proposal is selected, the pair's mid must be
-// at most MM_FILL_PRICE_MAX_AGE_S (30 s) old: an older one is fetched again,
-// a moved one withdraws the order, and without a fresh one the proposal
-// waits for a later tick.
+// unseen for minutes. Before a proposal is selected, the maker must have
+// fetched the pair's mid at most MM_FILL_PRICE_MAX_AGE_S (30 s) ago: an
+// older fetch is repeated, a moved mid withdraws the order, and without a
+// fresh fetch the proposal waits for a later tick.
 
 import { strict as assert } from "node:assert";
 import { describe, it } from "node:test";
@@ -16,11 +16,15 @@ import {
 } from "./maker-test-harness.js";
 
 /** A ladder maker on a live USD feed refreshed every 300 s, its first rungs
- *  posted at ETH 2000 USD (QRL 1 USD): a mid of 2,000,000 milli-QRL. */
-async function ladder(): Promise<{ h: MakerHarness; market: UsdFeedControl }> {
+ *  posted at ETH 2000 USD (QRL 1 USD): a mid of 2,000,000 milli-QRL. The
+ *  source reports each price `trailS` seconds older than the fetch. */
+async function ladder(
+  trailS = 0,
+): Promise<{ h: MakerHarness; market: UsdFeedControl }> {
   const market: UsdFeedControl = { ethUsd: 2_000, down: false, fetches: 0 };
   const h = await makerHarness({
     usdFeed: true,
+    usdFeedAgeS: trailS,
     usdFeedControl: market,
     usdFeedRefreshS: 300,
   });
@@ -120,6 +124,25 @@ void describe("last look at the price before a fill", () => {
     }
   });
 
+  void it("fills on a fresh fetch from a source whose own timestamps trail by 90 s", async () => {
+    // CoinGecko and CoinPaprika report a price a minute or more old; the
+    // age runs from the maker's fetch, so such a source still answers.
+    const { h, market } = await ladder(90);
+    try {
+      const ask = openAsk(h);
+      h.advance(40);
+      await h.engine.tick();
+      propose(h, ask);
+      h.advance(15);
+      await h.engine.tick();
+
+      assert.equal(market.fetches, 2, "the last look fetched the price");
+      assert.equal(h.book.orders.get(ask)?.status, "locking");
+    } finally {
+      await h.close();
+    }
+  });
+
   void it("leaves the proposal on the book while the feed is down and fills once a fresh price comes", async () => {
     const { h, market } = await ladder();
     try {
@@ -143,7 +166,7 @@ void describe("last look at the price before a fill", () => {
       assert.ok(
         h.logs.some((l) =>
           l.includes(
-            "leaves a proposal for now: no fresh price (price 55s old)",
+            "leaves a proposal for now: no fresh price (last fetched 55s ago)",
           ),
         ),
       );

@@ -925,7 +925,7 @@ void describe("last look at the price before answering a request posted on chain
     assert.ok(
       r.h.logs.some((l) =>
         l.includes(
-          "leaves a request posted on chain for now: no fresh price (price 40s old)",
+          "leaves a request posted on chain for now: no fresh price (last fetched 40s ago)",
         ),
       ),
     );

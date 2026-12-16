@@ -361,26 +361,26 @@ export function createMakerEngine(deps: EngineDeps): MakerEngine {
 
   /** The last look before a ladder order answers a taker. The reprice check
    *  of a tick reads the cached mid, which can be minutes old; here the
-   *  pair's mid must be at most MM_FILL_PRICE_MAX_AGE_S old, and an older
-   *  one is fetched again first. A made-to-size order keeps its own terms. */
+   *  maker must have fetched the pair's mid at most MM_FILL_PRICE_MAX_AGE_S
+   *  ago, and fetches it first when the last fetch is older. The age runs
+   *  from the fetch: a source whose own timestamps trail (CoinGecko,
+   *  CoinPaprika) still answers with the newest price it has. A made-to-size
+   *  order keeps its own terms. */
   async function lastLook(managed: ManagedOrder): Promise<LastLook> {
     if (managed.request !== undefined) return { kind: "go" };
     await feed.refreshIfOlder(nowS(), managed.asset, cfg.fillPriceMaxAgeS);
     const now = nowS();
-    const fresh = feed.currentWithAge(now, managed.asset);
-    if (fresh === null) return { kind: "wait", why: "no price" };
-    if (fresh.atS !== null && now - fresh.atS > cfg.fillPriceMaxAgeS) {
-      return { kind: "wait", why: `price ${now - fresh.atS}s old` };
+    const mid = feed.current(now, managed.asset);
+    if (mid === null) return { kind: "wait", why: "no price" };
+    const fetchedAtS = feed.fetchedAtS(managed.asset);
+    if (fetchedAtS !== null && now - fetchedAtS > cfg.fillPriceMaxAgeS) {
+      return { kind: "wait", why: `last fetched ${now - fetchedAtS}s ago` };
     }
     if (
       managed.quotedMidMilli === null ||
-      needsReprice(
-        BigInt(managed.quotedMidMilli),
-        fresh.milli,
-        cfg.repriceThresholdBps,
-      )
+      needsReprice(BigInt(managed.quotedMidMilli), mid, cfg.repriceThresholdBps)
     ) {
-      return { kind: "reprice", mid: fresh.milli };
+      return { kind: "reprice", mid };
     }
     return { kind: "go" };
   }

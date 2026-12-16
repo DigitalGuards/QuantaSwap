@@ -148,10 +148,11 @@ export interface Config {
   priceFallbackIntervalS: number;
   /** Stop posting when the cached price is older than this. */
   priceMaxAgeS: number;
-  /** Before it answers a taker on a ladder order, the maker needs a price at
-   *  most this old: an older one is fetched again first, and without a fresh
-   *  price the taker waits. A move past the reprice threshold withdraws the
-   *  order instead. */
+  /** Before it answers a taker on a ladder order, the maker must have
+   *  fetched the pair's price at most this many seconds ago: an older fetch
+   *  is repeated first, and without a fresh fetch the taker waits. A move
+   *  past the reprice threshold withdraws the order. The age runs from the
+   *  fetch; priceMaxAgeS bounds the source's own timestamp. */
   fillPriceMaxAgeS: number;
   /** Cancel-and-repost open listings when the mid drifts beyond this. */
   repriceThresholdBps: bigint;

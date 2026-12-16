@@ -684,28 +684,72 @@ void describe("refreshIfOlder", () => {
     assert.equal(source.calls.length, 3);
   });
 
-  void it("restarts the refresh interval", async () => {
+  void it("leaves the regular refresh on its own schedule", async () => {
     const source = scripted("primary", 0, [QUOTES, QUOTES, QUOTES]);
     const feed = feedWith([source]);
     await feed.maybeRefresh(1000);
     await feed.refreshIfOlder(1250, "ETH", 30);
-    await feed.maybeRefresh(1310);
-    assert.equal(source.calls.length, 2, "300 s run from the last fetch");
-    await feed.maybeRefresh(1550);
-    assert.equal(source.calls.length, 3);
+    assert.equal(source.calls.length, 2);
+    await feed.maybeRefresh(1300);
+    assert.equal(source.calls.length, 3, "300 s from the last regular fetch");
   });
 
-  void it("keeps each source's own minimum interval", async () => {
+  void it("leaves a source with a minimum interval to the regular refresh", async () => {
     const primary = scripted("primary", 0, [
       new Error("HTTP 403"),
       new Error("HTTP 403"),
+      new Error("HTTP 403"),
     ]);
-    const fallback = scripted("fallback", 900, [QUOTES]);
+    const fallback = scripted("fallback", 900, [QUOTES, QUOTES]);
     const feed = feedWith([primary, fallback]);
     await feed.maybeRefresh(1000);
-    await feed.refreshIfOlder(1100, "ETH", 30);
+    assert.equal(fallback.calls.length, 1);
+    // The fallback's 900 s have passed, but a refresh on demand never spends
+    // its call budget.
+    await feed.refreshIfOlder(2000, "ETH", 30);
     assert.equal(primary.calls.length, 2);
-    assert.equal(fallback.calls.length, 1, "the fallback waits its 900 s");
+    assert.equal(fallback.calls.length, 1);
+    await feed.maybeRefresh(2000);
+    assert.equal(primary.calls.length, 3);
+    assert.equal(fallback.calls.length, 2);
+  });
+
+  void it("counts the age from its own fetch, so a source whose timestamps trail still answers", async () => {
+    // CoinGecko and CoinPaprika report a price a minute or more old.
+    const trailing = (atS: number): UsdQuotes => ({
+      qrl: { usd: 0.5, atS },
+      assets: { ETH: { usd: 2000, atS }, USDC: { usd: 1, atS } },
+    });
+    const source = scripted("primary", 0, [trailing(910), trailing(941)]);
+    const feed = feedWith([source]);
+    await feed.refreshIfOlder(1000, "ETH", 30);
+    assert.equal(feed.fetchedAtS("ETH"), 1000);
+    assert.deepEqual(feed.currentWithAge(1000, "ETH"), {
+      milli: 4_000_000n,
+      atS: 910,
+    });
+    await feed.refreshIfOlder(1025, "ETH", 30);
+    assert.equal(source.calls.length, 1, "fetched 25 s ago, price 115 s old");
+    await feed.refreshIfOlder(1031, "ETH", 30);
+    assert.equal(source.calls.length, 2);
+    assert.equal(feed.fetchedAtS("ETH"), 1031);
+  });
+
+  void it("knows no fetch time before the first fetch, nor for a pinned mid", async () => {
+    const feed = feedWith([scripted("primary", 0, [QUOTES])]);
+    assert.equal(feed.fetchedAtS("ETH"), null);
+    await feed.maybeRefresh(1000);
+    assert.equal(feed.fetchedAtS("ETH"), 1000);
+    assert.equal(feed.fetchedAtS("tUSDT"), null);
+    const pinned = new PriceFeed({
+      sources: [],
+      refreshS: 300,
+      maxAgeS: 1800,
+      staticMilli: 1_700_000n,
+      timeoutMs: 1000,
+      log: () => undefined,
+    });
+    assert.equal(pinned.fetchedAtS("ETH"), null);
   });
 
   void it("fetches nothing when the mid is pinned", async () => {

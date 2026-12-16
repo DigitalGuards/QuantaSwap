@@ -93,11 +93,12 @@ order's expiry, but a reader can check that cap only when it holds the order
 (from `OrderPosted` or from another source). Without the order, the deadline
 is only the maker's own claim, and a reader shows such a fill as unverified.
 Before it answers a proposal or a request, the maker checks its price
-again: the pair's mid must be at most `MM_FILL_PRICE_MAX_AGE_S` (30 s by
-default) old, so an older one is fetched first, and a mid past the reprice
-threshold withdraws the order. Without a fresh price the maker does not
-answer. A taker therefore cannot fill a resting order at a price older than
-that bound.
+again: it fetches the pair's mid unless it fetched it in the last
+`MM_FILL_PRICE_MAX_AGE_S` (30 s by default), and a mid past the reprice
+threshold withdraws the order. Without such a fetch the maker does not
+answer. The price is as recent as its source: the primary (MEXC) reports a
+time seconds before the fetch, the fallbacks a minute or more, and
+`MM_PRICE_MAX_AGE_S` bounds every source.
 
 ## Reader checks (mandatory)
 
