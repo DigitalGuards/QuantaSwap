@@ -75,7 +75,10 @@ by the node's 128 KB transaction limit and by the body limit of the RPC route
 the maker sends through (a typical OrderV2 takes about 1.9 KB of calldata in
 a batch). The LP kit's encoder refuses a batch over 120,000 bytes of
 calldata, and its boot check reports whether the runtime at
-`MM_REGISTRY_ADDRESS` takes batches at all: the first RC1 instance does not.
+`MM_REGISTRY_ADDRESS` takes batches at all: the first RC1 instance does not,
+the second (16 Dec 2026) does. With `MM_REGISTRY_BATCH_MAX` above 1 the kit
+sends posts and cancels in batches (`marketmaker/README.md`, "Publishing to
+the OrderRegistry").
 
 An intent is a proposal only, and intent ids are not unique: anyone can post
 an intent with any id. The maker accepts by calling `fill`, which names the

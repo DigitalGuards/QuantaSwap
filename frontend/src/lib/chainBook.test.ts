@@ -18,25 +18,39 @@ import { isArray, isRecord } from "@/utils/guards";
 import { isQip55QrlAddress } from "./qip55";
 import { registryEventTopic, sha256Hex } from "./registry-payload";
 import fixture from "../../../server/src/registry-rc1-fixture.json";
+import batchFixture from "../../../server/src/registry-rc1-batch-fixture.json";
 
 const quantity = (value: string): number => Number(BigInt(value));
 
-const fixtureLogs: RegistryLogRecord[] = fixture.logs.map((log) => ({
-  address: log.address,
-  blockNumber: quantity(log.blockNumber),
-  blockHash: log.blockHash.toLowerCase(),
-  logIndex: quantity(log.logIndex),
-  transactionHash: log.transactionHash.toLowerCase(),
-  topics: log.topics.map((topic) => topic.toLowerCase()),
-  data: log.data,
-}));
+interface RecordedLog {
+  address: string;
+  blockNumber: string;
+  blockHash: string;
+  logIndex: string;
+  transactionHash: string;
+  topics: string[];
+  data: string;
+}
+const recordLogs = (logs: RecordedLog[]): RegistryLogRecord[] =>
+  logs.map((log) => ({
+    address: log.address,
+    blockNumber: quantity(log.blockNumber),
+    blockHash: log.blockHash.toLowerCase(),
+    logIndex: quantity(log.logIndex),
+    transactionHash: log.transactionHash.toLowerCase(),
+    topics: log.topics.map((topic) => topic.toLowerCase()),
+    data: log.data,
+  }));
+const recordBlocks = (list: { number: string; hash: string; timestamp: string }[]) =>
+  new Map(
+    list.map((block) => [
+      quantity(block.number),
+      { hash: block.hash.toLowerCase(), timestamp: quantity(block.timestamp) },
+    ]),
+  );
 
-const blocks = new Map(
-  fixture.blocks.map((block) => [
-    quantity(block.number),
-    { hash: block.hash.toLowerCase(), timestamp: quantity(block.timestamp) },
-  ]),
-);
+const fixtureLogs = recordLogs(fixture.logs);
+const blocks = recordBlocks(fixture.blocks);
 const ts = (number: number): number => {
   const block = blocks.get(number);
   if (block === undefined) throw new Error(`no fixture block ${number}`);
@@ -47,10 +61,10 @@ const MAKER =
   "Q6153d37fa4da7193e6219dcbd2bbe62fa12905b1799cdaa753386a8413d6fb6104b40db2ae6d2b832c656d86e84b2dbd82d2896fa1a2f3155aad9e7d10be3298";
 
 describe("the pinned registry", () => {
-  it("is the RC1 OrderRegistry of the recorded smoke run, in QIP-55 form", () => {
-    expect(QRL_ORDER_REGISTRY).toBe(fixture.registry);
+  it("is the RC1 batch OrderRegistry of the recorded smoke run, in QIP-55 form", () => {
+    expect(QRL_ORDER_REGISTRY).toBe(batchFixture.registry);
     expect(isQip55QrlAddress(QRL_ORDER_REGISTRY)).toBe(true);
-    expect(fixture.chainId).toBe(QRL_LEG.chainIdHex);
+    expect(batchFixture.chainId).toBe(QRL_LEG.chainIdHex);
   });
 
   it("reads a window that covers the longest order lifetime at 60 s slots", () => {
@@ -124,6 +138,31 @@ describe("folding the recorded RC1 smoke run", () => {
       ts(3686) + 10,
     );
     expect(folded.orders.map((entry) => entry.blockNumber)).toEqual([3683]);
+  });
+});
+
+describe("folding the recorded RC1 batch smoke run", () => {
+  const batchLogs = recordLogs(batchFixture.logs);
+  const batchBlocks = recordBlocks(batchFixture.blocks);
+  const at = (number: number): number => batchBlocks.get(number)?.timestamp ?? 0;
+
+  it("lists all 20 orders of one postMany, each from its own log", () => {
+    const posted = batchLogs.filter((log) => log.blockNumber === 7415);
+    expect(posted).toHaveLength(20);
+    const folded = foldRegistryLogs(posted, (n) => batchBlocks.get(n)?.timestamp, at(7415) + 10);
+    expect(folded.missing).toEqual([]);
+    expect(folded.orders).toHaveLength(20);
+    expect(new Set(folded.orders.map((entry) => entry.view.id)).size).toBe(20);
+    for (const entry of folded.orders) {
+      expect(entry.blockNumber).toBe(7415);
+      expect(entry.view.orderDigest).toBe(sha256Hex(entry.order.bytes));
+    }
+  });
+
+  it("lists nothing once one cancelMany withdraws all 20", () => {
+    const folded = foldRegistryLogs(batchLogs, (n) => batchBlocks.get(n)?.timestamp, at(7416) + 10);
+    expect(folded.orders).toEqual([]);
+    expect(folded.closed.size).toBe(20);
   });
 });
 
@@ -279,16 +318,21 @@ class FixtureRpc {
       const to = quantity(filter.toBlock);
       expect(to).toBeLessThanOrEqual(this.head);
       expect(to - from).toBeLessThan(5000);
+      // The 14 Dec recording comes from the first RC1 instance. The reader
+      // works the same for any instance, so this node serves those logs as
+      // the pinned registry's.
       return Promise.resolve(
-        fixture.logs.filter((log) => {
-          const number = quantity(log.blockNumber);
-          return (
-            number >= from &&
-            number <= to &&
-            log.topics[0] !== registryEventTopic("IntentPosted") &&
-            log.topics[0] !== registryEventTopic("MakerEndpoint")
-          );
-        }),
+        fixture.logs
+          .filter((log) => {
+            const number = quantity(log.blockNumber);
+            return (
+              number >= from &&
+              number <= to &&
+              log.topics[0] !== registryEventTopic("IntentPosted") &&
+              log.topics[0] !== registryEventTopic("MakerEndpoint")
+            );
+          })
+          .map((log) => ({ ...log, address: QRL_ORDER_REGISTRY })),
       );
     }
     return Promise.reject(new Error(`unexpected ${method}`));

@@ -591,6 +591,8 @@ is logged, counted and retried with backoff while the maker keeps working.
 | `MM_REGISTRY_INTENTS` | `false` | Answer fill requests takers post on chain (`intent`), so a swap can finish while the order book does not answer. Needs `MM_REGISTRY_POST=true` and `MM_REGISTRY_FILL=true`. |
 | `MM_REGISTRY_MAX_GAS_PER_HOUR` | `20000000` | Spend guard: posts wait while the last hour's registry gas would pass it. Minimum 250000. |
 | `MM_REGISTRY_CONFIRMATIONS` | `3` | Blocks above the inclusion block (1 to 64, subject to the lifetime limit). |
+| `MM_REGISTRY_BATCH_MAX` | `1` | Orders per `postMany` or `cancelMany` transaction (1 to 32). `1` sends one transaction per action. |
+| `MM_REGISTRY_BATCH_MAX_BYTES` | `16384` | Calldata bytes per batch (4096 to 120000). The default fits an RPC route with a 50 KB request limit. |
 
 The maker refuses to start when the settings disagree: a switch without an
 address, an address with both switches off, fills without posts, requests
@@ -613,6 +615,21 @@ quote before discovery. Check the current signed order with its maker before
 taking it.
 
 The maker publishes from its own QRL account.
+
+With `MM_REGISTRY_BATCH_MAX` above 1 and a registry that has the batch calls
+(the boot log says "registry batches on"), the posts that go out in the same
+pass share one `postMany(orderIds, expiresAts, orders)` transaction, and the
+cancels one `cancelMany(orderIds)`. A batch pays the 21,000 base gas once and
+takes one place in the account's transaction queue: on RC1 a typical post
+used 88,687 gas alone and 68,763 inside a batch of 20, a cancel 29,050 alone
+and 8,861. Only actions never sent before join a batch, each with more than
+7 minutes left before its deadline, and a cancel only once its post is on
+chain; fills always go alone, ahead of the batches. A batch is followed like
+one action (fee raises, replacement of a stuck nonce). When it reverts, is
+dropped or is replaced, each order's record on chain decides: an action
+already there counts as done, the rest go out one by one and never in a
+batch again. A batch over the spend guard's room shrinks to what fits; one
+the endpoint refuses goes out as single actions.
 
 - `post(orderId, expiresAt, order)` for each public ladder order with enough
   life remaining. `order` is the unsigned canonical OrderV2

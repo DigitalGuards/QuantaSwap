@@ -236,6 +236,70 @@ void describe(
   },
 );
 
+const batchFixtureUrl = new URL(
+  "./registry-rc1-batch-fixture.json",
+  import.meta.url.replace("/dist/", "/src/"),
+);
+
+void describe(
+  "registry index on the recorded RC1 batch smoke run (blocks 7415 and 7416)",
+  { skip: !existsSync(batchFixtureUrl) },
+  () => {
+    const raw: unknown = existsSync(batchFixtureUrl)
+      ? JSON.parse(readFileSync(batchFixtureUrl, "utf8"))
+      : null;
+
+    void it("lists the 20 orders of one postMany, keyed by log index, then withdraws all 20 with one cancelMany", async () => {
+      assert.ok(isRecord(raw) && isRecord(raw.transactions));
+      const postMany = raw.transactions.postMany;
+      const cancelMany = raw.transactions.cancelMany;
+      assert.ok(isRecord(postMany) && isRecord(cancelMany));
+      const rpc = new FixtureRpc(raw, 7418);
+      const clock = { now: rpc.timestamp(7415) + 10 };
+      const index = makeIndex([rpc], clock, {
+        address: rpc.registry,
+        startBlock: 7415,
+      });
+      await index.poll();
+      assert.equal(index.status().lastError, null);
+      const orders = index.listOrders();
+      assert.equal(orders.length, 20);
+      // Newest first: one transaction, its logs in reverse order.
+      assert.deepEqual(
+        orders.map((order) => order.source.logIndex),
+        Array.from({ length: 20 }, (_, i) => 19 - i),
+      );
+      for (const order of orders) {
+        assert.equal(order.source.blockNumber, 7415);
+        assert.equal(order.source.transactionHash, postMany.hash);
+        assert.equal(
+          sha256Hex(Buffer.from(order.payload.slice(2), "hex")),
+          order.orderDigest,
+        );
+      }
+      assert.equal(new Set(orders.map((order) => order.orderId)).size, 20);
+
+      rpc.head = 7419;
+      clock.now = rpc.timestamp(7416) + 10;
+      await index.poll();
+      assert.equal(index.status().lastError, null);
+      assert.deepEqual(index.listOrders(), []);
+      const withdrawals = index.withdrawals();
+      assert.equal(withdrawals.length, 20);
+      for (const withdrawal of withdrawals) {
+        assert.equal(withdrawal.kind, "cancelled");
+        assert.equal(withdrawal.source.blockNumber, 7416);
+        assert.equal(withdrawal.source.transactionHash, cancelMany.hash);
+      }
+      assert.equal(
+        new Set(withdrawals.map((withdrawal) => withdrawal.source.logIndex))
+          .size,
+        20,
+      );
+    });
+  },
+);
+
 // --- in-memory chain -----------------------------------------------------------
 
 void describe("registry index", () => {
