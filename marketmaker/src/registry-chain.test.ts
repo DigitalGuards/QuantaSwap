@@ -456,6 +456,8 @@ void describe("registry RPC client", () => {
           maxGasPerHour: 20_000_000n,
           confirmations: 3,
           minPostLifeS: 480,
+          batchMax: 1,
+          batchMaxBytes: 16_384,
         },
         chain,
         lane,

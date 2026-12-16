@@ -611,6 +611,8 @@ void describe("registry settings", () => {
       maxGasPerHour: 20_000_000n,
       confirmations: 3,
       minPostLifeS: 480,
+      batchMax: 1,
+      batchMaxBytes: 16_384,
     });
     assert.equal(cfg.orderLifetimeS, 600);
     const answering = configWith({
@@ -625,6 +627,8 @@ void describe("registry settings", () => {
       MM_REGISTRY_POST: "true",
       MM_REGISTRY_MAX_GAS_PER_HOUR: "1000000",
       MM_REGISTRY_CONFIRMATIONS: "5",
+      MM_REGISTRY_BATCH_MAX: "32",
+      MM_REGISTRY_BATCH_MAX_BYTES: "100000",
     });
     const registry = tuned.registry;
     assert.ok(registry !== null);
@@ -633,6 +637,8 @@ void describe("registry settings", () => {
     assert.equal(registry.maxGasPerHour, 1_000_000n);
     assert.equal(registry.confirmations, 5);
     assert.equal(registry.minPostLifeS, 600);
+    assert.equal(registry.batchMax, 32);
+    assert.equal(registry.batchMaxBytes, 100_000);
     assert.equal(tuned.orderLifetimeS, 660);
   });
 
@@ -658,7 +664,20 @@ void describe("registry settings", () => {
   });
 
   void it("refuses every misconfiguration", () => {
+    const batch = { MM_REGISTRY_ADDRESS: address, MM_REGISTRY_POST: "true" };
     const cases: [Record<string, string>, RegExp][] = [
+      ...["0", "33", "1.5", "-1", "two"].map(
+        (value): [Record<string, string>, RegExp] => [
+          { ...batch, MM_REGISTRY_BATCH_MAX: value },
+          /MM_REGISTRY_BATCH_MAX must be a whole number from 1 to 32/,
+        ],
+      ),
+      ...["4095", "120001", "16384.5", "1e5"].map(
+        (value): [Record<string, string>, RegExp] => [
+          { ...batch, MM_REGISTRY_BATCH_MAX_BYTES: value },
+          /MM_REGISTRY_BATCH_MAX_BYTES must be a whole number from 4096 to 120000/,
+        ],
+      ),
       [{ MM_REGISTRY_POST: "true" }, /need MM_REGISTRY_ADDRESS/],
       [{ MM_REGISTRY_FILL: "true" }, /need MM_REGISTRY_ADDRESS/],
       [{ MM_REGISTRY_INTENTS: "true" }, /need MM_REGISTRY_ADDRESS/],

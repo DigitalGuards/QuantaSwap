@@ -20,6 +20,10 @@ import {
 } from "./assets.js";
 import { MIN_FALLBACK_INTERVAL_S } from "./price.js";
 import { canonicalQip55QrlAddress, isQip55QrlAddress } from "./qip55.js";
+import {
+  REGISTRY_MAX_BATCH,
+  REGISTRY_MAX_BATCH_BYTES,
+} from "./registry-calls.js";
 import type { StateMode } from "./state.js";
 
 /** Per-asset limits of the request mode, in the asset's base units. */
@@ -79,6 +83,14 @@ export interface RegistryConfig {
   confirmations: number;
   /** Remaining signed lifetime needed before posting a quote. */
   minPostLifeS: number;
+  /** Most posts or cancels sent together in one postMany or cancelMany,
+   *  from 1 (every action its own transaction, the default) to 32. Batches
+   *  go only to a registry runtime that takes them. */
+  batchMax: number;
+  /** Most calldata bytes in one batch. The default fits an RPC route that
+   *  takes 50 KB requests; a maker sending to its own node can raise it up
+   *  to the encoder's ceiling. */
+  batchMaxBytes: number;
 }
 
 /** Ladder policy for one ETH-leg asset. */
@@ -411,6 +423,10 @@ export function registryPostLifeS(
 export const DEFAULT_REGISTRY_MAX_GAS_PER_HOUR = 20_000_000n;
 /** The guard must leave room for at least one post, one fill and a cancel. */
 const MIN_REGISTRY_MAX_GAS_PER_HOUR = 250_000n;
+/** 16,384 calldata bytes (8 typical orders) and the 7,219-byte ML-DSA-87
+ *  signature and key, sent as hex, fit a 50 KB JSON-RPC request. */
+export const DEFAULT_REGISTRY_BATCH_MAX_BYTES = 16_384;
+const MIN_REGISTRY_BATCH_MAX_BYTES = 4_096;
 
 /** OrderRegistry settings. Off unless MM_REGISTRY_ADDRESS is set; a switch
  *  without an address, an address without a switch, a fill switch without
@@ -430,6 +446,11 @@ export function loadRegistryConfig(
     DEFAULT_REGISTRY_MAX_GAS_PER_HOUR.toString(),
   );
   const rawConfirmations = env("MM_REGISTRY_CONFIRMATIONS", "3");
+  const rawBatchMax = env("MM_REGISTRY_BATCH_MAX", "1");
+  const rawBatchMaxBytes = env(
+    "MM_REGISTRY_BATCH_MAX_BYTES",
+    DEFAULT_REGISTRY_BATCH_MAX_BYTES.toString(),
+  );
   if (address === "") {
     if (post || fill || intents) {
       throw new Error(
@@ -483,6 +504,26 @@ export function loadRegistryConfig(
       "MM_REGISTRY_CONFIRMATIONS must be a whole number from 1 to 64",
     );
   }
+  const batchMax = Number(rawBatchMax);
+  if (
+    !/^[0-9]{1,2}$/.test(rawBatchMax) ||
+    batchMax < 1 ||
+    batchMax > REGISTRY_MAX_BATCH
+  ) {
+    throw new Error(
+      `MM_REGISTRY_BATCH_MAX must be a whole number from 1 to ${REGISTRY_MAX_BATCH}`,
+    );
+  }
+  const batchMaxBytes = Number(rawBatchMaxBytes);
+  if (
+    !/^[0-9]{1,6}$/.test(rawBatchMaxBytes) ||
+    batchMaxBytes < MIN_REGISTRY_BATCH_MAX_BYTES ||
+    batchMaxBytes > REGISTRY_MAX_BATCH_BYTES
+  ) {
+    throw new Error(
+      `MM_REGISTRY_BATCH_MAX_BYTES must be a whole number from ${MIN_REGISTRY_BATCH_MAX_BYTES} to ${REGISTRY_MAX_BATCH_BYTES}`,
+    );
+  }
   return {
     address: canonicalQip55QrlAddress(address),
     post,
@@ -491,6 +532,8 @@ export function loadRegistryConfig(
     maxGasPerHour,
     confirmations,
     minPostLifeS: registryPostLifeS(confirmations, leadS, tickS),
+    batchMax,
+    batchMaxBytes,
   };
 }
 

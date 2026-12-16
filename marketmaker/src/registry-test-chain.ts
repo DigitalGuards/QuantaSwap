@@ -30,11 +30,44 @@ export const GAS: Record<string, bigint> = {
   fill: 74_627n,
   clear: 21_000n,
 };
+/** Gas of a batch: the transaction base once, then each entry. */
+export const BATCH_GAS = {
+  base: 24_000n,
+  post: 67_600n,
+  cancel: 8_000n,
+};
 export const SELECTORS: Record<string, string> = {
   [qrvmSelector("post(bytes32,uint64,bytes)")]: "post",
+  [qrvmSelector("postMany(bytes32[],uint64[],bytes[])")]: "postMany",
   [qrvmSelector("cancel(bytes32)")]: "cancel",
+  [qrvmSelector("cancelMany(bytes32[])")]: "cancelMany",
   [qrvmSelector("fill(bytes32,bytes32,address,bytes32,bytes)")]: "fill",
 };
+
+/** The entries of postMany or cancelMany calldata, read as the contract's
+ *  ABI decoder would for well-formed input: ids, and for posts the expiries. */
+export function batchEntries(
+  data: string,
+): { orderId: string; expiresAt?: bigint }[] {
+  const body = data.slice(10);
+  const word = (at: number): string => body.slice(at * 2, at * 2 + 128);
+  const uint = (at: number): number => Number(BigInt(`0x${word(at)}`));
+  const kind = SELECTORS[data.slice(0, 10)];
+  const ids = (at: number): string[] =>
+    Array.from(
+      { length: uint(at) },
+      (_, i) => `0x${word(at + 64 * (i + 1)).slice(0, 64)}`,
+    );
+  if (kind === "cancelMany") {
+    return ids(uint(0)).map((orderId) => ({ orderId }));
+  }
+  const orderIds = ids(uint(0));
+  const expiriesAt = uint(64);
+  return orderIds.map((orderId, i) => ({
+    orderId,
+    expiresAt: BigInt(`0x${word(expiriesAt + 64 * (i + 1))}`),
+  }));
+}
 export const TIP = 2_500_000_000n;
 export const BASE_FEE = 7n;
 
@@ -119,7 +152,7 @@ export class FakeRegistryChain implements RegistryChain {
     if (kind === null) {
       return Promise.reject(new RegistryRevertError("execution reverted"));
     }
-    return Promise.resolve(GAS[kind] ?? 0n);
+    return Promise.resolve(gasOf(kind, data));
   }
 
   statusOf(orderId: string): Promise<{ status: number; expiresAt: bigint }> {
@@ -205,33 +238,73 @@ export class FakeRegistryChain implements RegistryChain {
     return Promise.resolve();
   }
 
-  /** The contract's effect of `data`, or null when it reverts. */
+  /** The contract's effect of `data`, or null when it reverts. A batch
+   *  applies every entry or none. */
   private apply(data: string, dry: boolean): string | null {
     if (data === "0x") return "clear";
     const kind = SELECTORS[data.slice(0, 10)];
+    if (kind === "postMany" || kind === "cancelMany") {
+      const entries = batchEntries(data);
+      if (entries.length === 0 || entries.length > 32) return null;
+      const staged = new Map(this.statuses);
+      for (const entry of entries) {
+        const next = this.step(
+          kind === "postMany" ? "post" : "cancel",
+          entry.orderId,
+          entry.expiresAt ?? 0n,
+          staged,
+        );
+        if (next === null) return null;
+        staged.set(entry.orderId, next);
+      }
+      if (!dry) {
+        for (const entry of entries) {
+          const next = staged.get(entry.orderId);
+          if (next !== undefined) this.statuses.set(entry.orderId, next);
+        }
+      }
+      return kind;
+    }
+    if (kind === undefined) return null;
     const orderId = `0x${data.slice(10, 74)}`;
-    const record = this.statuses.get(orderId) ?? { status: 0, expiresAt: 0n };
+    const next = this.step(
+      kind,
+      orderId,
+      kind === "post" ? BigInt(`0x${data.slice(138, 266)}`) : 0n,
+      this.statuses,
+    );
+    if (next === null) return null;
+    if (!dry) this.statuses.set(orderId, next);
+    return kind;
+  }
+
+  /** One post, cancel or fill against `statuses`: the new record, or null
+   *  when the contract refuses it. */
+  private step(
+    kind: string,
+    orderId: string,
+    expiresAt: bigint,
+    statuses: ReadonlyMap<string, { status: number; expiresAt: bigint }>,
+  ): { status: number; expiresAt: bigint } | null {
+    const record = statuses.get(orderId) ?? { status: 0, expiresAt: 0n };
     const now = BigInt(this.clock());
-    let next: { status: number; expiresAt: bigint };
     if (kind === "post") {
-      const expiresAt = BigInt(`0x${data.slice(138, 266)}`);
       if (record.status !== RegistryStatus.None || expiresAt <= now)
         return null;
-      next = { status: RegistryStatus.Open, expiresAt };
-    } else if (kind === "cancel") {
+      return { status: RegistryStatus.Open, expiresAt };
+    }
+    if (kind === "cancel") {
       if (record.status >= RegistryStatus.Cancelled) return null;
-      next = { ...record, status: RegistryStatus.Cancelled };
-    } else if (kind === "fill") {
+      return { ...record, status: RegistryStatus.Cancelled };
+    }
+    if (kind === "fill") {
       if (record.status >= RegistryStatus.Cancelled) return null;
       if (record.status === RegistryStatus.Open && record.expiresAt <= now) {
         return null;
       }
-      next = { ...record, status: RegistryStatus.Filled };
-    } else {
-      return null;
+      return { ...record, status: RegistryStatus.Filled };
     }
-    if (!dry) this.statuses.set(orderId, next);
-    return kind;
+    return null;
   }
 
   intentLogs(from: number, to: number): Promise<RegistryIntentLog[]> {
@@ -336,7 +409,7 @@ export class FakeRegistryChain implements RegistryChain {
       this.receipts.set(tx.hash, {
         success: kind !== null,
         blockNumber: this.head,
-        gasUsed: GAS[tx.kind] ?? 21_000n,
+        gasUsed: gasOf(tx.kind, tx.data),
         effectiveGasPrice: BASE_FEE + tx.maxPriorityFeePerGas,
       });
       this.mined.push(tx);
@@ -363,4 +436,16 @@ export class FakeRegistryChain implements RegistryChain {
   kinds(txs: Iterable<FakeTx>): string[] {
     return [...txs].map((tx) => tx.kind);
   }
+}
+
+/** Gas a transaction of `kind` uses: a batch pays its base once. */
+export function gasOf(kind: string, data: string): bigint {
+  if (kind === "postMany" || kind === "cancelMany") {
+    const entries = BigInt(batchEntries(data).length);
+    return (
+      BATCH_GAS.base +
+      entries * (kind === "postMany" ? BATCH_GAS.post : BATCH_GAS.cancel)
+    );
+  }
+  return GAS[kind] ?? 21_000n;
 }

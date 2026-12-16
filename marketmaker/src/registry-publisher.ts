@@ -28,14 +28,19 @@ import type { ManagedOrder } from "./policy.js";
 import {
   checkOwnFill,
   checkOwnPost,
+  decodeRegistryPost,
   encodeRegistryCancel,
+  encodeRegistryCancelMany,
   encodeRegistryFill,
   encodeRegistryPost,
+  encodeRegistryPostMany,
   isRegistryPublishable,
+  REGISTRY_MAX_BATCH,
   registryFillArgs,
   registryIntentOf,
   registryPostArgs,
   RegistryStatus,
+  type RegistryPostItem,
 } from "./registry-calls.js";
 import {
   RegistryNonceError,
@@ -51,6 +56,12 @@ import type { QrlNonceLane } from "./registry-lane.js";
 export const MAX_REGISTRY_FEE_WEI = 100_000_000_000n;
 export const MAX_REGISTRY_GAS = 250_000n;
 export const MAX_CLEAR_GAS = 100_000n;
+/** What each order past the first adds to a batch's gas cap: a typical
+ *  post takes about 68,000 gas inside a batch, plus the 20% estimate
+ *  margin. A full batch of 32 can reserve at most about 0.3 Quanta. */
+export const MAX_BATCH_ENTRY_GAS = 90_000n;
+export const batchGasCap = (entries: number): bigint =>
+  MAX_REGISTRY_GAS + BigInt(Math.max(entries - 1, 0)) * MAX_BATCH_ENTRY_GAS;
 function withinBudget(
   gas: bigint,
   tip: bigint,
@@ -91,6 +102,9 @@ export const INCLUSION_ALLOWANCE_S = 2 * REGISTRY_SLOT_S;
  *  retention, so the account's later sends are not held behind it. */
 export const RECEIPT_MISSING_GIVE_UP_S = 10 * REGISTRY_SLOT_S;
 /** Backoff after a failed pump or send: 15 s, doubling, at most 5 minutes. */
+/** A post or cancel joins a batch only with this much time left before its
+ *  deadline, so one nearly late order cannot hold back or revert the rest. */
+export const BATCH_MIN_LIFE_S = INCLUSION_ALLOWANCE_S + REPLACE_AFTER_S;
 const BACKOFF_BASE_S = 15;
 const BACKOFF_MAX_S = 300;
 /** A record stays this long past its order's expiry once nothing is open. */
@@ -135,6 +149,19 @@ export interface RegistryOp {
   /** A zero-value send to the account that replaces this action's stuck
    *  transaction at its nonce, until that nonce is mined. */
   clear?: RegistryClear;
+  /** The batch this action travels in while that batch is pending. The
+   *  batch holds the nonce, hashes and fees; the action holds none. */
+  batch?: string;
+  /** The action went out inside a broadcast batch, so it may be on chain
+   *  through it. It is never batched again. */
+  viaBatch?: true;
+}
+
+/** One postMany or cancelMany transaction: the fields of one action, with
+ *  the orders it carries in calldata order. */
+export interface RegistryBatch extends RegistryOp {
+  id: string;
+  members: string[];
 }
 
 export interface RegistryClear {
@@ -171,6 +198,39 @@ interface Journal {
   account: string;
   records: RegistryJournalRecord[];
   spend: SpendEntry[];
+  /** Pending and final batches; absent in journals of earlier kits. */
+  batches?: RegistryBatch[];
+}
+
+/** A transaction the publisher follows to its end: one action, or one
+ *  batch of them. */
+interface Followed {
+  op: RegistryOp;
+  key: string;
+  label: string;
+  /** The give-up bound of an unexplained used nonce. */
+  retainUntil: number;
+  gasCap: bigint;
+  late(): number;
+  obsolete(): string | undefined;
+  /** Reads what the outcome needs, then returns the change that applies it,
+   *  so a failed read leaves the journal as it was. */
+  settle(outcome: Outcome, now: number): Promise<() => void>;
+}
+type Outcome = "confirmed" | "reverted" | "cleared" | "nonce-used" | "dropped";
+
+interface Entry {
+  record: RegistryJournalRecord;
+  op: RegistryOp;
+}
+interface BatchEntry {
+  entry: Entry;
+  /** A post's arguments, from its own single calldata. */
+  item?: RegistryPostItem;
+}
+interface SendContext {
+  inFlight: number;
+  fees?: { baseFee: bigint; tip: bigint };
 }
 
 export interface RegistryPublisherOptions {
@@ -187,6 +247,9 @@ export interface RegistryPublisherOptions {
   log: (...args: unknown[]) => void;
   onHealth?: (health: RegistryHealth) => void;
   pumpMs?: number;
+  /** The registry runtime takes postMany and cancelMany (the boot check's
+   *  answer). Batches also need cfg.batchMax above 1. */
+  batchRegistry?: boolean;
 }
 
 const OP_STATES: readonly RegistryOpState[] = [
@@ -208,6 +271,7 @@ const PRIORITY: Record<RegistryOpKind, number> = {
   post: 2,
 };
 const BYTES32_RE = /^0x[0-9a-f]{64}$/;
+const BATCH_ID_RE = /^(?:post|cancel)-[0-9]{1,20}-[0-9]{1,15}$/;
 const HASH_RE = /^0x[0-9a-f]{128}$/;
 const UINT_RE = /^[0-9]{1,78}$/;
 
@@ -222,7 +286,7 @@ const onChain = (op: RegistryOp): boolean =>
   op.state === "confirmed";
 /** The action was broadcast at least once, so it may be on chain. */
 const everSent = (op: RegistryOp): boolean =>
-  op.hashes.length > 0 || onChain(op);
+  op.hashes.length > 0 || op.viaBatch === true || onChain(op);
 /** A fill answering a request posted on chain that can no longer land. The
  *  maker drops such an order without a lock, so its record is withdrawn on
  *  chain like any other withdrawn order's. */
@@ -292,7 +356,10 @@ function parseOp(raw: unknown): RegistryOp | null {
     !optionalUint(raw.gasUsed) ||
     (raw.sentAt !== undefined && !safeInt(raw.sentAt)) ||
     (raw.block !== undefined && !safeInt(raw.block)) ||
-    (raw.reason !== undefined && typeof raw.reason !== "string")
+    (raw.reason !== undefined && typeof raw.reason !== "string") ||
+    (raw.batch !== undefined &&
+      (typeof raw.batch !== "string" || !BATCH_ID_RE.test(raw.batch))) ||
+    (raw.viaBatch !== undefined && raw.viaBatch !== true)
   ) {
     return null;
   }
@@ -326,6 +393,8 @@ function parseOp(raw: unknown): RegistryOp | null {
     op.minedHash = raw.minedHash;
   }
   if (typeof raw.reason === "string") op.reason = raw.reason;
+  if (typeof raw.batch === "string") op.batch = raw.batch;
+  if (raw.viaBatch === true) op.viaBatch = true;
   if (raw.clear !== undefined) {
     const clear = raw.clear;
     if (
@@ -362,10 +431,38 @@ function parseOp(raw: unknown): RegistryOp | null {
     op.state = "observed";
   if (isOpen(op) && op.data === undefined && op.clear === undefined)
     return null;
-  if ((op.state === "sent" || op.state === "mined") && op.nonce === undefined) {
+  if (
+    (op.state === "sent" || op.state === "mined") &&
+    op.nonce === undefined &&
+    op.batch === undefined
+  ) {
     return null;
   }
   return op;
+}
+
+function parseBatch(raw: unknown): RegistryBatch | null {
+  if (!isRecord(raw)) return null;
+  const op = parseOp(raw);
+  const { id, members } = raw;
+  if (
+    op === null ||
+    (op.kind !== "post" && op.kind !== "cancel") ||
+    op.batch !== undefined ||
+    op.viaBatch !== undefined ||
+    op.nonce === undefined ||
+    typeof id !== "string" ||
+    !BATCH_ID_RE.test(id) ||
+    !id.startsWith(`${op.kind}-`) ||
+    !isArray(members) ||
+    members.length < 1 ||
+    members.length > REGISTRY_MAX_BATCH ||
+    !members.every((m) => typeof m === "string" && BYTES32_RE.test(m)) ||
+    new Set(members).size !== members.length
+  ) {
+    return null;
+  }
+  return { ...op, id, members: members.map(String) };
 }
 
 function parseRecord(raw: unknown): RegistryJournalRecord | null {
@@ -426,6 +523,7 @@ function message(error: unknown): string {
 
 export class RegistryPublisher {
   private readonly records = new Map<string, RegistryJournalRecord>();
+  private readonly batches = new Map<string, RegistryBatch>();
   private spend: SpendEntry[] = [];
   private dirty = false;
   private running = false;
@@ -504,6 +602,33 @@ export class RegistryPublisher {
       const entry = parseSpend(item);
       if (entry !== null) this.spend.push(entry);
     }
+    for (const item of isArray(parsed.batches) ? parsed.batches : []) {
+      const batch = parseBatch(item);
+      if (batch === null) dropped += 1;
+      else this.batches.set(batch.id, batch);
+    }
+    // An action whose batch is gone or already final goes out on its own.
+    // It may be on chain through that batch; its status decides later.
+    for (const { record, op } of this.ops()) {
+      if (op.batch === undefined) continue;
+      const batch = this.batches.get(op.batch);
+      if (
+        batch !== undefined &&
+        isOpen(batch) &&
+        batch.kind === op.kind &&
+        batch.members.includes(record.orderId)
+      ) {
+        continue;
+      }
+      delete op.batch;
+      op.viaBatch = true;
+      if (op.state === "sent" || op.state === "mined") {
+        op.state = "queued";
+        op.attempts += 1;
+        op.nextAttemptAt = 0;
+      }
+      dropped += 1;
+    }
     if (dropped > 0) {
       this.opts.log(
         `registry journal: ${dropped} unreadable record(s) dropped`,
@@ -523,6 +648,7 @@ export class RegistryPublisher {
       account: this.opts.chain.account,
       records: [...this.records.values()],
       spend: this.spend,
+      batches: [...this.batches.values()],
     };
     const tmp = join(
       directory,
@@ -1403,7 +1529,11 @@ export class RegistryPublisher {
       }
     }
     let reserved = 0n;
-    for (const { op } of this.ops()) {
+    // A batch member reserves nothing itself: its batch holds the gas limit.
+    for (const op of [
+      ...[...this.ops()].map((entry) => entry.op),
+      ...this.batches.values(),
+    ]) {
       if (op.state !== "sent") continue;
       // Only one transaction can win each nonce.
       const original = BigInt(op.gasLimit ?? "0");
@@ -1440,6 +1570,13 @@ export class RegistryPublisher {
     const before = this.spend.length;
     this.spend = this.spend.filter((entry) => entry.at > now - HOUR_S);
     if (this.spend.length !== before) this.dirty = true;
+    // A final batch has handed its outcome to its members.
+    for (const [id, batch] of this.batches) {
+      if (!isOpen(batch) && batch.clear === undefined) {
+        this.batches.delete(id);
+        this.dirty = true;
+      }
+    }
     for (const [orderId, record] of this.records) {
       const open =
         isOpen(record.post) ||
@@ -1490,8 +1627,13 @@ export class RegistryPublisher {
     let oldest: bigint | null = null;
     for (const { op } of this.ops()) {
       if (op.state === "queued") queued += 1;
+      if (op.state === "sent" || op.state === "mined") pending += 1;
+    }
+    for (const op of [
+      ...[...this.ops()].map((entry) => entry.op),
+      ...this.batches.values(),
+    ]) {
       if (op.state === "sent" || op.state === "mined") {
-        pending += 1;
         if (op.clear !== undefined) {
           recovering += 1;
           if (op.reason === "recovery-limit") recoveryLimited += 1;
@@ -1554,5 +1696,10 @@ export class RegistryPublisher {
   /** The journal records, for tests and the operator's own checks. */
   snapshot(): RegistryJournalRecord[] {
     return [...this.records.values()].map((record) => structuredClone(record));
+  }
+
+  /** The batches in the journal, for tests and the operator's own checks. */
+  batchSnapshot(): RegistryBatch[] {
+    return [...this.batches.values()].map((batch) => structuredClone(batch));
   }
 }

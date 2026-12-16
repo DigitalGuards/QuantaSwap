@@ -87,6 +87,8 @@ async function rig(options: { lifetimeS?: number } = {}): Promise<Rig> {
     maxGasPerHour: 20_000_000n,
     confirmations: 3,
     minPostLifeS: registryPostLifeS(3, 90, 15),
+    batchMax: 1,
+    batchMaxBytes: 16_384,
   };
   const build = (): void => {
     live.publisher = new RegistryPublisher({

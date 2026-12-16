@@ -57,6 +57,11 @@ async function rig(
     maxGasPerHour?: bigint;
     confirmations?: number;
     lifetimeS?: number;
+    batchMax?: number;
+    batchMaxBytes?: number;
+    /** The registry runtime takes postMany and cancelMany (default true;
+     *  batches still need batchMax above 1). */
+    batchRegistry?: boolean;
   } = {},
 ): Promise<Rig> {
   // The engine gets the registry hooks the daemon gives it whenever the
@@ -82,6 +87,8 @@ async function rig(
     maxGasPerHour: options.maxGasPerHour ?? 20_000_000n,
     confirmations: options.confirmations ?? 3,
     minPostLifeS: registryPostLifeS(options.confirmations ?? 3, 90, 15),
+    batchMax: options.batchMax ?? 1,
+    batchMaxBytes: options.batchMaxBytes ?? 16_384,
   };
   let writeFailure = false;
   const build = (): RegistryPublisher =>
@@ -824,6 +831,8 @@ void describe("registry failure isolation", () => {
         maxGasPerHour: 20_000_000n,
         confirmations: 3,
         minPostLifeS: 480,
+        batchMax: 1,
+        batchMaxBytes: 16_384,
       },
       chain: r.chain,
       lane: r.lane,
