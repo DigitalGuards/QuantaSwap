@@ -195,6 +195,44 @@ function withinBatchBytes(data: string): string {
   return data;
 }
 
+/** The arguments of a `post` call as encodeRegistryPost builds it. The
+ *  batch sender takes each order's queued single calldata apart with this,
+ *  so a batch carries exactly the bytes the single call would. Anything
+ *  that does not re-encode to the same calldata throws. */
+export function decodeRegistryPost(data: string): RegistryPostItem {
+  const selector = qrvmSelector(SIGNATURES.post);
+  const body = data.slice(selector.length);
+  if (
+    !data.startsWith(selector) ||
+    !/^[0-9a-f]*$/.test(body) ||
+    body.length < 4 * WORD_HEX ||
+    body.length % WORD_HEX !== 0
+  ) {
+    throw new Error("registry post calldata is malformed");
+  }
+  const word = (index: number): string =>
+    body.slice(index * WORD_HEX, (index + 1) * WORD_HEX);
+  const expiresAt = BigInt(`0x${word(1)}`);
+  const length = BigInt(`0x${word(3)}`);
+  if (
+    expiresAt > BigInt(Number.MAX_SAFE_INTEGER) ||
+    length < 1n ||
+    length > BigInt(REGISTRY_MAX_PAYLOAD_BYTES)
+  ) {
+    throw new Error("registry post calldata is malformed");
+  }
+  const start = 4 * WORD_HEX;
+  const item: RegistryPostItem = {
+    orderId: `0x${word(0).slice(0, 64)}`,
+    expiresAt: Number(expiresAt),
+    order: hexToBytes(`0x${body.slice(start, start + Number(length) * 2)}`),
+  };
+  if (encodeRegistryPost(item.orderId, item.expiresAt, item.order) !== data) {
+    throw new Error("registry post calldata is not canonical");
+  }
+  return item;
+}
+
 /** Calldata of `cancelMany(orderIds)`. */
 export function encodeRegistryCancelMany(orderIds: readonly string[]): string {
   const n = batchCount(orderIds.length);
