@@ -30,11 +30,13 @@ export const GAS: Record<string, bigint> = {
   fill: 74_627n,
   clear: 21_000n,
 };
-/** Gas of a batch: the transaction base once, then each entry. */
+/** Gas of a batch: the transaction base once, then each entry. Fitted to
+ *  the RC1 smoke run of the batch registry: postMany of 20 typical orders
+ *  used 1,375,263 gas, cancelMany of 20 used 177,230. */
 export const BATCH_GAS = {
   base: 24_000n,
-  post: 67_600n,
-  cancel: 8_000n,
+  post: 67_560n,
+  cancel: 7_660n,
 };
 export const SELECTORS: Record<string, string> = {
   [qrvmSelector("post(bytes32,uint64,bytes)")]: "post",

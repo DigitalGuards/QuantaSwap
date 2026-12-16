@@ -17,9 +17,10 @@ import {
   type MakerHarness,
 } from "./maker-test-harness.js";
 import { protocolV2Config } from "./protocol-v2-config.js";
-import { RegistryStatus } from "./registry-calls.js";
+import { RegistryStatus, registryPostManyBytes } from "./registry-calls.js";
 import { LOCAL_NONCE_TRUST_MS, QrlNonceLane } from "./registry-lane.js";
 import {
+  BATCH_MIN_LIFE_S,
   INCLUSION_ALLOWANCE_S,
   MAX_CLEAR_GAS,
   MAX_REGISTRY_FEE_WEI,
@@ -32,6 +33,7 @@ import {
 } from "./registry-publisher.js";
 import {
   BASE_FEE,
+  BATCH_GAS,
   FakeRegistryChain,
   GAS,
   TIP,
@@ -112,6 +114,7 @@ async function rig(
       onHealth: (info) => {
         h.health.markRegistry(info);
       },
+      batchRegistry: options.batchRegistry ?? true,
     });
   const make = (): RegistryPublisher => {
     live.publisher = build();
@@ -1089,6 +1092,301 @@ void describe("registry recovery review fixes", () => {
     for (const { post } of r.records()) {
       assert.equal(post.state, "failed");
       assert.equal(post.reason, "nonce-used");
+    }
+  });
+});
+
+/** Post calldata bytes of a journal record, for the batch size limit. */
+function payloadBytes(record: RegistryJournalRecord): number {
+  const data = record.post.data ?? "";
+  return Number(BigInt(`0x${data.slice(10 + 3 * 128, 10 + 4 * 128)}`));
+}
+
+void describe("registry batches", () => {
+  void it("posts fresh orders together in one postMany, follows it to its confirmations, and counts every order", async () => {
+    const r = await rig({ batchMax: 32 });
+    await r.h.engine.tick();
+    const orders = r.h.state.all();
+    assert.equal(orders.length, 2);
+    await r.publisher.pump();
+    assert.deepEqual(r.chain.kinds(r.chain.pool.values()), ["postMany"]);
+    const [batch] = r.publisher.batchSnapshot();
+    assert.ok(batch !== undefined);
+    assert.equal(batch.nonce, "0");
+    assert.deepEqual(
+      [...batch.members].sort(),
+      orders.map((o) => `0x${o.id}`).sort(),
+    );
+    for (const order of orders) {
+      const post = stateOf(r, order.id).post;
+      assert.equal(post.state, "sent");
+      assert.equal(post.batch, batch.id);
+      assert.equal(post.viaBatch, true);
+      assert.equal(post.hashes.length, 0, "the batch holds the hash");
+    }
+    assert.equal(r.publisher.health().pending, 2);
+    r.chain.mine();
+    await r.publisher.pump();
+    for (const order of orders) {
+      assert.equal(stateOf(r, order.id).post.state, "mined");
+    }
+    r.chain.advanceBlocks(3);
+    await r.publisher.pump();
+    for (const order of orders) {
+      const post = stateOf(r, order.id).post;
+      assert.equal(post.state, "confirmed");
+      assert.equal(post.batch, undefined);
+      assert.equal(
+        r.chain.statuses.get(`0x${order.id}`)?.status,
+        RegistryStatus.Open,
+      );
+    }
+    assert.equal(r.publisher.batchSnapshot().length, 0, "pruned once final");
+    const health = r.h.health.snapshot().registry;
+    assert.equal(health.posted, 2);
+    const gas = BATCH_GAS.base + 2n * BATCH_GAS.post;
+    assert.equal(health.gasSpentLastHour, Number(gas));
+    assert.ok(
+      r.logs.some((l) => l.includes("post batch of 2 orders confirmed")),
+    );
+    // A restart posts nothing again.
+    r.restart();
+    const signs = r.chain.calls.filter((c) => c === "sign").length;
+    await r.publisher.pump();
+    assert.equal(r.chain.calls.filter((c) => c === "sign").length, signs);
+  });
+
+  void it("sends every action on its own when batches are off or the registry has no batch calls", async () => {
+    for (const options of [
+      { batchMax: 1 },
+      { batchMax: 32, batchRegistry: false },
+    ]) {
+      const r = await rig(options);
+      await r.h.engine.tick();
+      await r.publisher.pump();
+      assert.deepEqual(r.chain.kinds(r.chain.pool.values()), ["post", "post"]);
+      assert.equal(r.publisher.batchSnapshot().length, 0);
+    }
+  });
+
+  void it("cancels withdrawn orders in one cancelMany ahead of the next postMany", async () => {
+    const r = await rig({ batchMax: 32 });
+    await r.h.engine.tick();
+    await r.publisher.pump();
+    await settle(r);
+    const old = r.h.state.all();
+    assert.equal(old.length, 2);
+    for (const order of old) r.h.state.delete(order.id);
+    await r.h.engine.tick(); // quotes the ladder again
+    await r.publisher.pump();
+    const pending = [...r.chain.pool.values()].sort((a, b) =>
+      a.nonce < b.nonce ? -1 : 1,
+    );
+    assert.deepEqual(r.chain.kinds(pending), ["cancelMany", "postMany"]);
+    await settle(r);
+    for (const order of old) {
+      assert.equal(
+        r.chain.statuses.get(`0x${order.id}`)?.status,
+        RegistryStatus.Cancelled,
+      );
+      assert.equal(stateOf(r, order.id).cancel?.state, "confirmed");
+    }
+    assert.equal(r.h.health.snapshot().registry.cancelled, 2);
+  });
+
+  void it("sends the orders of a reverted batch one by one, counts one found on chain, and sends no cancel for one withdrawn meanwhile", async () => {
+    const r = await rig({ batchMax: 32 });
+    await r.h.engine.tick();
+    await r.publisher.pump();
+    const [a, b] = r.h.state.all();
+    assert.ok(a !== undefined && b !== undefined);
+    // Order a is on chain already, so the batch reverts as a whole.
+    const recordA = stateOf(r, a.id);
+    r.chain.statuses.set(`0x${a.id}`, {
+      status: RegistryStatus.Open,
+      expiresAt: BigInt(recordA.expiresAt),
+    });
+    r.chain.mine();
+    await r.publisher.pump();
+    assert.equal(r.publisher.batchSnapshot()[0]?.reason, "reverted");
+    // Inside the confirmation window the maker withdraws order b: its
+    // post never landed, so nothing may let a cancel go out.
+    r.h.state.delete(b.id);
+    await r.publisher.pump();
+    assert.equal(stateOf(r, b.id).post.state, "sent");
+    assert.equal(stateOf(r, b.id).cancel?.state, "queued");
+    r.chain.advanceBlocks(3);
+    await r.publisher.pump();
+    assert.equal(stateOf(r, a.id).post.state, "observed");
+    assert.equal(stateOf(r, b.id).post.state, "skipped");
+    assert.equal(stateOf(r, b.id).post.reason, "withdrawn");
+    await r.publisher.pump();
+    assert.equal(stateOf(r, b.id).cancel?.state, "skipped");
+    assert.equal(stateOf(r, b.id).cancel?.reason, "unposted");
+    const sent = [...r.chain.mined, ...r.chain.pool.values()];
+    assert.deepEqual(
+      sent.filter((tx) => tx.kind === "cancel" || tx.kind === "cancelMany"),
+      [],
+    );
+    assert.equal(r.h.health.snapshot().registry.lastError, "reverted");
+  });
+
+  void it("sends the orders of a batch whose nonce another transaction took one by one", async () => {
+    const r = await rig({ batchMax: 32 });
+    await r.h.engine.tick();
+    await r.publisher.pump();
+    const [a, b] = r.h.state.all();
+    assert.ok(a !== undefined && b !== undefined);
+    r.chain.takeNonces(1);
+    r.chain.statuses.set(`0x${a.id}`, {
+      status: RegistryStatus.Open,
+      expiresAt: BigInt(stateOf(r, a.id).expiresAt),
+    });
+    r.h.advance(STALE_SENT_S);
+    await r.publisher.pump();
+    assert.equal(stateOf(r, a.id).post.state, "observed");
+    const single = [...r.chain.pool.values()];
+    assert.deepEqual(r.chain.kinds(single), ["post"]);
+    const [tx] = single;
+    assert.ok(tx !== undefined);
+    assert.equal(tx.nonce, 1n);
+    assert.equal(tx.data.slice(10, 74), b.id);
+    assert.equal(stateOf(r, b.id).post.attempts, 1);
+    assert.equal(r.h.health.snapshot().registry.lastError, "dropped");
+    await settle(r);
+    assert.equal(stateOf(r, b.id).post.state, "confirmed");
+  });
+
+  void it("replaces a batch stuck past its orders' deadlines with an empty send and gives the orders up", async () => {
+    const r = await rig({ batchMax: 32 });
+    await r.h.engine.tick();
+    await r.publisher.pump();
+    const bound = REPLACE_AFTER_S * (MAX_FEE_BUMPS + 1);
+    for (let waited = 0; waited < bound; waited += REPLACE_AFTER_S) {
+      r.h.advance(REPLACE_AFTER_S);
+      await r.publisher.pump();
+    }
+    assert.equal(r.chain.pool.get(0n)?.kind, "clear");
+    const [batch] = r.publisher.batchSnapshot();
+    assert.ok(batch?.clear !== undefined);
+    assert.equal(batch.bumps, MAX_FEE_BUMPS);
+    assert.equal(batch.reason, "late");
+    assert.equal(r.h.health.snapshot().registry.recovering, 1);
+    await settle(r);
+    assert.equal(r.h.health.snapshot().registry.cleared, 1);
+    for (const record of r.records()) {
+      assert.equal(record.post.state, "skipped");
+      assert.equal(record.post.reason, "late");
+    }
+    await r.publisher.pump();
+    assert.equal(r.chain.pool.size, 0, "nothing goes out again");
+  });
+
+  void it("sends a batch the node lost again unchanged, and follows it after a restart", async () => {
+    const r = await rig({ batchMax: 32 });
+    await r.h.engine.tick();
+    r.chain.loseAnswers = 1;
+    await r.publisher.pump();
+    const first = r.chain.pool.get(0n);
+    assert.equal(first?.kind, "postMany");
+    assert.ok(r.logs.some((l) => l.includes("broadcast outcome unknown")));
+    // The node does not hold it after all.
+    r.chain.pool.clear();
+    r.restart();
+    r.h.advance(STALE_SENT_S);
+    await r.publisher.pump();
+    const again = r.chain.pool.get(0n);
+    assert.equal(again?.kind, "postMany");
+    assert.equal(again.data, first.data);
+    assert.equal(again.maxPriorityFeePerGas, first.maxPriorityFeePerGas);
+    const [batch] = r.publisher.batchSnapshot();
+    assert.equal(batch?.hashes.length, 2);
+    assert.equal(batch.bumps, 0);
+    await settle(r);
+    assert.ok(r.records().every((x) => x.post.state === "confirmed"));
+    assert.equal(r.h.health.snapshot().registry.posted, 2);
+  });
+
+  void it("sends an order too close to its deadline on its own", async () => {
+    const life = 480 + BATCH_MIN_LIFE_S;
+    const near = await rig({ batchMax: 32, lifetimeS: life });
+    await near.h.engine.tick();
+    await near.publisher.pump();
+    assert.deepEqual(near.chain.kinds(near.chain.pool.values()), [
+      "post",
+      "post",
+    ]);
+    const roomy = await rig({ batchMax: 32, lifetimeS: life + 1 });
+    await roomy.h.engine.tick();
+    await roomy.publisher.pump();
+    assert.deepEqual(roomy.chain.kinds(roomy.chain.pool.values()), [
+      "postMany",
+    ]);
+  });
+
+  void it("splits fresh orders by the batch byte limit and shrinks a batch to the hour's room", async () => {
+    const sized = await rig({ batchMax: 32 });
+    await sized.h.engine.tick();
+    await sized.h.engine.tick();
+    sized.chain.down = true;
+    await sized.publisher.pump(); // plans four posts, sends nothing
+    sized.chain.down = false;
+    const lengths = sized.records().map(payloadBytes);
+    assert.equal(lengths.length, 4);
+    const two = Math.max(
+      registryPostManyBytes(lengths.slice(0, 2)),
+      registryPostManyBytes(lengths.slice(2, 4)),
+    );
+    const small = await rig({ batchMax: 32, batchMaxBytes: two });
+    await small.h.engine.tick();
+    await small.h.engine.tick();
+    await small.publisher.pump();
+    assert.deepEqual(small.chain.kinds(small.chain.pool.values()), [
+      "postMany",
+      "postMany",
+    ]);
+    // Four posts in one batch reserve 1.2x 294,400 gas; 250,000 holds two.
+    const guarded = await rig({ batchMax: 32, maxGasPerHour: 250_000n });
+    await guarded.h.engine.tick();
+    await guarded.h.engine.tick();
+    await guarded.publisher.pump();
+    assert.deepEqual(guarded.chain.kinds(guarded.chain.pool.values()), [
+      "postMany",
+    ]);
+    assert.equal(guarded.publisher.batchSnapshot()[0]?.members.length, 2);
+    assert.equal(
+      guarded.records().filter((x) => x.post.reason === "guard").length,
+      2,
+    );
+  });
+
+  void it("sends the actions of a lost batch on their own after a restart", async () => {
+    const r = await rig({ batchMax: 32 });
+    await r.h.engine.tick();
+    await r.publisher.pump();
+    // A journal written without its batches list, as after a lost entry.
+    writeFileSync(
+      r.journalFile,
+      JSON.stringify({
+        version: 1,
+        chainId: protocolV2Config.qrlChainId,
+        registry: protocolV2Config.qrlHtlc,
+        account: r.chain.account,
+        records: r.records(),
+        spend: [],
+      }),
+    );
+    r.restart();
+    assert.ok(
+      r.logs.some((l) =>
+        l.includes("2 action(s) of a lost batch go out on their own"),
+      ),
+    );
+    for (const record of r.records()) {
+      assert.equal(record.post.state, "queued");
+      assert.equal(record.post.batch, undefined);
+      assert.equal(record.post.viaBatch, true);
+      assert.equal(record.post.attempts, 1);
     }
   });
 });

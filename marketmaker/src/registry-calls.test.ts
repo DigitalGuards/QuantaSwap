@@ -29,6 +29,8 @@ import {
   encodeRegistryFill,
   encodeRegistryPost,
   encodeRegistryPostMany,
+  registryCancelManyBytes,
+  registryPostManyBytes,
   encodeRegistryStatusOf,
   isRegistryPublishable,
   kitRegistryPolicy,
@@ -250,6 +252,29 @@ void describe("registry calldata", () => {
       assert.equal(
         encodeRegistryCancelMany(ids),
         web3.qrl.abi.encodeFunctionCall(cancelMany, [ids]),
+        `cancelMany of ${count}`,
+      );
+    }
+  });
+
+  void it("sizes postMany and cancelMany calldata exactly as the encoders build it", () => {
+    const lengths = [1, 63, 64, 65, 1627, 8192, 128];
+    for (const count of [1, 2, 7, 32]) {
+      const items = Array.from({ length: count }, (_, index) => ({
+        orderId: `0x${(index + 1).toString(16).padStart(64, "0")}`,
+        expiresAt: 1_900_000_000 + index,
+        order: new Uint8Array(lengths[index % lengths.length] ?? 1).fill(7),
+      }));
+      assert.equal(
+        registryPostManyBytes(items.map((item) => item.order.length)),
+        (encodeRegistryPostMany(items).length - 2) / 2,
+        `postMany of ${count}`,
+      );
+      assert.equal(
+        registryCancelManyBytes(count),
+        (encodeRegistryCancelMany(items.map((item) => item.orderId)).length -
+          2) /
+          2,
         `cancelMany of ${count}`,
       );
     }
