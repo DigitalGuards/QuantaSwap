@@ -120,12 +120,25 @@ describe("ChainAwaitFill", () => {
     });
     expect(
       screen.getByText(
-        "Checking the QRL chain for the maker's answer. If there is none, this page ends the request by itself.",
+        "Checking the QRL chain for the maker's answer. If there is none, this page ends the request by itself, at the latest in about 3:55.",
       ),
     ).toBeTruthy();
     expect(screen.queryByText(FOR_GOOD)).toBeNull();
     expect(leave().hasAttribute("disabled")).toBe(true);
     expect(onAbort).not.toHaveBeenCalled();
+  });
+
+  it("moves from the countdown to the chain check when the answer window ends", async () => {
+    vi.setSystemTime((ANSWER_ENDS_AT - 1) * 1000);
+    render(<ChainAwaitFill swap={SWAP} onReady={vi.fn()} onAbort={vi.fn()} />);
+    expect(screen.getByText(/^This page waits 0:01 more for the maker's answer\./)).toBeTruthy();
+    vi.setSystemTime((ANSWER_ENDS_AT + 1) * 1000);
+    await screen.findByText(
+      "Checking the QRL chain for the maker's answer. If there is none, this page ends the request by itself, at the latest in about 3:59.",
+      undefined,
+      { timeout: 3000 },
+    );
+    expect(leave().hasAttribute("disabled")).toBe(true);
   });
 
   it("names the latest leave time while the chain cannot be read", async () => {

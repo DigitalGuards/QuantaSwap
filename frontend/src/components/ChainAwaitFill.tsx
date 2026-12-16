@@ -3,7 +3,7 @@ import { formatUnits } from "ethers";
 import { ETH_ASSETS, QRL_LEG } from "@/config";
 import { saveActiveSwap, type ActiveSwap } from "@/lib/activeSwap";
 import { REGISTRY_POLL_MS, registryRpc } from "@/lib/chainBook";
-import { CHAIN_ANSWER_GRACE_S, ChainAnswerReader } from "@/lib/chainTake";
+import { CHAIN_ANSWER_BACKSTOP_S, CHAIN_ANSWER_GRACE_S, ChainAnswerReader } from "@/lib/chainTake";
 import { shortAddr } from "@/lib/htlc";
 import { REGISTRY_TERM_LIMITS } from "@/lib/registry-payload";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/UI/Card";
@@ -33,6 +33,8 @@ export function ChainAwaitFill({ swap, onReady, onAbort }: Props) {
   const expiresAt = swap.chainTake?.intentExpiresAt;
   // The reader waits for the maker's answer until the chain is past this.
   const answerEndsAt = expiresAt === undefined ? 0 : expiresAt + CHAIN_ANSWER_GRACE_S;
+  // On a readable chain the reader gives up by this point at the latest.
+  const readerGivesUpAt = expiresAt === undefined ? 0 : expiresAt + CHAIN_ANSWER_BACKSTOP_S;
   // Any fill of this request is issued before the request expires and must
   // be locked against before its respondBy, at most 900 s later. Past that,
   // leaving strands nothing that staying could save, so Leave opens even
@@ -149,7 +151,7 @@ export function ChainAwaitFill({ swap, onReady, onAbort }: Props) {
               ? `This page waits ${clock(answerEndsAt - nowS)} more for the maker's answer. An answer locks the maker's funds for you, so you cannot leave yet. If none comes, this page ends the request after checking the QRL chain.`
               : error !== null
                 ? `You cannot leave until this page has checked the QRL chain for the maker's answer. If the chain stays unreadable, you can leave in ${clock(latestLeaveAt - nowS)}.`
-                : "Checking the QRL chain for the maker's answer. If there is none, this page ends the request by itself."}
+                : `Checking the QRL chain for the maker's answer. If there is none, this page ends the request by itself, at the latest in about ${clock(readerGivesUpAt - nowS)}.`}
         </p>
       </CardContent>
     </Card>

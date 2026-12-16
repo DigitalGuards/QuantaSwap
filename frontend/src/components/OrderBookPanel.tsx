@@ -204,9 +204,9 @@ export function OrderBookPanel({
 }: Props) {
   const [book, setBookState] = useState<MirrorBookResult | null>(null);
   // The rows of the last book result a mirror answered. They stay in the
-  // list while the mirrors are only checking, so a short reconnect neither
-  // closes an open take box nor turns its order into a chain order. A real
-  // outage drops them.
+  // merge while the mirrors are only checking, so that state neither closes
+  // an open take box nor turns its order into a chain order. A result with
+  // the mirrors unavailable drops them.
   const [answeredRows, setAnsweredRows] = useState<readonly OrderView[] | null>(null);
   const setBook = useCallback((next: MirrorBookResult) => {
     setBookState(next);
