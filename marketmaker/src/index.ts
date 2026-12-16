@@ -312,7 +312,17 @@ async function main(): Promise<void> {
   if (cfg.registry !== null && nonceLane !== undefined) {
     // The address must hold the OrderRegistry runtime on the pinned chain,
     // or the maker refuses to start.
-    await assertRegistryRuntime(legRpc.qrl, cfg.registry.address);
+    const runtime = await assertRegistryRuntime(
+      legRpc.qrl,
+      cfg.registry.address,
+    );
+    if (cfg.registry.batchMax > 1) {
+      log(
+        runtime.batch
+          ? `registry batches on: up to ${cfg.registry.batchMax} orders and ${cfg.registry.batchMaxBytes} bytes of calldata per transaction`
+          : "registry batches off: the registry at MM_REGISTRY_ADDRESS has no postMany or cancelMany; every action goes out on its own",
+      );
+    }
     const chain = new Web3RegistryChain({
       rpcUrl: cfg.qrlRpcUrl,
       registry: cfg.registry.address,
@@ -341,6 +351,7 @@ async function main(): Promise<void> {
       onHealth: (info) => {
         health.markRegistry(info);
       },
+      batchRegistry: runtime.batch,
     });
     if (cfg.registry.intents) {
       intentReader = new RegistryIntentReader({

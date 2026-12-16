@@ -186,6 +186,21 @@ export function encodeRegistryPostMany(
   );
 }
 
+/** Calldata bytes of `postMany` for orders of these payload sizes, as
+ *  encodeRegistryPostMany builds it: selector, three heads, the three
+ *  length words, one word per id, expiry and offset, then each payload's
+ *  length word and its padded words. */
+export function registryPostManyBytes(orderBytes: readonly number[]): number {
+  let total = 4 + 6 * 64 + 3 * 64 * orderBytes.length;
+  for (const length of orderBytes) total += 64 + Math.ceil(length / 64) * 64;
+  return total;
+}
+
+/** Calldata bytes of `cancelMany` for `count` ids. */
+export function registryCancelManyBytes(count: number): number {
+  return 4 + 2 * 64 + 64 * count;
+}
+
 function withinBatchBytes(data: string): string {
   if ((data.length - 2) / 2 > REGISTRY_MAX_BATCH_BYTES) {
     throw new Error(
