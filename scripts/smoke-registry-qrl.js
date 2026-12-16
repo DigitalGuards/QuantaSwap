@@ -1,8 +1,9 @@
 // Live smoke test of the OrderRegistry on the QRL network pinned in
 // config/protocol-v2.json. Deploys a fresh instance (no address given) or uses
-// the given one, then drives post -> intent -> fill and post -> cancel, checks
-// statusOf after each step, and finds every event by its topics with the full
-// 64-byte maker and taker accounts.
+// the given one, then drives post -> intent -> fill, post -> cancel and a
+// batch of BATCH_SIZE orders through postMany -> cancelMany, checks statusOf
+// after each step, and finds every event by its topics with the full 64-byte
+// maker and taker accounts.
 //
 // The payloads are real: unsigned canonical OrderV2, FillIntentV2 and FillV2
 // bytes built by the order book's own encoders (server/dist), with the maker
@@ -18,7 +19,9 @@
 //     --seed-file <maker seed path> --taker-seed-file <taker seed path>
 // or QRL_HEXSEED_FILE / QRL_TAKER_HEXSEED_FILE in place of the flags. The maker
 // account deploys, posts, fills, cancels and announces; the taker account, a
-// different funded account, sends intent(). Seeds are never printed.
+// different funded account, sends intent(). Seeds are never printed. The
+// postMany of BATCH_SIZE typical orders is a 46 KB transaction, 92 KB as hex
+// in the JSON request: QRL_RPC_URL must accept requests of that size.
 //
 // On QRL 2.0 topic 0 is the 64-byte Keccak-512 hash of the event signature, an
 // indexed account fills its 64-byte word, and an indexed bytes32 sits in the
@@ -34,6 +37,7 @@ const { assertQip55Deployment, assertQip55ToolingAccount } = require("./qip55");
 const { readQrlHexseed, withoutSeedFileArgs } = require("./qrl-seed");
 const { assertQrlEndpoint, loadQrlProfile } = require("./qrl-profile");
 
+const BATCH_SIZE = 20;
 const OPEN = 1n;
 const CANCELLED = 2n;
 const FILLED = 3n;
@@ -399,7 +403,75 @@ async function main() {
   st = await statusOf(maker.address, second.orderId);
   if (st.status !== CANCELLED) throw new Error("statusOf after cancel is not Cancelled");
 
-  // 5. announce (maker)
+  // 5. postMany + cancelMany (maker): BATCH_SIZE orders in one transaction
+  // each, one event per order in order, each order passing the book reader.
+  const batchAt = nowS();
+  const batch = Array.from({ length: BATCH_SIZE }, (_, index) =>
+    buildOrder(enc, { makerQrl: maker.address, nonce: rand32(), issuedAt: batchAt, expiresAt: batchAt + 1800 + index })
+  );
+  const batchIds = batch.map((entry) => entry.orderId);
+  const batchExpiries = batch.map((entry) => BigInt(entry.terms.expiresAt));
+  const batchPayloads = batch.map((entry) => toHex(entry.bytes));
+  // All or nothing, checked with a call: a batch holding a posted id reverts
+  // with the error of the failing order.
+  const alreadyExists = web3.qrl.abi.encodeFunctionSignature("AlreadyExists()").slice(2).toLowerCase();
+  let refusal = "";
+  try {
+    await registry.methods
+      .postMany([batchIds[0], second.orderId], [batchExpiries[0], batchExpiries[0]], [batchPayloads[0], batchPayloads[0]])
+      .call({ from: maker.address });
+  } catch (error) {
+    refusal = JSON.stringify(error, (_key, value) => (typeof value === "bigint" ? value.toString() : value));
+  }
+  if (!refusal.toLowerCase().includes(alreadyExists)) {
+    throw new Error(`postMany holding an already posted id did not revert with AlreadyExists: ${refusal || "it succeeded"}`);
+  }
+  if ((await statusOf(maker.address, batchIds[0])).status !== 0n) throw new Error("a refused batch left a record");
+  const batchLogs = async (name, receipt) => {
+    const logs = (
+      await web3.qrl.getPastLogs({
+        address,
+        topics: [eventTopic(name), accountTopic(maker.address)],
+        fromBlock: BigInt(receipt.blockNumber),
+        toBlock: BigInt(receipt.blockNumber),
+      })
+    ).filter((log) => same(log.transactionHash, receipt.transactionHash));
+    if (logs.length !== BATCH_SIZE) throw new Error(`expected ${BATCH_SIZE} ${name} logs in the batch, found ${logs.length}`);
+    logs.sort((x, y) => Number(BigInt(x.logIndex) - BigInt(y.logIndex)));
+    console.log(`[smoke-registry] ${BATCH_SIZE} ${name} logs found by their topics in tx ${receipt.transactionHash}`);
+    return logs;
+  };
+  const batchBytes = batch.reduce((sum, entry) => sum + entry.bytes.length, 0);
+  const postedMany = await send(
+    `postMany(${BATCH_SIZE} x ${batch[0].bytes.length} B)`,
+    registry.methods.postMany(batchIds, batchExpiries, batchPayloads),
+    maker
+  );
+  const postedLogs = await batchLogs("OrderPosted", postedMany);
+  const batchBlock = await web3.qrl.getBlock(postedMany.blockNumber);
+  for (const [index, log] of postedLogs.entries()) {
+    const event = enc.reader.decodeRegistryLog(log);
+    if (event.kind !== "OrderPosted") throw new Error(`batch log ${index} is ${event.kind}`);
+    const read = enc.reader.verifyOrderPosted(event, enc.bookRegistryPolicy, Number(batchBlock.timestamp));
+    if (!same(read.orderId, batchIds[index])) throw new Error(`batch log ${index} is out of order`);
+    st = await statusOf(maker.address, batchIds[index]);
+    if (st.status !== OPEN || st.expiresAt !== batchExpiries[index]) throw new Error(`batch order ${index} is not Open`);
+  }
+  console.log(`[smoke-registry] book reader accepted all ${BATCH_SIZE} batch orders in order (${batchBytes} B of payload)`);
+  const cancelledMany = await send(`cancelMany(${BATCH_SIZE})`, registry.methods.cancelMany(batchIds), maker);
+  const cancelledLogs = await batchLogs("OrderCancelled", cancelledMany);
+  for (const [index, log] of cancelledLogs.entries()) {
+    const event = enc.reader.decodeRegistryLog(log);
+    if (event.kind !== "OrderCancelled" || !same(event.orderId, batchIds[index])) {
+      throw new Error(`batch cancel log ${index} differs`);
+    }
+    if ((await statusOf(maker.address, batchIds[index])).status !== CANCELLED) {
+      throw new Error(`batch order ${index} is not Cancelled`);
+    }
+  }
+  console.log(`[smoke-registry] postMany tx ${postedMany.transactionHash}, cancelMany tx ${cancelledMany.transactionHash}`);
+
+  // 6. announce (maker)
   const endpoint = `0x${Buffer.from("https://maker.example/api/quotes").toString("hex")}`;
   const announced = await send(
     `announce(${(endpoint.length - 2) / 2} B)`,
@@ -411,7 +483,14 @@ async function main() {
 
   console.log("[smoke-registry] gas used:");
   for (const [label, gas] of Object.entries(gasUsed)) console.log(`  ${label} ${gas}`);
-  console.log(`[smoke-registry] PASS: post, intent, fill, cancel and announce verified on ${address}`);
+  const perOrder = (label) => BigInt(gasUsed[label]) / BigInt(BATCH_SIZE);
+  console.log(
+    `  per order in a batch: post ${perOrder(`postMany(${BATCH_SIZE} x ${batch[0].bytes.length} B)`)}, ` +
+      `cancel ${perOrder(`cancelMany(${BATCH_SIZE})`)}`
+  );
+  console.log(
+    `[smoke-registry] PASS: post, intent, fill, cancel, postMany, cancelMany and announce verified on ${address}`
+  );
 }
 
 module.exports = {

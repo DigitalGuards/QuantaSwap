@@ -33,11 +33,20 @@ import {
   type RegistryTermPolicy,
 } from "./registry-payload.js";
 
-/** SHA-256 of the OrderRegistry runtime this kit speaks to: the QRVM-512
- *  artifact of dev 910e5b7 deployed on the RC1 testnet (docs/DEPLOYMENTS.md).
- *  The boot check refuses any other code at MM_REGISTRY_ADDRESS. */
+/** SHA-256 of the OrderRegistry runtimes this kit speaks to, the QRVM-512
+ *  artifacts of docs/DEPLOYMENTS.md: the first version (dev 910e5b7) and the
+ *  version with postMany and cancelMany. The boot check refuses any other
+ *  code at MM_REGISTRY_ADDRESS. scripts/test-registry-qrl.js checks that the
+ *  current source compiles to one of these. */
 export const KNOWN_REGISTRY_RUNTIME_SHA256: readonly string[] = [
   "78916c3e70223f96995552526b0d24e826abb23db28175274a872d9d3a4cf654",
+  "79c7b3c34bc34ace896f14cb2418d522865d850406674086dc5cc39b5d77d353",
+];
+
+/** The runtimes of KNOWN_REGISTRY_RUNTIME_SHA256 that take postMany and
+ *  cancelMany. */
+export const BATCH_REGISTRY_RUNTIME_SHA256: readonly string[] = [
+  "79c7b3c34bc34ace896f14cb2418d522865d850406674086dc5cc39b5d77d353",
 ];
 
 /** Amount bounds of the book's own asset table (server/src/assets.ts), so an
@@ -60,9 +69,15 @@ export const kitRegistryPolicy: RegistryTermPolicy = {
 
 const WORD_HEX = 128;
 
+/** Most orders one postMany or cancelMany call carries (the contract's
+ *  MAX_BATCH). */
+export const REGISTRY_MAX_BATCH = 32;
+
 const SIGNATURES = {
   post: "post(bytes32,uint64,bytes)",
+  postMany: "postMany(bytes32[],uint64[],bytes[])",
   cancel: "cancel(bytes32)",
+  cancelMany: "cancelMany(bytes32[])",
   fill: "fill(bytes32,bytes32,address,bytes32,bytes)",
   statusOf: "statusOf(address,bytes32)",
 } as const;
@@ -108,6 +123,66 @@ export function encodeRegistryPost(
     uintWord(3n * 64n, 256),
   ];
   return qrvmSelector(SIGNATURES.post) + head.join("") + bytesTail(order);
+}
+
+/** One order of a `postMany` batch. */
+export interface RegistryPostItem {
+  orderId: string;
+  expiresAt: number;
+  order: Uint8Array;
+}
+
+function batchCount(count: number): bigint {
+  if (!Number.isSafeInteger(count) || count < 1 || count > REGISTRY_MAX_BATCH) {
+    throw new Error(`registry batch holds 1 to ${REGISTRY_MAX_BATCH} entries`);
+  }
+  return BigInt(count);
+}
+
+/** Calldata of `postMany(orderIds, expiresAts, orders)`. Offsets count bytes
+ *  in 64-byte words: the three heads point at the three arrays, and each
+ *  `orders` element offset counts from the word after that array's length. */
+export function encodeRegistryPostMany(
+  items: readonly RegistryPostItem[],
+): string {
+  const n = batchCount(items.length);
+  const word = 64n;
+  const idsAt = 3n * word;
+  const expiriesAt = idsAt + (n + 1n) * word;
+  const ordersAt = expiriesAt + (n + 1n) * word;
+  const ids = items.map((item) => bytes32Word(item.orderId));
+  const expiries = items.map((item) => uintWord(BigInt(item.expiresAt), 64));
+  const tails = items.map((item) => bytesTail(item.order));
+  const offsets: string[] = [];
+  let next = n * word;
+  for (const tail of tails) {
+    offsets.push(uintWord(next, 256));
+    next += BigInt(tail.length / 2);
+  }
+  return (
+    qrvmSelector(SIGNATURES.postMany) +
+    uintWord(idsAt, 256) +
+    uintWord(expiriesAt, 256) +
+    uintWord(ordersAt, 256) +
+    uintWord(n, 256) +
+    ids.join("") +
+    uintWord(n, 256) +
+    expiries.join("") +
+    uintWord(n, 256) +
+    offsets.join("") +
+    tails.join("")
+  );
+}
+
+/** Calldata of `cancelMany(orderIds)`. */
+export function encodeRegistryCancelMany(orderIds: readonly string[]): string {
+  const n = batchCount(orderIds.length);
+  return (
+    qrvmSelector(SIGNATURES.cancelMany) +
+    uintWord(64n, 256) +
+    uintWord(n, 256) +
+    orderIds.map(bytes32Word).join("")
+  );
 }
 
 /** Calldata of `cancel(orderId)`. */

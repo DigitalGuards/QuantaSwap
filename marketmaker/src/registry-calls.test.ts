@@ -25,11 +25,14 @@ import {
   checkOwnPost,
   decodeRegistryStatus,
   encodeRegistryCancel,
+  encodeRegistryCancelMany,
   encodeRegistryFill,
   encodeRegistryPost,
+  encodeRegistryPostMany,
   encodeRegistryStatusOf,
   isRegistryPublishable,
   kitRegistryPolicy,
+  REGISTRY_MAX_BATCH,
   registryFillArgs,
   registryPostArgs,
   runtimeDigest,
@@ -205,6 +208,79 @@ void describe("registry calldata", () => {
         },
         [taker, orderId],
       ),
+    );
+  });
+
+  void it("encodes postMany and cancelMany as @theqrl/web3's ABI coder does", () => {
+    const web3 = new Web3();
+    const postMany = {
+      name: "postMany",
+      type: "function",
+      inputs: [
+        { name: "orderIds", type: "bytes32[]" },
+        { name: "expiresAts", type: "uint64[]" },
+        { name: "orders", type: "bytes[]" },
+      ],
+    };
+    const cancelMany = {
+      name: "cancelMany",
+      type: "function",
+      inputs: [{ name: "orderIds", type: "bytes32[]" }],
+    };
+    const lengths = [1, 63, 64, 65, 1627, 8192, 128];
+    for (const count of [1, 2, 7, REGISTRY_MAX_BATCH]) {
+      const items = Array.from({ length: count }, (_, index) => ({
+        orderId: randomBytes32(),
+        expiresAt: 1_800_000_000 + index,
+        order: new Uint8Array(
+          randomBytes(lengths[index % lengths.length] ?? 1),
+        ),
+      }));
+      assert.equal(
+        encodeRegistryPostMany(items),
+        web3.qrl.abi.encodeFunctionCall(postMany, [
+          items.map((item) => item.orderId),
+          items.map((item) => item.expiresAt),
+          items.map((item) => bytesToHex(item.order)),
+        ]),
+        `postMany of ${count}`,
+      );
+      const ids = items.map((item) => item.orderId);
+      assert.equal(
+        encodeRegistryCancelMany(ids),
+        web3.qrl.abi.encodeFunctionCall(cancelMany, [ids]),
+        `cancelMany of ${count}`,
+      );
+    }
+  });
+
+  void it("refuses batches the contract would refuse", () => {
+    const item = {
+      orderId: randomBytes32(),
+      expiresAt: 1_800_000_000,
+      order: new Uint8Array(1),
+    };
+    assert.throws(() => encodeRegistryPostMany([]), /1 to 32/);
+    assert.throws(
+      () =>
+        encodeRegistryPostMany(
+          Array.from({ length: REGISTRY_MAX_BATCH + 1 }, () => item),
+        ),
+      /1 to 32/,
+    );
+    assert.throws(() =>
+      encodeRegistryPostMany([item, { ...item, order: new Uint8Array(0) }]),
+    );
+    assert.throws(() =>
+      encodeRegistryPostMany([item, { ...item, orderId: "0x1234" }]),
+    );
+    assert.throws(() => encodeRegistryCancelMany([]), /1 to 32/);
+    assert.throws(
+      () =>
+        encodeRegistryCancelMany(
+          Array.from({ length: REGISTRY_MAX_BATCH + 1 }, randomBytes32),
+        ),
+      /1 to 32/,
     );
   });
 

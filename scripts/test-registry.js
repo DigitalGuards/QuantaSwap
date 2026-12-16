@@ -23,6 +23,7 @@ const CANCELLED = 2n;
 const FILLED = 3n;
 const MAX_PAYLOAD = 8192;
 const MAX_ENDPOINT = 512;
+const MAX_BATCH = 32;
 
 let passed = 0;
 let failed = 0;
@@ -312,6 +313,112 @@ async function main() {
     assertEq((await status(reg, alice.address, orderId)).s, CANCELLED, "expired order can still be cancelled");
   });
 
+  await test("postMany: one Open record and one OrderPosted per order, in order, gas recorded", async () => {
+    assertEq(await reg.MAX_BATCH(), BigInt(MAX_BATCH), "MAX_BATCH");
+    const t = (await now()) + 600;
+    const ids = Array.from({ length: 20 }, id);
+    const exps = ids.map((_, i) => BigInt(t + i));
+    const orders = ids.map(() => payload(800));
+    const r = await (await as(reg, alice).postMany(ids, exps, orders)).wait();
+    gas.postMany20 = r.gasUsed;
+    const evs = eventsOf(r, "OrderPosted");
+    assertEq(evs.length, 20, "one event per order");
+    for (let i = 0; i < 20; i++) {
+      assertEq(evs[i].args.maker, alice.address, `maker ${i}`);
+      assertEq(evs[i].args.orderId, ids[i], `orderId ${i}`);
+      assertEq(evs[i].args.expiresAt, exps[i], `expiresAt ${i}`);
+      assertEq(evs[i].args.order, orders[i], `payload ${i}`);
+      const st = await status(reg, alice.address, ids[i]);
+      assertEq(st.s, OPEN, `status ${i}`);
+      assertEq(st.e, exps[i], `stored expiry ${i}`);
+    }
+    const one = await (await as(reg, alice).postMany([id()], [BigInt(t)], [payload(800)])).wait();
+    gas.postMany1 = one.gasUsed;
+  });
+
+  await test("postMany: rejects empty, over MAX_BATCH and unequal lengths", async () => {
+    const t = BigInt((await now()) + 600);
+    await reverts(as(reg, alice).postMany([], [], []), "InvalidParams", "empty");
+    const over = Array.from({ length: MAX_BATCH + 1 }, id);
+    await reverts(
+      as(reg, alice).postMany(over, over.map(() => t), over.map(() => "0x01")),
+      "InvalidParams",
+      "over MAX_BATCH"
+    );
+    await reverts(as(reg, alice).postMany([id(), id()], [t], ["0x01", "0x02"]), "InvalidParams", "short expiries");
+    await reverts(as(reg, alice).postMany([id(), id()], [t, t], ["0x01"]), "InvalidParams", "short payloads");
+    const full = Array.from({ length: MAX_BATCH }, id);
+    const r = await (await as(reg, alice).postMany(full, full.map(() => t), full.map(() => "0x01"))).wait();
+    assertEq(eventsOf(r, "OrderPosted").length, MAX_BATCH, "a full batch of MAX_BATCH is accepted");
+  });
+
+  await test("postMany: all or nothing, with the single call's errors per order", async () => {
+    const t = (await now()) + 600;
+    const taken = id();
+    await (await as(reg, alice).post(taken, t, "0x01")).wait();
+    const fresh = [id(), id()];
+    const exp = BigInt(t);
+    const cases = [
+      [[fresh[0], taken], [exp, exp], ["0x01", "0x02"], "AlreadyExists", "duplicate of a posted id"],
+      [[fresh[0], fresh[0]], [exp, exp], ["0x01", "0x02"], "AlreadyExists", "same id twice in one batch"],
+      [[fresh[0], ethers.ZeroHash], [exp, exp], ["0x01", "0x02"], "InvalidParams", "zero id"],
+      [[fresh[0], fresh[1]], [exp, exp], ["0x01", "0x"], "InvalidParams", "empty payload"],
+      [[fresh[0], fresh[1]], [exp, exp], ["0x01", payload(MAX_PAYLOAD + 1)], "PayloadTooLarge", "oversized payload"],
+      [[fresh[0], fresh[1]], [exp, BigInt((await now()) - 1)], ["0x01", "0x02"], "Expired", "past expiry"],
+    ];
+    for (const [ids, exps, orders, error, label] of cases) {
+      await reverts(as(reg, alice).postMany(ids, exps, orders), error, label);
+      for (const orderId of fresh) {
+        assertEq((await status(reg, alice.address, orderId)).s, NONE, `${label}: nothing recorded`);
+      }
+    }
+  });
+
+  await test("postMany: namespaced per caller like post", async () => {
+    const t = BigInt((await now()) + 600);
+    const shared = id();
+    await (await as(reg, alice).postMany([shared], [t], ["0xaa"])).wait();
+    await (await as(reg, bob).postMany([shared], [t], ["0xbb"])).wait();
+    assertEq((await status(reg, alice.address, shared)).s, OPEN, "alice Open");
+    assertEq((await status(reg, bob.address, shared)).s, OPEN, "bob Open, independent");
+  });
+
+  await test("cancelMany: one Cancelled record and one OrderCancelled per id, gas recorded", async () => {
+    const t = BigInt((await now()) + 600);
+    const ids = Array.from({ length: 20 }, id);
+    await (await as(reg, alice).postMany(ids, ids.map(() => t), ids.map(() => "0x01"))).wait();
+    const r = await (await as(reg, alice).cancelMany(ids)).wait();
+    gas.cancelMany20 = r.gasUsed;
+    const evs = eventsOf(r, "OrderCancelled");
+    assertEq(evs.length, 20, "one event per id");
+    for (let i = 0; i < 20; i++) {
+      assertEq(evs[i].args.maker, alice.address, `maker ${i}`);
+      assertEq(evs[i].args.orderId, ids[i], `orderId ${i}`);
+      assertEq((await status(reg, alice.address, ids[i])).s, CANCELLED, `status ${i}`);
+    }
+    const unposted = id();
+    await (await as(reg, alice).cancelMany([unposted])).wait();
+    assertEq((await status(reg, alice.address, unposted)).s, CANCELLED, "pre-emptive cancel of an unposted id");
+  });
+
+  await test("cancelMany: rejects empty and over MAX_BATCH; all or nothing", async () => {
+    await reverts(as(reg, alice).cancelMany([]), "InvalidParams", "empty");
+    await reverts(
+      as(reg, alice).cancelMany(Array.from({ length: MAX_BATCH + 1 }, id)),
+      "InvalidParams",
+      "over MAX_BATCH"
+    );
+    const t = (await now()) + 600;
+    const open = id();
+    const done = id();
+    await (await as(reg, alice).post(open, t, "0x01")).wait();
+    await (await as(reg, alice).cancel(done)).wait();
+    await reverts(as(reg, alice).cancelMany([open, done]), "AlreadyFinal", "already cancelled id");
+    await reverts(as(reg, alice).cancelMany([open, ethers.ZeroHash]), "InvalidParams", "zero id");
+    await reverts(as(reg, alice).cancelMany([open, open]), "AlreadyFinal", "same id twice in one batch");
+    assertEq((await status(reg, alice.address, open)).s, OPEN, "the open order stays Open after each revert");
+  });
+
   await test("announce: event per call, bounded size, empty allowed (withdraw)", async () => {
     const endpoint = ethers.hexlify(ethers.toUtf8Bytes("https://maker.example/api/quotes"));
     const t = (await now()) + 86400;
@@ -338,6 +445,10 @@ async function main() {
   console.log(
     `[registry] gas: post(800 B) ${gas.post800}, intent(600 B) ${gas.intent600}, fill(700 B) ${gas.fill700}, ` +
       `cancel ${gas.cancel}, announce ${gas.announce}`
+  );
+  console.log(
+    `[registry] gas: postMany(20 x 800 B) ${gas.postMany20} (${gas.postMany20 / 20n} per order), ` +
+      `postMany(1 x 800 B) ${gas.postMany1}, cancelMany(20) ${gas.cancelMany20} (${gas.cancelMany20 / 20n} per id)`
   );
   console.log(`[registry] ${passed} passed, ${failed} failed`);
   process.exit(failed === 0 ? 0 : 1);

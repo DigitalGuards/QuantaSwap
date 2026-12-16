@@ -56,10 +56,24 @@ LP kit").
 |---|---|---|
 | `post(orderId, expiresAt, order)` | maker | None -> Open, `OrderPosted` |
 | `cancel(orderId)` | maker | None or Open -> Cancelled, `OrderCancelled` |
+| `postMany(orderIds, expiresAts, orders)` | maker | `post` for each order, in order, in one transaction |
+| `cancelMany(orderIds)` | maker | `cancel` for each id, in order, in one transaction |
 | `intent(maker, orderId, intentId, expiresAt, intent)` | taker | no state change; requires a non-zero `orderId` and an Open, unexpired order; `IntentPosted` |
 | `fill(orderId, intentId, taker, hashlock, fillData)` | maker | None or unexpired Open -> Filled; `OrderFilled` names the taker and binds the hashlock |
 | `announce(expiresAt, endpoint)` | maker | `MakerEndpoint`: where the maker answers quote requests; the newest per maker wins |
 | `statusOf(maker, orderId)`, `isLive(maker, orderId)` | anyone | views |
+
+`postMany` and `cancelMany` take 1 to `MAX_BATCH` (32) entries. Each entry
+runs the same code as `post` or `cancel` and emits the same event, so a
+reader cannot tell a batched order from a single one and needs no change. A
+batch is all or nothing: empty, more than 32 entries or arrays of unequal
+length revert `InvalidParams()`, and one entry failing its check reverts the
+whole call with that entry's error. A batch saves the 21,000 gas every
+transaction pays and most of the per-call overhead, and it takes one place in
+the maker's transaction queue in place of one per order. Its size is bounded
+by the node's 128 KB transaction limit and by the body limit of the RPC route
+the maker sends through (a typical OrderV2 takes about 1.9 KB of calldata in
+a batch).
 
 An intent is a proposal only, and intent ids are not unique: anyone can post
 an intent with any id. The maker accepts by calling `fill`, which names the
@@ -364,12 +378,19 @@ its figures go in `docs/DEPLOYMENTS.md`.
 ## Tests
 
 - `npm run test:registry`: the EVM artifact on a throwaway anvil (status
-  machine, namespaces, expiry, payload bounds, events, no value accepted).
+  machine, namespaces, expiry, payload bounds, events, no value accepted,
+  batches: lengths, the 32-entry cap, all or nothing, one event and status
+  per entry, gas per entry).
 - `npm run test:registry:qrl` runs the compiled QRVM runtime in an offline
   QRVMC host and feeds its logs to the production book reader. It checks a
   100-second intent, a fill against both retained records and rejection of
-  the historical 600-second intent. The root `npm test` includes this check.
-  Install the book build dependencies with `npm --prefix server ci` first.
+  the historical 600-second intent. It sends `postMany` and `cancelMany` built
+  by the LP kit's own encoders, checks that calldata against the QRL ABI
+  coder, feeds every batch event to the book reader, checks the refused
+  batches, and checks that the kit knows the compiled runtime's digest. The
+  root `npm test` includes this check. Install the book and kit build
+  dependencies with `npm --prefix server ci` and `npm --prefix marketmaker ci`
+  first.
   Use a C++20 compiler (`CXX`), Hyperion test headers under
   `HYPERION_SOURCE_ROOT` and the same `QRVMONE_LIBRARY` as the semantic tests.
   For a standalone run, compile the QRL artifacts first.
@@ -385,8 +406,15 @@ its figures go in `docs/DEPLOYMENTS.md`.
   `issuedAt` before the intent's expiry), so the smoke takes the fill time as
   soon as the intent is mined and stops with "intent window passed" when a
   slow block used it up. Run it again then.
+  It also posts 20 orders with one `postMany` and cancels them with one
+  `cancelMany`, after checking with a call that a batch holding a posted id
+  reverts `AlreadyExists()`. That `postMany` is a 46 KB transaction (92 KB as
+  hex in the JSON request), so `QRL_RPC_URL` must accept requests of that
+  size: the node itself does, an RPC proxy with a smaller body limit refuses
+  it.
   It finds each event by its 64-byte topics, reports contract execution and
-  book reader acceptance separately, and prints the gas used per call.
+  book reader acceptance separately, and prints the gas used per call and per
+  batched order.
   It also reads the record through
   accounts that share only the poster's low 20, low 32 or high 32 bytes, which
   must see nothing (no truncated 64-byte keys).

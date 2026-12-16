@@ -42,6 +42,10 @@ pragma hyperion >=0.0;
  *     retire an expired order.
  *   - Spam control is the transaction fee. Payload sizes are bounded so a
  *     single call cannot bloat logs beyond a known ceiling.
+ *   - Batches: postMany and cancelMany run the same per-order code as post
+ *     and cancel, for up to MAX_BATCH orders in one transaction, and emit
+ *     the same event per order, so readers need no change. A batch is all
+ *     or nothing: one order failing its check reverts the whole call.
  */
 contract OrderRegistry {
     enum Status {
@@ -60,6 +64,8 @@ contract OrderRegistry {
     uint256 public constant MAX_PAYLOAD_BYTES = 8192;
     /// @notice Largest accepted maker endpoint descriptor in bytes.
     uint256 public constant MAX_ENDPOINT_BYTES = 512;
+    /// @notice Most orders one postMany or cancelMany call accepts.
+    uint256 public constant MAX_BATCH = 32;
 
     mapping(address => mapping(bytes32 => Record)) private _records;
 
@@ -95,6 +101,48 @@ contract OrderRegistry {
     /// @param expiresAt unix seconds; must be in the future
     /// @param order     canonical OrderV2 bytes
     function post(bytes32 orderId, uint64 expiresAt, bytes calldata order) external {
+        _post(orderId, expiresAt, order);
+    }
+
+    /// @notice Publish several orders in the caller's namespace in one call.
+    ///         Each order passes the checks of post() and emits its own
+    ///         OrderPosted event. One failing order reverts the whole call.
+    /// @param orderIds   the orders' derived ids
+    /// @param expiresAts unix seconds, one per order; each must be in the future
+    /// @param orders     canonical OrderV2 bytes, one per order
+    function postMany(
+        bytes32[] calldata orderIds,
+        uint64[] calldata expiresAts,
+        bytes[] calldata orders
+    ) external {
+        uint256 count = orderIds.length;
+        if (count == 0 || count > MAX_BATCH || expiresAts.length != count || orders.length != count) {
+            revert InvalidParams();
+        }
+        for (uint256 i = 0; i < count; ++i) {
+            _post(orderIds[i], expiresAts[i], orders[i]);
+        }
+    }
+
+    /// @notice Cancel an order in the caller's namespace. Also accepts an id
+    ///         that was never posted here, so an order published elsewhere can
+    ///         be withdrawn for every reader of this registry.
+    function cancel(bytes32 orderId) external {
+        _cancel(orderId);
+    }
+
+    /// @notice Cancel several orders in the caller's namespace in one call.
+    ///         Each id passes the checks of cancel() and emits its own
+    ///         OrderCancelled event. One failing id reverts the whole call.
+    function cancelMany(bytes32[] calldata orderIds) external {
+        uint256 count = orderIds.length;
+        if (count == 0 || count > MAX_BATCH) revert InvalidParams();
+        for (uint256 i = 0; i < count; ++i) {
+            _cancel(orderIds[i]);
+        }
+    }
+
+    function _post(bytes32 orderId, uint64 expiresAt, bytes calldata order) private {
         if (orderId == bytes32(0) || order.length == 0) revert InvalidParams();
         if (order.length > MAX_PAYLOAD_BYTES) revert PayloadTooLarge();
         if (expiresAt <= block.timestamp) revert Expired();
@@ -105,10 +153,7 @@ contract OrderRegistry {
         emit OrderPosted(msg.sender, orderId, expiresAt, order);
     }
 
-    /// @notice Cancel an order in the caller's namespace. Also accepts an id
-    ///         that was never posted here, so an order published elsewhere can
-    ///         be withdrawn for every reader of this registry.
-    function cancel(bytes32 orderId) external {
+    function _cancel(bytes32 orderId) private {
         if (orderId == bytes32(0)) revert InvalidParams();
         Record storage r = _records[msg.sender][orderId];
         if (r.status == Status.Cancelled || r.status == Status.Filled) revert AlreadyFinal();

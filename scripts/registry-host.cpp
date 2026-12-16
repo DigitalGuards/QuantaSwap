@@ -1,6 +1,10 @@
 // Execute the compiled registry runtime with one persistent, offline QRVMC host.
 // Input is the runtime followed by one timestamp, sender and calldata per call.
-// Every call in this test must succeed and produce exactly one registry log.
+// Output is one line per call: every registry log of a successful call
+// ("data topic..." per log, logs separated by " ;"), or "REVERT <output>"
+// for a call that failed. A failed call leaves storage as it was before the
+// call, as on chain. A call that succeeds without a log, calls out, or logs
+// from another address stops the host.
 #include <qrvmc/hex.hpp>
 #include <qrvmc/mocked_host.hpp>
 #include <algorithm>
@@ -38,14 +42,24 @@ int main() {
                 slot.access_status = QRVMC_ACCESS_COLD;
             }
         }
+        const auto snapshot = host.accounts;
         const auto result = vm.execute(host, QRVMC_ZOND, call, code.data(), code.size());
-        if (result.status_code != QRVMC_SUCCESS || !host.recorded_calls.empty() ||
-            host.recorded_logs.size() != 1) return 2;
-        const auto& log = host.recorded_logs.front();
-        if (!(log.creator == qrvmc::address(call.recipient))) return 3;
-        std::cout << "0x" << qrvmc::hex(log.data);
-        for (const auto& topic : log.topics)
-            std::cout << " 0x" << qrvmc::hex({topic.bytes, sizeof(topic.bytes)});
+        if (!host.recorded_calls.empty()) return 2;
+        if (result.status_code != QRVMC_SUCCESS) {
+            host.accounts = snapshot;
+            std::cout << "REVERT 0x" << qrvmc::hex({result.output_data, result.output_size}) << '\n';
+            continue;
+        }
+        if (host.recorded_logs.empty()) return 2;
+        bool first = true;
+        for (const auto& log : host.recorded_logs) {
+            if (!(log.creator == qrvmc::address(call.recipient))) return 3;
+            if (!first) std::cout << " ;";
+            std::cout << (first ? "" : " ") << "0x" << qrvmc::hex(log.data);
+            for (const auto& topic : log.topics)
+                std::cout << " 0x" << qrvmc::hex({topic.bytes, sizeof(topic.bytes)});
+            first = false;
+        }
         std::cout << '\n';
     }
 }
