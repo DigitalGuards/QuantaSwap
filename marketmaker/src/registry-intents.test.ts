@@ -23,6 +23,7 @@ import {
 import { protocolV2Config } from "./protocol-v2-config.js";
 import {
   RegistryStatus,
+  encodeRegistryFill,
   kitRegistryPolicy,
   registryFillArgs,
   registryPostArgs,
@@ -237,7 +238,8 @@ function takerAccepts(r: Rig, managed: ManagedOrder, log: RegistryIntentLog) {
   );
   const args = registryFillArgs(managed);
   assert.equal(args.intentId, intent.intentId);
-  assert.ok(fill.data.includes(args.intentId.slice(2)), "fill names it");
+  // The mined call carries exactly the arguments checked below.
+  assert.equal(fill.data, encodeRegistryFill(args), "the mined calldata");
   return verifyOrderFilled(
     {
       maker: wireAccount(r.h.maker.address),
@@ -576,6 +578,7 @@ void describe("the registry side with the book down", () => {
         )
         .map(([id]) => id);
     const startCalls = bookCalls();
+    const readsPerTick: number[] = [];
     const minOpen: number[] = [];
     let maxQuotes = 0;
     const before = new Set(r.h.state.all().map((o) => o.id));
@@ -593,7 +596,9 @@ void describe("the registry side with the book down", () => {
           r.h.state.upsert(o);
         }
       }
+      const ticked = bookCalls();
       await r.h.engine.tick();
+      readsPerTick.push(bookCalls() - ticked);
       await r.publisher.pump();
       if (i % 4 === 3) {
         r.chain.mine();
@@ -623,6 +628,11 @@ void describe("the registry side with the book down", () => {
     assert.equal(repriced.length, 4);
     assert.deepEqual(cancelled.sort(), [...repriced].sort(), "reprice cancels");
     assert.ok(bookCalls() > startCalls, "the book was asked");
+    assert.deepEqual(
+      [...new Set(readsPerTick)],
+      [1],
+      "one look at the book per tick, from the first tick of the outage",
+    );
     assert.ok(
       r.h.logs.some((line) => line.includes("withdrawn without the book")),
     );

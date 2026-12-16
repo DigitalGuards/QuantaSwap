@@ -293,9 +293,13 @@ intent), and locks only after its own confirmation depth.
 
 Timing (blocks are 60 seconds). The kit sends `fill` about 5 to 10 seconds
 after its node has the request's block, and within about 30 seconds when the
-book hangs (one book timeout per pass). The fill lands in the next block or
-the one after. A request therefore needs the full 120-second life, signed
-right before it is sent, and an order with more than about 4 minutes left.
+book hangs (one 20-second book timeout in the pass that is running). Each
+swap taken on the book and still in progress adds one more book timeout to
+that pass. When eight registry transactions already wait to be mined, or a
+stuck nonce is being cleared, the fill waits for a block; fills go first in
+the queue. The fill lands in the next block or the one after. A request
+therefore needs the full 120-second life, signed right before it is sent,
+and an order with more than about 4 minutes left.
 
 Maker-side risks, accepted for stage 2:
 
@@ -315,8 +319,9 @@ meantime goes unanswered.
 
 ### With the book down
 
-With posting on, the registry side of the ladder runs without the book.
-Quotes are still signed and posted on schedule. A reprice or drain withdraws a
+With posting on (`MM_REGISTRY_POST=true`, with `MM_REGISTRY_INTENTS` on or
+off), the registry side of the ladder runs without the book. Quotes are still
+signed and posted on schedule. A reprice or drain withdraws a
 quote with a signed cancellation and cancels it on chain when more than 3
 minutes are left, and a refresh near expiry posts the replacement. Requests
 posted on chain are answered when `MM_REGISTRY_INTENTS` is on, and swaps

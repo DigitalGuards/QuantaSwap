@@ -630,9 +630,9 @@ The maker publishes from its own QRL account.
 Before it sends a payload the kit runs it through the same reader checks as
 the book server (`src/registry-payload.ts`); a payload that would fail them is
 not sent. A fill that answers a request posted on chain is also checked
-against that request, as its taker checks it. Every QRL transaction of the maker account, the HTLC sends
-included, takes its nonce from one shared, serialized lane while the registry
-is on. Sent transactions, their hashes, blocks and states are journalled next
+against that request, as its taker checks it. Every QRL transaction of the
+maker account, the HTLC sends included, takes its nonce from one shared,
+serialized lane while the registry is on. Sent transactions, their hashes, blocks and states are journalled next
 to the state file (`<MM_STATE_FILE>.registry`), so a restart neither posts an
 order twice nor forgets a cancel. A transaction the node dropped is signed
 again, one stuck in the pool for 5 minutes is replaced with a 25% higher fee
@@ -728,11 +728,19 @@ orders it posted:
 Timing. The kit sends the fill about 5 to 10 seconds after its node has the
 request's block: one read every 5 seconds, then an immediate pass of the
 engine and the publisher (a request read during a pass gets another pass
-right after it). With a book that hangs, each pass waits once for the book's
-timeout (`MM_NET_TIMEOUT_MS`, 20 seconds), so the fill goes out within about
-30 seconds. The fill then lands in the next block or the one after. A taker should sign its request right before sending it, with the
-full 120-second life, and pick orders with more than about 4 minutes of life
-left.
+right after it). Three things add to this:
+
+- A book that hangs costs one book timeout (`MM_NET_TIMEOUT_MS`, 20 seconds)
+  in the pass that is running, so the fill goes out within about 30 seconds.
+- Each swap taken on the book that is still in progress adds one more book
+  timeout to that pass, since such a swap keeps reading the book.
+- When eight registry transactions already wait to be mined, or a stuck
+  nonce is being cleared, the fill waits for a block. Fills go first in the
+  queue.
+
+The fill then lands in the next block or the one after. A taker should sign
+its request right before sending it, with the full 120-second life, and pick
+orders with more than about 4 minutes of life left.
 
 Risks to the maker. Requests are read at depth 0, so a reorg can remove a
 request the kit already answered. A fill counts as final once mined, so a
@@ -748,7 +756,8 @@ confirmations). A proposal sent to the book for it meanwhile gets no answer.
 ### With the order book down
 
 With posting on, the registry side of the ladder goes on by itself while the
-order book does not answer.
+order book does not answer. This holds for every maker with
+`MM_REGISTRY_POST=true`, with `MM_REGISTRY_INTENTS` on or off.
 
 - What continues: quotes are signed on schedule and posted on chain. A
   reprice or a drain withdraws a quote with a signed cancellation, and the
@@ -761,9 +770,10 @@ order book does not answer.
   backoff, at most 5 minutes) and the signed cancellations of those it
   listed. A withdrawn quote the book never listed leaves the state at its
   signed expiry.
-- Each tick asks the book once while it is down, so a book that hangs costs
-  one timeout a tick. The other quotes skip their read and count as book
-  errors in `/health`, as before.
+- Each tick asks the book once for its quotes while the book is down, so a
+  book that hangs costs one timeout a tick. The other quotes skip their read
+  and count as book errors in `/health`, as before. Swaps taken on the book
+  that are still in progress read it each tick, as before.
 
 With posting off, the kit behaves as before: quotes wait for the book and
 leave at their signed expiry.

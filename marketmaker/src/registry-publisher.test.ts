@@ -59,8 +59,16 @@ async function rig(
     lifetimeS?: number;
   } = {},
 ): Promise<Rig> {
+  // The engine gets the registry hooks the daemon gives it whenever the
+  // publisher is on; requests posted on chain stay off here.
+  const live: { publisher?: RegistryPublisher } = {};
   const h = await makerHarness({
     env: { MM_ORDER_LIFETIME_S: String(options.lifetimeS ?? 1800) },
+    engineRegistry: {
+      canRecordFill: (orderId) =>
+        live.publisher?.canRecordFill(orderId) ?? false,
+      fillState: (orderId) => live.publisher?.fillState(orderId) ?? "none",
+    },
   });
   const chain = new FakeRegistryChain(h.maker.address, h.clock);
   const lane = new QrlNonceLane(() => Promise.resolve(chain.pendingCount()));
@@ -76,7 +84,7 @@ async function rig(
     minPostLifeS: registryPostLifeS(options.confirmations ?? 3, 90, 15),
   };
   let writeFailure = false;
-  const make = (): RegistryPublisher =>
+  const build = (): RegistryPublisher =>
     new RegistryPublisher({
       cfg,
       chain,
@@ -98,6 +106,10 @@ async function rig(
         h.health.markRegistry(info);
       },
     });
+  const make = (): RegistryPublisher => {
+    live.publisher = build();
+    return live.publisher;
+  };
   const r: Rig = {
     h,
     chain,

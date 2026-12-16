@@ -891,7 +891,12 @@ export function createMakerEngine(deps: EngineDeps): MakerEngine {
       } catch (error) {
         if (!(error instanceof OrderBookUnavailableError)) throw error;
         bookError = error;
-        if (registry !== undefined) bookUnavailable = true;
+        // This failed read is the tick's one look at the book: the quotes
+        // after it go on without the book until the next tick.
+        if (registry !== undefined) {
+          bookUnavailable = true;
+          bookProbedInTick = true;
+        }
       }
     }
     if (view !== null) persistAuthenticatedFillObservation(managed, view);
