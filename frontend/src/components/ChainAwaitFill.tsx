@@ -3,8 +3,9 @@ import { formatUnits } from "ethers";
 import { ETH_ASSETS, QRL_LEG } from "@/config";
 import { saveActiveSwap, type ActiveSwap } from "@/lib/activeSwap";
 import { REGISTRY_POLL_MS, registryRpc } from "@/lib/chainBook";
-import { ChainAnswerReader } from "@/lib/chainTake";
+import { CHAIN_ANSWER_GRACE_S, ChainAnswerReader } from "@/lib/chainTake";
 import { shortAddr } from "@/lib/htlc";
+import { REGISTRY_TERM_LIMITS } from "@/lib/registry-payload";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/UI/Card";
 import { Button } from "@/components/UI/Button";
 
@@ -14,11 +15,32 @@ interface Props {
   onAbort: (reason: string | null) => void;
 }
 
+/** Seconds as m:ss. */
+const clock = (seconds: number): string => {
+  const s = Math.max(0, seconds);
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
+};
+
 /** Taker-side waiting room for a request sent on the QRL chain. The maker's
- *  answer is read from the order registry on the QRL chain. Nothing is
- *  locked on either chain yet, so leaving is always safe. */
+ *  answer is read from the order registry on the QRL chain. A maker that
+ *  fills the request locks its leg for this taker right away, so the taker
+ *  cannot leave while an answer can still come: once the chain shows no
+ *  answer past the request's expiry and the answer grace, the reader ends
+ *  the request itself. Leave opens only for a chain that stays unreadable,
+ *  once no fill of this request could still be locked against. */
 export function ChainAwaitFill({ swap, onReady, onAbort }: Props) {
   const [error, setError] = useState<string | null>(null);
+  const expiresAt = swap.chainTake?.intentExpiresAt;
+  // The reader waits for the maker's answer until the chain is past this.
+  const answerEndsAt = expiresAt === undefined ? 0 : expiresAt + CHAIN_ANSWER_GRACE_S;
+  // Any fill of this request is issued before the request expires and must
+  // be locked against before its respondBy, at most 900 s later. Past that,
+  // leaving strands nothing that staying could save, so Leave opens even
+  // when the chain cannot be read.
+  const latestLeaveAt =
+    expiresAt === undefined ? 0 : expiresAt + REGISTRY_TERM_LIMITS.maxFillResponseS;
+  const [nowS, setNowS] = useState(() => Math.floor(Date.now() / 1000));
+  const canLeave = nowS >= latestLeaveAt;
   // The callbacks change on every render of the page; the reader and its
   // cursor must not.
   const handlers = useRef({ onReady, onAbort });
@@ -54,6 +76,12 @@ export function ChainAwaitFill({ swap, onReady, onAbort }: Props) {
       clearInterval(t);
     };
   }, [swap]);
+
+  useEffect(() => {
+    if (canLeave) return undefined;
+    const t = setInterval(() => setNowS(Math.floor(Date.now() / 1000)), 1000);
+    return () => clearInterval(t);
+  }, [canLeave]);
 
   // The taker sends the responder leg (toAmount) and receives the initiator
   // leg (fromAmount).
@@ -104,11 +132,24 @@ export function ChainAwaitFill({ swap, onReady, onAbort }: Props) {
           </p>
         ) : null}
         {error ? <p className="text-sm text-amber-400">{error}</p> : null}
-        <Button variant="outline" size="sm" onClick={() => onAbort(null)}>
+        <Button
+          variant="outline"
+          size="sm"
+          disabled={!canLeave}
+          onClick={() => {
+            if (canLeave) onAbort(null);
+          }}
+        >
           Leave
         </Button>
         <p className="text-xs text-muted-foreground">
-          Leaving ends this match for good. The maker can post a new order.
+          {canLeave
+            ? "Leaving ends this match for good. The maker can post a new order."
+            : nowS < answerEndsAt
+              ? `This page waits ${clock(answerEndsAt - nowS)} more for the maker's answer. An answer locks the maker's funds for you, so you cannot leave yet. If none comes, this page ends the request after checking the QRL chain.`
+              : error !== null
+                ? `You cannot leave until this page has checked the QRL chain for the maker's answer. If the chain stays unreadable, you can leave in ${clock(latestLeaveAt - nowS)}.`
+                : "Checking the QRL chain for the maker's answer. If there is none, this page ends the request by itself."}
         </p>
       </CardContent>
     </Card>
