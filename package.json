@@ -29,6 +29,7 @@
     "ethers": "^6.13.4"
   },
   "overrides": {
-    "@theqrl/mldsa87": "2.2.1"
+    "@theqrl/mldsa87": "2.2.1",
+    "ws": "8.23.3"
   }
 }
