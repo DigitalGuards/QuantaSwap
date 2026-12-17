@@ -173,6 +173,36 @@ void describe("last look at the price before a fill", () => {
     }
   });
 
+  void it("never selects a proposal that lapsed while the price was fetched", async () => {
+    const { h, market } = await ladder();
+    try {
+      const ask = openAsk(h);
+      // The proposal is issued with the order and expires 120 s later, 10 s
+      // after this tick starts; the source answers after 15 s, so the
+      // proposal lapses during that fetch.
+      const issuedAt = h.now;
+      h.advance(110);
+      market.hangS = 15;
+      propose(h, ask, "taker", { issuedAt });
+      await h.engine.tick();
+
+      assert.equal(market.fetches, 2, "the last look fetched the price");
+      const row = h.book.orders.get(ask);
+      assert.equal(row?.status, "open", "the order stays listed");
+      assert.equal(row.fill, null, "no fill signed");
+      assert.equal(
+        h.state.all().find((o) => o.id === ask)?.protocol?.selectedIntent,
+        undefined,
+        "no selection on disk",
+      );
+      assert.ok(
+        h.logs.some((l) => l.includes("proposal lapsed during the last look")),
+      );
+    } finally {
+      await h.close();
+    }
+  });
+
   void it("leaves the proposal on the book while the feed is down and fills once a fresh price comes", async () => {
     const { h, market } = await ladder();
     try {

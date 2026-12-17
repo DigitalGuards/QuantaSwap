@@ -1310,26 +1310,28 @@ export function createMakerEngine(deps: EngineDeps): MakerEngine {
           }
           bookUnavailable = true;
         }
-        const selectedNow = earliestValidFillIntent(
-          candidates,
-          protocol.orderDigest,
-          nowS(),
-          (candidate) =>
-            verifyFillIntentV1(
-              candidate.intent,
-              candidate.auth,
-              protocol.orderDigest,
-              {
-                now: nowS(),
-                orderIssuedAt: protocol.orderAuth.issuedAt,
-                orderExpiresAt: protocol.orderAuth.expiresAt,
-                // A made-to-size order answers its two named accounts only.
-                ...(managed.request === undefined
-                  ? {}
-                  : { allowedTaker: allowedTakerOf(protocol.order) }),
-              },
-            ),
-        );
+        const chooseProposal = () =>
+          earliestValidFillIntent(
+            candidates,
+            protocol.orderDigest,
+            nowS(),
+            (candidate) =>
+              verifyFillIntentV1(
+                candidate.intent,
+                candidate.auth,
+                protocol.orderDigest,
+                {
+                  now: nowS(),
+                  orderIssuedAt: protocol.orderAuth.issuedAt,
+                  orderExpiresAt: protocol.orderAuth.expiresAt,
+                  // A made-to-size order answers its two named accounts only.
+                  ...(managed.request === undefined
+                    ? {}
+                    : { allowedTaker: allowedTakerOf(protocol.order) }),
+                },
+              ),
+          );
+        let selectedNow = chooseProposal();
         if (selectedNow === null) {
           // No valid book proposal: a request posted on chain comes next.
           if (quote !== undefined && !quote.withdrawn) {
@@ -1385,6 +1387,15 @@ export function createMakerEngine(deps: EngineDeps): MakerEngine {
         }
         if (look.kind === "reprice") {
           await repriceOffBook(managed, look.mid, " at the last look");
+          return view;
+        }
+        // The fetch can take seconds: choose again, so a proposal that
+        // lapsed meanwhile never reaches disk.
+        selectedNow = chooseProposal();
+        if (selectedNow === null) {
+          log(
+            `order ${short(managed.id)} proposal lapsed during the last look`,
+          );
           return view;
         }
 
