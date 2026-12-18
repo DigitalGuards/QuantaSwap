@@ -66,9 +66,9 @@
     "follow-redirects": "1.16.2",
     "socket.io-parser": "4.2.7",
     "undici": "7.30.5",
-    "ws": "8.23.3",
+    "ws": "8.23.4",
     "@walletconnect/jsonrpc-ws-connection": {
-      "ws": "7.5.15"
+      "ws": "7.5.16"
     },
     "@metamask/utils": {
       "uuid": "11.1.1",
