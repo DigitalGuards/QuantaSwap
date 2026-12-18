@@ -15,6 +15,9 @@ https://shorscan.com. The Sepolia leg keeps HTLCv3 at
 | Contract | Chain ID | Address | Block | Deploy transaction |
 |---|---|---|---|---|
 | HTLCv3 | `32382` | `QcAC6eAf38fce69AbEDbfF7788024e8dA08645f605a05A0097863eFd5b30bE4D3455672e9Fc34741A7A69A64a99Aa2ef426850e8f1A47037ecBB9789B0235552d` | 1269 | `0x14cc4e64eaf8cec9f6777ab3858f883db865a8c35fe0fbed20e9a8cde0380481c5bb82550ea2caff19641fad515ca13ae923ecea02d56bbbacb13d7e9cca2080` |
+| OrderRegistry (batches) | `32382` | `Q80739C30C7AdB2BB96Dd5960CcecB07FfFfd4c86613efD807218319a16E9d9B032002B7Ec9f1C6756059429f635E8278a663b90ADF0c2026a6912556f2EBaf2C` | 7409 | `0xaad370095f9fb71c9f41b3110969e4f4de9e47cde5fed41f997b0a68c5d229f5f87b8795e0a0294f701bd0938ebb08e3aec7f4d6b54f9f0ae03c5d1c180b7448` |
+| OrderRegistry (batches), second instance | `32382` | `Q3634b19188E238d888125c6cF29fBDb298a0e34103cC0DBD39f39766137Bc333d0201f59518fDef497533574B7e565f795205f65D48FE50ecE5208344ff9dC94` | 9827 | `0x3c978038b86d72713c31bea4662c9c23bfdc6db324373fb3d1062b4807d6eb1025f3e9befbf0d3d65441e1050bb791ea39cf18d0f0639b36be121e34b23b5524` |
+| OrderRegistry, first instance (no batch calls) | `32382` | `QfFf52aa5ad8736777207a57EF6cbC658e9883b928C1833938257a54C0Bb3B8f3ADe62663220E2c41FD5BD9f2f7F043f963aF729B6815c0d56682fF7e0782A64C` | 3682 | `0x9b786fb0b5d14cacee95dee3a995c565ec1a7298d62627df18fe88d026a0d59d85e953958502ecd45816cb75631e4b4414d164d67b93c447a2e042bb405f51be` |
 
 - HTLCv3 was deployed by the same account as on the previous network (`Q6153D37f...be3298`)
   at the same nonce, so its address is identical to the previous network's HTLCv3. Block 1269
@@ -32,6 +35,71 @@ https://shorscan.com. The Sepolia leg keeps HTLCv3 at
   market maker's state fingerprint and the page's local storage keys carry both values as well:
   a maker state file or a browser swap record of the previous network is refused or left
   untouched, and needs fresh state on RC1.
+- OrderRegistry with batch calls on RC1: source from dev `9865d0c` (#190: `postMany` and
+  `cancelMany`, up to 32 entries each, all or nothing; every other call, event and check as in
+  `910e5b7`), Hyperion `0.4.0+commit.52ac0409`, `viaIR: true`, optimizer 200 runs. QRVM-512
+  runtime 3,079 bytes, SHA-256
+  `79c7b3c34bc34ace896f14cb2418d522865d850406674086dc5cc39b5d77d353`. Deployed on 16 Dec 2026
+  in block 7409 by the same account (`Q6153D37f...be3298`) with `scripts/smoke-registry-qrl.js`;
+  `getCode` is empty at block 7408 and equals the artifact from block 7409. The smoke passed with
+  real canonical payloads and a separate taker account: post, intent, fill, cancel, a `postMany`
+  of 20 orders and a `cancelMany` of the same 20, and announce. Every event was found by its
+  64-byte topics and checked with the reader rules; the book reader accepted the 20 batch orders
+  in log order. The `postMany` input is 38,788 bytes; the signed transaction is about 46 KB,
+  inside the node's 128 KB limit.
+- The batch instance is verified on https://shorscan.com since 2026-12-16: the explorer compiled
+  the same source with the same compiler and settings and matched the deployed code, and its
+  Read tab answers `MAX_BATCH()` with 32.
+- Gas on RC1, batch instance, real payload sizes: deploy 717,706; `post` (OrderV2, 1,627 B)
+  88,687; `intent` (FillIntentV2, 1,317 B) 63,731; `fill` (FillV2, 1,628 B) 74,629; `cancel`
+  29,050; `postMany` of 20 such orders 1,375,263 (68,763 per order); `cancelMany` of 20
+  177,230 (8,861 per order); `announce` (32 B) 26,555.
+- Second OrderRegistry instance with batch calls, deployed on 18 Dec 2026 in block 9827 by the
+  same account (`Q6153D37f...be3298`) with `scripts/smoke-registry-qrl.js`, from dev `99bda85`,
+  whose `OrderRegistry.hyp` is unchanged since `9865d0c`. Same compiler and settings, same
+  runtime (3,079 bytes, SHA-256 `79c7b3c3...d353`), so the kit's code check accepts both. The
+  readers list every maker of an instance, so a second instance keeps a second set of orders
+  apart from the first. `getCode` is empty at block 9826 and equals the artifact from block
+  9827. The smoke passed with the same steps and gas as above (`postMany` of 20: 1,375,275).
+  Verified on https://shorscan.com since 2026-12-18.
+- First OrderRegistry instance on RC1, without batch calls. It has no upgrade path and stays on
+  chain; readers and makers move to the batch instance above. Source from dev `910e5b7` (#180:
+  `OrderFilled` names its last field
+  `fillData`, `intent()` refuses a zero order id, unsigned payloads; `docs/ORDER_REGISTRY.md`
+  lists the changes), Hyperion `0.4.0+commit.52ac0409`, `viaIR: true`, optimizer 200 runs.
+  QRVM-512 runtime 2,410 bytes, SHA-256
+  `78916c3e70223f96995552526b0d24e826abb23db28175274a872d9d3a4cf654`. Deployed on 14 Dec 2026
+  by the same account (`Q6153D37f...be3298`) with `scripts/smoke-registry-qrl.js`; `getCode`
+  equals the artifact. The smoke passed with real canonical payloads and a separate taker
+  account: post, intent, fill, cancel and announce, each event found by its 64-byte topics and
+  checked with the reader rules, and four near-miss accounts read an empty record. Clients do
+  not read it yet.
+- OrderRegistry is verified on https://shorscan.com since 2026-12-16: the explorer compiled the
+  same source with the same compiler and settings and matched the deployed code.
+- Gas on RC1, real payload sizes: deploy 573,870; `post` (OrderV2, 1,627 B) 88,586; `intent`
+  (FillIntentV2, 1,317 B) 63,668; `fill` (FillV2, 1,628 B) 74,627; `cancel` 28,992; `announce`
+  (32 B) 26,469.
+
+## OrderRegistry on the QRL 2.0 test network, deployed 2026-12-11 (previous network)
+
+Deployed on chain 3151910 only; there is no RC1 deployment.
+
+`contracts/hyperion/OrderRegistry.hyp` from dev `dd18cba` (#176), the previous source: the
+current source differs (see the RC1 section above), so this instance's ABI and runtime are not
+the current artifact's. Its ABI names the last `OrderFilled` field `fill`; the event signature
+and topic 0 are the same as the current source's. Model in `docs/ORDER_REGISTRY.md`. Clients do
+not read it yet.
+
+- QRL target: Hyperion `0.4.0+commit.52ac0409`, `viaIR: true`, optimizer 200 runs. QRVM-512
+  runtime 2,393 bytes, SHA-256 `ad2e3a4391ebc9d0aed7cace1786915f198cef682542ed58203e92df24be597b`.
+- Deployed in block 3827 of chain `3151910` by the faucet account (`Q6153D37f...be3298`), with
+  `scripts/smoke-registry-qrl.js`:
+  `QBFe68340591f82a68C2258FA2cE7C02Be21E5fc7Bb71615B56a509db4985e863D9243B74da6335C065e257A01d40354653E551907338DBDc7A6b342ea2274437`.
+- `getCode` equals the artifact built from dev `dd18cba`. The smoke passed: post, intent, fill,
+  cancel and announce, each event found by its 64-byte topics, and accounts sharing only the
+  poster's low 20, low 32 or high 32 bytes read an empty record.
+- An earlier instance from the pre-review source (block 3817, `Q5BB1d238...Aca0065`) has a
+  different `fill` signature. Do not use it.
 
 ## QRL 2.0 test network with 512-bit hashes, QRL leg deployed 2026-12-08 (previous network, superseded by RC1)
 
