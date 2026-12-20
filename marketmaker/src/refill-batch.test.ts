@@ -123,7 +123,7 @@ async function step(r: Rig, ticks = 1): Promise<void> {
 type PairKey = string;
 const pairOf = (m: ManagedOrder): PairKey => `${m.asset} ${m.direction}`;
 
-/** Listings that hold a rung: signed, untaken, not withdrawn. */
+/** Listings that hold a rung: signed, with no take and no withdrawal. */
 function idle(h: MakerHarness): ManagedOrder[] {
   return h.state
     .all()
@@ -380,6 +380,19 @@ void describe("MM_REFILL_BATCH rounds", () => {
     assert.ok(auth !== undefined);
     assert.equal(auth.expiresAt, firstExpiry);
     assert.equal(auth.issuedAt, r.h.now);
+    // The book listing and the registry post carry the signed expiry.
+    const adoptedId = adopted[0]?.id ?? "";
+    assert.equal(
+      r.h.book.orders.get(adoptedId)?.signed.auth.expiresAt,
+      firstExpiry,
+    );
+    r.chain.mine();
+    r.chain.advanceBlocks(3);
+    await r.pump();
+    assert.equal(
+      r.chain.statuses.get(`0x${adoptedId}`)?.expiresAt,
+      BigInt(firstExpiry),
+    );
 
     // Too little life left for a batch: a full lifetime.
     const threshold = minPostLifeS + BATCH_MIN_LIFE_S + TICK_S;
@@ -438,6 +451,30 @@ void describe("MM_REFILL_BATCH rounds", () => {
     await step(r);
     assert.equal(r.h.state.relistAfterFill().length, 0);
     assert.equal(count(r.h, "ETH eth->qrl"), 4);
+  });
+
+  void it("reposts a ladder withdrawn just before a crash as one round after the restart", async () => {
+    const r = await rig();
+    await step(r);
+    const first = r.h.state.all();
+    assert.equal(first.length, 8);
+    // The refresh withdrew every rung, and the process stopped before its
+    // refill ran.
+    for (const o of first) {
+      r.h.state.delete(o.id);
+      r.h.book.dropOrder(o.id);
+    }
+    r.h.restart();
+    await step(r);
+    const back = idle(r.h);
+    assert.equal(back.length, 8);
+    assert.equal(
+      new Set(back.map((o) => o.protocol?.orderAuth.issuedAt)).size,
+      1,
+    );
+    const posts = postTxs(r);
+    const txs = new Set(back.flatMap((o) => posts.get(`0x${o.id}`) ?? []));
+    assert.equal(txs.size, 1, "one postMany for the round");
   });
 
   void it("holds the round while a pair cannot post and refills it in one tick once freed", async () => {
