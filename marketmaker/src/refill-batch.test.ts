@@ -323,9 +323,9 @@ void describe("MM_REFILL_BATCH rounds", () => {
     const first = r.h.state.all();
     assert.equal(first.length, 8);
     const expiry = first[0]?.protocol?.orderAuth.expiresAt ?? 0;
-    // The next tick starts with exactly the lead plus one tick of life left:
-    // not due yet by the tick's clock.
-    r.h.advance(expiry - r.h.now - r.h.cfg.orderRefreshLeadS - 2 * TICK_S);
+    // The next tick starts with exactly the lead plus two ticks of life
+    // left: not due yet by the tick's clock, which keeps one tick of margin.
+    r.h.advance(expiry - r.h.now - r.h.cfg.orderRefreshLeadS - 3 * TICK_S);
     // A slow book: its first four reads each take a second.
     let slow = 4;
     r.h.book.beforeCall = (method) => {

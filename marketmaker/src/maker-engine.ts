@@ -433,15 +433,16 @@ export function createMakerEngine(deps: EngineDeps): MakerEngine {
   ): number | null {
     const lifeLeftS = protocol.orderAuth.expiresAt - nowS();
     if (refillBatch && tickClockS !== undefined) {
-      // MM_REFILL_BATCH: judged at the tick's clock reading, so rungs that
-      // share an expiry are due in the same tick whatever the tick's own
-      // awaits cost. A tick running long still withdraws a rung whose real
-      // life left fell below the lead, which keeps the fill's 60 s.
+      // MM_REFILL_BATCH: judged at the tick's clock reading with one more
+      // tick of margin, so rungs that share an expiry are withdrawn in the
+      // same tick while the tick's own awaits take less than a tick. The
+      // real clock keeps today's rule (lead plus one tick), so a rung never
+      // stays longer than without the setting; at most one tick less.
       const tickLifeS = protocol.orderAuth.expiresAt - tickClockS;
       if (
         managed.request !== undefined ||
-        (tickLifeS >= cfg.orderRefreshLeadS + tickS &&
-          lifeLeftS >= cfg.orderRefreshLeadS)
+        (tickLifeS >= cfg.orderRefreshLeadS + 2 * tickS &&
+          lifeLeftS >= cfg.orderRefreshLeadS + tickS)
       ) {
         return null;
       }
