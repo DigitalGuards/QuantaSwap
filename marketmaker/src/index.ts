@@ -379,6 +379,15 @@ async function main(): Promise<void> {
     );
   }
   health.markRuntimeVerified();
+  if (cfg.requestMode === null) {
+    log(
+      !cfg.refillBatch
+        ? "refill batch off: the ladder refills one listing per pair and direction per tick"
+        : cfg.registry === null
+          ? "refill batch inactive: MM_REFILL_BATCH needs MM_REGISTRY_ADDRESS; the ladder refills one listing per pair and direction per tick"
+          : "refill batch on: missing listings of a pair are signed in one tick and posted together; a listing a taker took comes back one per tick",
+    );
+  }
   if (cfg.drain)
     log(
       "drain mode active: cancelling open listings and posting no replacements",

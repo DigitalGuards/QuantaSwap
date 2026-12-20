@@ -69,7 +69,10 @@ import {
   type SignedFillV1,
 } from "./protocol-signing.js";
 import { isRegistryPublishable } from "./registry-calls.js";
-import type { RegistryFillState } from "./registry-publisher.js";
+import {
+  BATCH_MIN_LIFE_S,
+  type RegistryFillState,
+} from "./registry-publisher.js";
 import { decideFillSelection } from "./request-policy.js";
 import {
   countInFlight,
@@ -81,6 +84,7 @@ import {
   StateFilePoisonedError,
   StateLeaseLostError,
   StateLeaseUnverifiableError,
+  type RelistMark,
   type StateFile,
 } from "./state.js";
 import type { MakerHealth } from "./health.js";
@@ -202,6 +206,14 @@ export function createMakerEngine(deps: EngineDeps): MakerEngine {
   }
 
   const registry = deps.registry;
+  // MM_REFILL_BATCH: only with the registry on, where the publisher batches
+  // what one tick stores.
+  const refillBatch =
+    cfg.refillBatch && cfg.registry !== null && registry !== undefined;
+  const tickS = Math.ceil(cfg.tickMs / 1000);
+  // MM_REFILL_BATCH: the clock reading of the running tick, so siblings due
+  // within one tick are withdrawn in that tick together.
+  let tickClockS: number | undefined;
   // The publisher sends a fill no later than two slots before its response
   // deadline; a request is taken only while a tick more is left on top.
   const REGISTRY_FILL_LEAD_S =
@@ -420,6 +432,21 @@ export function createMakerEngine(deps: EngineDeps): MakerEngine {
     protocol: ManagedProtocolV1,
   ): number | null {
     const lifeLeftS = protocol.orderAuth.expiresAt - nowS();
+    if (refillBatch && tickClockS !== undefined) {
+      // MM_REFILL_BATCH: judged at the tick's clock reading, so rungs that
+      // share an expiry are due in the same tick whatever the tick's own
+      // awaits cost. A tick running long still withdraws a rung whose real
+      // life left fell below the lead, which keeps the fill's 60 s.
+      const tickLifeS = protocol.orderAuth.expiresAt - tickClockS;
+      if (
+        managed.request !== undefined ||
+        (tickLifeS >= cfg.orderRefreshLeadS + tickS &&
+          lifeLeftS >= cfg.orderRefreshLeadS)
+      ) {
+        return null;
+      }
+      return lifeLeftS;
+    }
     if (
       managed.request !== undefined ||
       lifeLeftS >= cfg.orderRefreshLeadS + Math.ceil(cfg.tickMs / 1000)
@@ -427,6 +454,21 @@ export function createMakerEngine(deps: EngineDeps): MakerEngine {
       return null;
     }
     return lifeLeftS;
+  }
+
+  /** Persist a ladder listing's fill proof. With MM_REFILL_BATCH the same
+   *  write marks its rung, which then comes back at the paced rate. */
+  function persistLadderFill(managed: ManagedOrder): void {
+    if (refillBatch && managed.request === undefined) {
+      state.upsertTaken(managed, {
+        orderId: managed.id,
+        asset: managed.asset,
+        direction: managed.direction,
+        level: managed.level,
+      });
+      return;
+    }
+    state.upsert(managed);
   }
 
   function requireMakerToken(managed: ManagedOrder): string {
@@ -670,7 +712,7 @@ export function createMakerEngine(deps: EngineDeps): MakerEngine {
       issuedAt,
       respondBy,
     );
-    state.upsert(managed);
+    persistLadderFill(managed);
     log(
       `order ${short(managed.id)} signed the fill of a request posted on chain; the registry sends it`,
     );
@@ -1464,7 +1506,7 @@ export function createMakerEngine(deps: EngineDeps): MakerEngine {
           respondBy,
         );
         if (managed.request === undefined) {
-          state.upsert(managed);
+          persistLadderFill(managed);
         } else {
           // The fill spends the hour and day budgets, so the log entry and
           // the proof reach disk in one write.
@@ -1937,6 +1979,188 @@ export function createMakerEngine(deps: EngineDeps): MakerEngine {
     return view;
   }
 
+  /** The ladder's balances for one refill: native coin on each leg and each
+   *  configured token on the Ethereum leg. */
+  interface RefillFunds {
+    balances: Record<LegKey, bigint>;
+    tokenBalances: Map<AssetSymbol, bigint>;
+  }
+
+  /** The quote of one rung and the inputs of its post decision. Logs once
+   *  when the pair direction turns too thin to quote, and once when it is
+   *  funded again. */
+  function rungDecision(args: {
+    asset: AssetSymbol;
+    direction: Direction;
+    level: number;
+    mid: bigint;
+    myOpenCount: number;
+    inflight: number;
+    funds: RefillFunds;
+  }): {
+    quote: ReturnType<typeof levelQuote>;
+    refillInput: Parameters<typeof shouldPost>[0];
+  } {
+    const { asset, direction, level, mid, myOpenCount, inflight, funds } = args;
+    const { balances, tokenBalances } = funds;
+    const info = assetInfo(asset);
+    const policy = cfg.assetPolicies.get(asset);
+    if (policy === undefined) throw new Error(`${asset} has no ladder policy`);
+    const fromLeg = initiatorLeg(direction);
+    const quote = levelQuote({
+      direction,
+      level,
+      baseUnits: policy.baseUnits,
+      midPriceMilli: mid,
+      stepBps: cfg.levelStepBps,
+      assetDecimals: info.decimals,
+    });
+    // From-side inventory is the asset's ERC-20 balance when the maker
+    // escrows a token, native coin otherwise. The ETH native balance is
+    // always the gas budget for a token pair's ETH-leg actions (approve,
+    // lockToken, claim), so it must hold its reserve even when the
+    // listed inventory is a token.
+    const fromToken = direction === "eth->qrl" && info.tokenAddress !== null;
+    const balanceWei = fromToken
+      ? (tokenBalances.get(asset) ?? 0n)
+      : balances[fromLeg];
+    const reserveWei = fromToken
+      ? policy.reserveUnits
+      : fromLeg === "eth"
+        ? cfg.ethReserveWei
+        : cfg.qrlReserveWei;
+    const [gasBalanceWei, gasReserveWei] =
+      info.tokenAddress !== null
+        ? [balances.eth, cfg.ethReserveWei]
+        : [balanceWei, reserveWei];
+    const refillInput = {
+      direction,
+      myOpenCount,
+      ordersPerDirection: policy.ordersPerDirection,
+      ordersPerLevel: cfg.ordersPerLevel,
+      inflightCount: inflight,
+      maxInflight: cfg.maxInflight,
+      balanceWei,
+      reserveWei,
+      orderWei: BigInt(quote.fromAmount),
+      gasBalanceWei,
+      gasReserveWei,
+    };
+    const shortKey = `${asset} ${direction}`;
+    if (inventoryShort(refillInput)) {
+      if (!underfunded.has(shortKey)) {
+        underfunded.add(shortKey);
+        const fromSymbol = direction === "eth->qrl" ? asset : "QRL";
+        const fromDecimals = direction === "eth->qrl" ? info.decimals : 18;
+        const needed = reserveWei + BigInt(quote.fromAmount);
+        const reasons: string[] = [];
+        if (balanceWei < needed) {
+          reasons.push(
+            `${fromSymbol} ${fmtUnits(balanceWei, fromDecimals)} below ${fmtUnits(needed, fromDecimals)} ` +
+              `(rung ${level} listing plus reserve)`,
+          );
+        }
+        if (info.tokenAddress !== null && gasBalanceWei < gasReserveWei) {
+          reasons.push(
+            `ETH gas ${fmtUnits(gasBalanceWei, 18)} below reserve ${fmtUnits(gasReserveWei, 18)}`,
+          );
+        }
+        log(
+          `${shortKey} not quoting: ${reasons.join("; ")}; fund the wallet or lower the order size`,
+        );
+      }
+    } else if (!fundsShort(refillInput) && underfunded.delete(shortKey)) {
+      log(`${shortKey} funded again; quoting resumes`);
+    }
+    return { quote, refillInput };
+  }
+
+  /** A signed ladder listing, ready to persist. `createdAt` defaults to a
+   *  clock reading taken after signing. */
+  function signListing(args: {
+    asset: AssetSymbol;
+    direction: Direction;
+    level: number;
+    mid: bigint;
+    quote: ReturnType<typeof levelQuote>;
+    issuedAt: number;
+    expiresAt: number;
+    createdAt?: number;
+  }): ManagedOrder {
+    const { asset, direction, level, mid, quote, issuedAt, expiresAt } = args;
+    const makerToken = randomBytes(32).toString("hex");
+    const signed = protocolSigner.signOrderV1(
+      {
+        direction,
+        asset,
+        fromAmount: quote.fromAmount,
+        toAmount: quote.toAmount,
+        makerEthAccount: eth.address,
+        makerQrlAccount: qrl.address,
+      },
+      { makerToken, issuedAt, expiresAt },
+    );
+    const orderDigest = computeOrderDigest(signed.order, signed.auth);
+    return {
+      id: deriveOrderV1Id(signed.order.makerQrlAccount, signed.auth.nonce),
+      deployment,
+      token: makerToken,
+      protocol: {
+        version: 2,
+        orderDigest,
+        order: signed.order,
+        orderAuth: signed.auth,
+        fillAcknowledged: false,
+        releaseObserved: false,
+      },
+      direction,
+      asset,
+      level,
+      quotedMidMilli: mid.toString(),
+      fromAmount: quote.fromAmount,
+      toAmount: quote.toAmount,
+      preimage: null,
+      hashlock: null,
+      initiatorTimeout: null,
+      responderTimeout: null,
+      announcedAt: null,
+      takerEthAccount: null,
+      takerQrlAccount: null,
+      lockSentAt: null,
+      claimSentAt: null,
+      sponsorSentAt: null,
+      refundSentAt: null,
+      withdrawSentAt: null,
+      pushSentAt: null,
+      withdrawAttempts: 0,
+      pushAttempts: 0,
+      createdAt: args.createdAt ?? nowS(),
+    };
+  }
+
+  /** Listings that hold a rung of their pair this tick, per level. An
+   *  unknown row may be a persisted signed create whose response was lost.
+   *  Its rung stays reserved until advance() resolves or retries it, so an
+   *  outage cannot make the bot mint duplicate listings. With the registry
+   *  on, a quote the book has not taken yet is live on chain and keeps its
+   *  rung too. */
+  function rungHolders(
+    managed: readonly ManagedOrder[],
+    views: Map<string, OrderView | null>,
+    asset: AssetSymbol,
+    direction: Direction,
+  ): ManagedOrder[] {
+    return managed.filter((m) => {
+      if (m.direction !== direction || m.asset !== asset) return false;
+      const knownView = views.get(m.id);
+      return !(
+        knownView !== undefined &&
+        knownView?.status !== "open" &&
+        !liveRegistryQuote(m)
+      );
+    });
+  }
+
   async function refill(views: Map<string, OrderView | null>): Promise<void> {
     // Registry on: the publisher posts every quote signed here, so the
     // ladder is refilled while the book defers new listings; the book gets
@@ -1974,9 +2198,13 @@ export function createMakerEngine(deps: EngineDeps): MakerEngine {
         );
       }
     }
+    const funds: RefillFunds = { balances, tokenBalances };
+    if (refillBatch) {
+      await refillRound(managed, views, inflight, funds);
+      return;
+    }
 
     for (const asset of cfg.assets) {
-      const info = assetInfo(asset);
       const policy = cfg.assetPolicies.get(asset);
       if (policy === undefined) continue; // loadConfig builds one per asset
 
@@ -1990,26 +2218,12 @@ export function createMakerEngine(deps: EngineDeps): MakerEngine {
         // Each rung posts a signed listing, so stop the moment this process is
         // no longer the writer for this state file.
         if (isHalted()) return;
-        const fromLeg = initiatorLeg(direction);
         // Refill the lowest under-stocked rung of the pair's price ladder
         // (one per tick, per pair and direction, so a taken level reappears
         // gradually). Each rung carries up to ordersPerLevel identical
         // listings so concurrent takers can run the same trade side by side.
         const openByLevel = new Map<number, number>();
-        for (const m of managed) {
-          if (m.direction !== direction || m.asset !== asset) continue;
-          const knownView = views.get(m.id);
-          // An unknown row may be a persisted signed create whose response
-          // was lost. Reserve its rung until advance() resolves or retries it
-          // so an outage cannot make the bot mint duplicate listings. With the
-          // registry on, a quote the book has not taken yet is live on chain
-          // and keeps its rung too.
-          if (
-            knownView !== undefined &&
-            knownView?.status !== "open" &&
-            !liveRegistryQuote(m)
-          )
-            continue;
+        for (const m of rungHolders(managed, views, asset, direction)) {
           openByLevel.set(m.level, (openByLevel.get(m.level) ?? 0) + 1);
         }
         let myOpenCount = 0;
@@ -2023,125 +2237,29 @@ export function createMakerEngine(deps: EngineDeps): MakerEngine {
         }
         if (level < 0) continue;
 
-        const quote = levelQuote({
+        const { quote, refillInput } = rungDecision({
+          asset,
           direction,
           level,
-          baseUnits: policy.baseUnits,
-          midPriceMilli: mid,
-          stepBps: cfg.levelStepBps,
-          assetDecimals: info.decimals,
-        });
-        // From-side inventory is the asset's ERC-20 balance when the maker
-        // escrows a token, native coin otherwise. The ETH native balance is
-        // always the gas budget for a token pair's ETH-leg actions (approve,
-        // lockToken, claim), so it must hold its reserve even when the
-        // listed inventory is a token.
-        const fromToken =
-          direction === "eth->qrl" && info.tokenAddress !== null;
-        const balanceWei = fromToken
-          ? (tokenBalances.get(asset) ?? 0n)
-          : balances[fromLeg];
-        const reserveWei = fromToken
-          ? policy.reserveUnits
-          : fromLeg === "eth"
-            ? cfg.ethReserveWei
-            : cfg.qrlReserveWei;
-        const [gasBalanceWei, gasReserveWei] =
-          info.tokenAddress !== null
-            ? [balances.eth, cfg.ethReserveWei]
-            : [balanceWei, reserveWei];
-        const refillInput = {
-          direction,
+          mid,
           myOpenCount,
-          ordersPerDirection: policy.ordersPerDirection,
-          ordersPerLevel: cfg.ordersPerLevel,
-          inflightCount: inflight,
-          maxInflight: cfg.maxInflight,
-          balanceWei,
-          reserveWei,
-          orderWei: BigInt(quote.fromAmount),
-          gasBalanceWei,
-          gasReserveWei,
-        };
-        const shortKey = `${asset} ${direction}`;
-        if (inventoryShort(refillInput)) {
-          if (!underfunded.has(shortKey)) {
-            underfunded.add(shortKey);
-            const fromSymbol = direction === "eth->qrl" ? asset : "QRL";
-            const fromDecimals = direction === "eth->qrl" ? info.decimals : 18;
-            const needed = reserveWei + BigInt(quote.fromAmount);
-            const reasons: string[] = [];
-            if (balanceWei < needed) {
-              reasons.push(
-                `${fromSymbol} ${fmtUnits(balanceWei, fromDecimals)} below ${fmtUnits(needed, fromDecimals)} ` +
-                  `(rung ${level} listing plus reserve)`,
-              );
-            }
-            if (info.tokenAddress !== null && gasBalanceWei < gasReserveWei) {
-              reasons.push(
-                `ETH gas ${fmtUnits(gasBalanceWei, 18)} below reserve ${fmtUnits(gasReserveWei, 18)}`,
-              );
-            }
-            log(
-              `${shortKey} not quoting: ${reasons.join("; ")}; fund the wallet or lower the order size`,
-            );
-          }
-        } else if (!fundsShort(refillInput) && underfunded.delete(shortKey)) {
-          log(`${shortKey} funded again; quoting resumes`);
-        }
+          inflight,
+          funds,
+        });
         if (!shouldPost(refillInput)) continue;
         if (state.retainedAdmissionCount(nowS()) >= LOCAL_RETAINED_ORDER_BUDGET)
           return;
 
-        const makerToken = randomBytes(32).toString("hex");
         const issuedAt = nowS();
-        const signed = protocolSigner.signOrderV1(
-          {
-            direction,
-            asset,
-            fromAmount: quote.fromAmount,
-            toAmount: quote.toAmount,
-            makerEthAccount: eth.address,
-            makerQrlAccount: qrl.address,
-          },
-          { makerToken, issuedAt, expiresAt: issuedAt + cfg.orderLifetimeS },
-        );
-        const orderDigest = computeOrderDigest(signed.order, signed.auth);
-        const pending: ManagedOrder = {
-          id: deriveOrderV1Id(signed.order.makerQrlAccount, signed.auth.nonce),
-          deployment,
-          token: makerToken,
-          protocol: {
-            version: 2,
-            orderDigest,
-            order: signed.order,
-            orderAuth: signed.auth,
-            fillAcknowledged: false,
-            releaseObserved: false,
-          },
-          direction,
+        const pending = signListing({
           asset,
+          direction,
           level,
-          quotedMidMilli: mid.toString(),
-          fromAmount: quote.fromAmount,
-          toAmount: quote.toAmount,
-          preimage: null,
-          hashlock: null,
-          initiatorTimeout: null,
-          responderTimeout: null,
-          announcedAt: null,
-          takerEthAccount: null,
-          takerQrlAccount: null,
-          lockSentAt: null,
-          claimSentAt: null,
-          sponsorSentAt: null,
-          refundSentAt: null,
-          withdrawSentAt: null,
-          pushSentAt: null,
-          withdrawAttempts: 0,
-          pushAttempts: 0,
-          createdAt: nowS(),
-        };
+          mid,
+          quote,
+          issuedAt,
+          expiresAt: issuedAt + cfg.orderLifetimeS,
+        });
         // Persist the signed listing before publish. Maker identity plus nonce
         // form its stable id, so a timed-out create retries the exact artifact.
         state.upsert(pending);
@@ -2163,6 +2281,189 @@ export function createMakerEngine(deps: EngineDeps): MakerEngine {
           `posted ${direction} ${asset} L${level} order ${short(order.id)} (${quote.fromAmount} -> ${quote.toAmount})`,
         );
       }
+    }
+  }
+
+  /**
+   * MM_REFILL_BATCH: every missing listing of every pair and direction is
+   * signed and stored in one pass with no await in between, under one clock
+   * reading, so the registry publisher finds them together and posts them in
+   * one batch. A rung a taker took comes back at the paced rate, one listing
+   * per pair and direction per tick. Each listing passes the same checks as
+   * a paced one, and the counts move with every listing signed, so a later
+   * rung sees the earlier ones. The book calls follow in the same order once
+   * everything is stored: a listing persisted before its publish is what
+   * advance() recovers after a crash, as on the paced path.
+   */
+  async function refillRound(
+    managed: readonly ManagedOrder[],
+    views: Map<string, OrderView | null>,
+    inflight: number,
+    funds: RefillFunds,
+  ): Promise<void> {
+    const minPostLifeS = cfg.registry?.minPostLifeS;
+    if (minPostLifeS === undefined) return;
+    const roundNow = nowS();
+    const signedNow: {
+      pending: ManagedOrder;
+      quote: ReturnType<typeof levelQuote>;
+    }[] = [];
+    // A new listing takes its pair's latest idle expiry when that leaves the
+    // publisher time to batch its post, so a staggered ladder lines up in
+    // one round. One tick on top covers the pump after this tick.
+    const adoptAfterS = minPostLifeS + BATCH_MIN_LIFE_S + tickS;
+    const marks = state.relistAfterFill();
+    const liveIds = new Set(managed.map((m) => m.id));
+    const staleMarks: string[] = marks
+      .filter((mark) => !cfg.assets.includes(mark.asset))
+      .map((mark) => mark.orderId);
+
+    signing: for (const asset of cfg.assets) {
+      const policy = cfg.assetPolicies.get(asset);
+      if (policy === undefined) continue;
+      const mid = feed.current(roundNow, asset);
+      if (mid === null) continue;
+
+      for (const direction of ["eth->qrl", "qrl->eth"] as const) {
+        if (isHalted()) return;
+        const holders = rungHolders(managed, views, asset, direction);
+        const openByLevel = new Map<number, number>();
+        let latestIdle = 0;
+        for (const m of holders) {
+          openByLevel.set(m.level, (openByLevel.get(m.level) ?? 0) + 1);
+          const p = m.protocol;
+          if (
+            p !== undefined &&
+            m.request === undefined &&
+            m.lockSentAt === null &&
+            p.selectedIntent === undefined &&
+            p.registryIntent === undefined &&
+            p.fillProof === undefined &&
+            p.cancelProof === undefined &&
+            p.orderAuth.expiresAt > roundNow
+          ) {
+            latestIdle = Math.max(latestIdle, p.orderAuth.expiresAt);
+          }
+        }
+        let myOpenCount = 0;
+        for (const count of openByLevel.values()) myOpenCount += count;
+
+        // Marks of this pair by rung. A mark whose rung was filled meanwhile
+        // and whose taken order has left the state waits for nothing.
+        const marksAt = new Map<number, RelistMark[]>();
+        for (const mark of marks) {
+          if (mark.asset !== asset || mark.direction !== direction) continue;
+          if (mark.level >= policy.ordersPerDirection) {
+            staleMarks.push(mark.orderId);
+            continue;
+          }
+          const list = marksAt.get(mark.level) ?? [];
+          list.push(mark);
+          marksAt.set(mark.level, list);
+        }
+        for (const [level, list] of marksAt) {
+          const deficit = Math.max(
+            cfg.ordersPerLevel - (openByLevel.get(level) ?? 0),
+            0,
+          );
+          let excess = list.length - deficit;
+          for (const mark of [...list]) {
+            if (excess <= 0) break;
+            if (liveIds.has(mark.orderId)) continue;
+            staleMarks.push(mark.orderId);
+            list.splice(list.indexOf(mark), 1);
+            excess -= 1;
+          }
+        }
+
+        // Lowest rung first. Within a rung the listings that refill with the
+        // round come first, then at most one taken listing per pair and
+        // direction per tick. A listing that cannot be posted ends the
+        // pair's round, as it ends the paced refill.
+        let pacedUsed = false;
+        rungs: for (let level = 0; level < policy.ordersPerDirection; level++) {
+          const deficit = Math.max(
+            cfg.ordersPerLevel - (openByLevel.get(level) ?? 0),
+            0,
+          );
+          const waiting = marksAt.get(level) ?? [];
+          const paced = Math.min(waiting.length, deficit);
+          const slots: (RelistMark | null)[] = [];
+          for (let k = 0; k < deficit - paced; k += 1) slots.push(null);
+          if (!pacedUsed && paced > 0) {
+            const mark = waiting[0];
+            if (mark !== undefined) slots.push(mark);
+          }
+          for (const mark of slots) {
+            const { quote, refillInput } = rungDecision({
+              asset,
+              direction,
+              level,
+              mid,
+              myOpenCount,
+              inflight,
+              funds,
+            });
+            if (!shouldPost(refillInput)) break rungs;
+            if (
+              state.retainedAdmissionCount(roundNow) >=
+              LOCAL_RETAINED_ORDER_BUDGET
+            ) {
+              // The budget is shared: the round stops here and the
+              // listings signed so far go on to the book.
+              break signing;
+            }
+            const fullExpiry = roundNow + cfg.orderLifetimeS;
+            const expiresAt =
+              latestIdle - roundNow > adoptAfterS
+                ? Math.min(latestIdle, fullExpiry)
+                : fullExpiry;
+            const pending = signListing({
+              asset,
+              direction,
+              level,
+              mid,
+              quote,
+              issuedAt: roundNow,
+              expiresAt,
+              createdAt: roundNow,
+            });
+            // Persisted before any publish, as on the paced path. The
+            // listing that replaces a taken one clears that one's mark in
+            // the same write.
+            if (mark === null) state.upsert(pending);
+            else {
+              state.upsertRelisted(pending, mark.orderId);
+              pacedUsed = true;
+            }
+            openByLevel.set(level, (openByLevel.get(level) ?? 0) + 1);
+            myOpenCount += 1;
+            latestIdle = Math.max(latestIdle, expiresAt);
+            signedNow.push({ pending, quote });
+          }
+        }
+      }
+    }
+    if (staleMarks.length > 0) state.dropRelistMarks(staleMarks);
+
+    for (const { pending, quote } of signedNow) {
+      if (isHalted()) return;
+      const { direction, asset, level } = pending;
+      // While the book does not answer, or defers new listings, the quote
+      // goes on chain alone; a later tick lists it on the book.
+      const order =
+        bookUnavailable || !admissionBackoff.canAttempt(nowS())
+          ? null
+          : await publishSignedOrder(pending);
+      if (order === null) {
+        log(
+          `signed ${direction} ${asset} L${level} order ${short(pending.id)} for the registry; the book takes it once it answers (${quote.fromAmount} -> ${quote.toAmount})`,
+        );
+        continue;
+      }
+      log(
+        `posted ${direction} ${asset} L${level} order ${short(order.id)} (${quote.fromAmount} -> ${quote.toAmount})`,
+      );
     }
   }
 
@@ -2200,6 +2501,7 @@ export function createMakerEngine(deps: EngineDeps): MakerEngine {
     if (control.running || control.stopping || control.leaseLost) return;
     control.running = true;
     bookProbedInTick = false;
+    tickClockS = refillBatch ? nowS() : undefined;
     const startingOrderCount = state.all().length;
     health.markTickStarted(startingOrderCount);
     let errorCount = 0;
@@ -2297,6 +2599,7 @@ export function createMakerEngine(deps: EngineDeps): MakerEngine {
       // in a tick whose quotes all went on without it.
       health.markBookUnavailable(bookUnavailable);
       health.markTickCompleted(orderCount, errorCount);
+      tickClockS = undefined;
       control.running = false;
     }
   }

@@ -186,6 +186,9 @@ export class FakeMakerBook extends OrderBookClient {
   }[] = [];
   /** Fail every broadcast-lock report as an unreachable book does. */
   failLockSent = false;
+  /** Runs before each call is answered, as a test's view of the moment a
+   *  request is in flight (a slow book, a timer firing meanwhile). */
+  beforeCall: ((method: string, path: string) => Promise<void>) | undefined;
 
   constructor(private readonly clock: () => number) {
     super("http://book.invalid/api", 1_000);
@@ -304,6 +307,7 @@ export class FakeMakerBook extends OrderBookClient {
   ): Promise<Record<string, unknown>> {
     // Yield once, as a real transport does, then answer from memory.
     await Promise.resolve();
+    if (this.beforeCall !== undefined) await this.beforeCall(method, path);
     const held = /^\/orders\/([0-9a-f]{64})\/cancel\/signed$/.exec(path);
     const gate =
       held === null ? undefined : this.cancelGates.get(held[1] ?? "");
@@ -576,6 +580,9 @@ const KEEP_ENV = [
   "MM_REGISTRY_INTENTS",
   "MM_REGISTRY_MAX_GAS_PER_HOUR",
   "MM_REGISTRY_CONFIRMATIONS",
+  "MM_REGISTRY_BATCH_MAX",
+  "MM_REGISTRY_BATCH_MAX_BYTES",
+  "MM_REFILL_BATCH",
 ];
 
 /** A config read with the given environment, restored afterwards. */
