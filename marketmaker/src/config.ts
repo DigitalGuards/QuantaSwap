@@ -201,6 +201,12 @@ export interface Config {
   requestMode: RequestModeConfig | null;
   /** Present when MM_REGISTRY_ADDRESS is set. */
   registry: RegistryConfig | null;
+  /** MM_REFILL_BATCH: a ladder pair's missing listings are signed and
+   *  stored in one tick, so the registry publisher posts them together, and
+   *  a new listing takes its pair's latest expiry when that leaves enough
+   *  life for a batch. A listing a taker took still comes back one per pair
+   *  and direction per tick. Takes effect only with the registry on. */
+  refillBatch: boolean;
 }
 
 /** Defaults of the request mode per asset, in human units. */
@@ -244,6 +250,16 @@ export function envBool(name: string, fallback: boolean): boolean {
   if (raw !== "true" && raw !== "false")
     throw new Error(`${name} must be true or false`);
   return raw === "true";
+}
+
+/** A switch spelled on or off. */
+export function envOnOff(name: string, fallback: boolean): boolean {
+  const raw = env(name, fallback ? "on" : "off")
+    .trim()
+    .toLowerCase();
+  if (raw !== "on" && raw !== "off")
+    throw new Error(`${name} must be on or off`);
+  return raw === "on";
 }
 
 export function envWei(name: string, fallback: bigint): bigint {
@@ -773,5 +789,6 @@ export function loadConfig(): Config {
     sponsorClaims: envBool("MM_SPONSOR_CLAIMS", true),
     requestMode,
     registry,
+    refillBatch: envOnOff("MM_REFILL_BATCH", false),
   };
 }

@@ -593,6 +593,7 @@ is logged, counted and retried with backoff while the maker keeps working.
 | `MM_REGISTRY_CONFIRMATIONS` | `3` | Blocks above the inclusion block (1 to 64, subject to the lifetime limit). |
 | `MM_REGISTRY_BATCH_MAX` | `1` | Orders per `postMany` or `cancelMany` transaction (1 to 32). `1` sends one transaction per action. |
 | `MM_REGISTRY_BATCH_MAX_BYTES` | `16384` | Calldata bytes per batch (4096 to 120000). The default keeps each request under 50 KB. Through the public wallet RPC route or a node of your own, 100000 fits. |
+| `MM_REFILL_BATCH` | `off` | `on` or `off`. With the registry on, the ladder signs all of a pair's missing listings in one tick, so they go out in one `postMany`, and a new listing takes the latest expiry of its pair's idle listings while that leaves the publisher time to batch it. A listing a taker took still comes back one per pair and direction per tick. Without `MM_REGISTRY_ADDRESS` it has no effect; the boot log says whether it is active. |
 
 The maker refuses to start when the settings disagree: a switch without an
 address, an address with both switches off, fills without posts, requests
@@ -634,6 +635,19 @@ too large or rate limited) goes out as single actions. To go back to a
 kit without batches, first set `MM_REGISTRY_BATCH_MAX=1` and wait until the
 registry part of `/health` shows nothing pending: an older kit does not
 follow a batch from the journal.
+
+Batches hold what one pass finds queued. The ladder refills one listing per
+pair and direction per tick, so a renewal of a whole ladder trickles out a
+few orders per pass. With `MM_REFILL_BATCH=on` a tick signs and stores every
+missing listing of a pair at once, with one clock reading, and the next pass
+posts them together. A new listing takes the latest expiry among its pair's
+idle listings when that leaves more than the post minimum above plus the
+7 minutes a batch needs (and one tick), else a full `MM_ORDER_LIFETIME_S`:
+a ladder whose expiries are spread lines up within one round, and its later
+rounds are due, withdrawn and posted together. A listing a taker took comes
+back at the paced rate, one per pair and direction per tick; the state file
+keeps that mark, written with the fill, until the replacement is stored, so
+a restart keeps the pace. Turning it off again needs only a restart.
 
 - `post(orderId, expiresAt, order)` for each public ladder order with enough
   life remaining. `order` is the unsigned canonical OrderV2

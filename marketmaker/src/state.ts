@@ -84,7 +84,23 @@ interface StateEnvelope {
   fills?: FillRecord[];
   /** Taker QRL accounts that must wait before a new request is answered. */
   cooldown?: CooldownRecord[];
+  /** Ladder listings a taker took that come back at the paced rate, one
+   *  per pair and direction per tick (MM_REFILL_BATCH). Written in the same
+   *  commit as the fill proof and as the listing that replaces it; absent
+   *  while empty, so a build without the setting reads the file unchanged. */
+  relistAfterFill?: RelistMark[];
 }
+
+/** A ladder listing vacated by a fill, held until a new listing takes its
+ *  place on the same rung. */
+export interface RelistMark {
+  /** The taken order. */
+  orderId: string;
+  asset: AssetSymbol;
+  direction: "eth->qrl" | "qrl->eth";
+  level: number;
+}
+const MAX_RELIST_MARKS = 256;
 
 export type StateMode = "ladder" | "request";
 
@@ -213,6 +229,45 @@ function parseStrandedCredits(raw: unknown): {
     });
   }
   return { entries, dropped };
+}
+
+function parseRelistMarks(raw: unknown): {
+  entries: RelistMark[];
+  dropped: number;
+} {
+  if (!isArray(raw)) return { entries: [], dropped: 0 };
+  const entries: RelistMark[] = [];
+  const seen = new Set<string>();
+  let dropped = 0;
+  for (const item of raw.slice(0, MAX_RELIST_MARKS)) {
+    if (
+      !isRecord(item) ||
+      Object.keys(item).length !== 4 ||
+      typeof item.orderId !== "string" ||
+      !/^[0-9a-f]{64}$/.test(item.orderId) ||
+      seen.has(item.orderId) ||
+      typeof item.asset !== "string" ||
+      !isAssetSymbol(item.asset) ||
+      (item.direction !== "eth->qrl" && item.direction !== "qrl->eth") ||
+      typeof item.level !== "number" ||
+      !Number.isSafeInteger(item.level) ||
+      item.level < 0
+    ) {
+      dropped += 1;
+      continue;
+    }
+    seen.add(item.orderId);
+    entries.push({
+      orderId: item.orderId,
+      asset: item.asset,
+      direction: item.direction,
+      level: item.level,
+    });
+  }
+  return {
+    entries,
+    dropped: dropped + Math.max(raw.length - MAX_RELIST_MARKS, 0),
+  };
 }
 
 type PersistedOrder = Omit<
@@ -1959,6 +2014,7 @@ export class StateFile {
   private stranded = new Map<string, StrandedCredit>();
   private fillLog: FillRecord[] = [];
   private cooldowns = new Map<string, number>();
+  private relistMarks = new Map<string, RelistMark>();
   /** Anything hydration could not read, for the operator. Reported, never
    *  fatal: refusing to start over a reporting record would be worse. */
   readonly warnings: string[] = [];
@@ -2066,6 +2122,16 @@ export class StateFile {
     this.fillLog = parseFillLog(envelope.fills);
     for (const entry of parseCooldowns(envelope.cooldown)) {
       this.cooldowns.set(entry.account, entry.until);
+    }
+    if (this.mode === "ladder") {
+      const marks = parseRelistMarks(envelope.relistAfterFill);
+      for (const mark of marks.entries)
+        this.relistMarks.set(mark.orderId, mark);
+      if (marks.dropped > 0) {
+        this.warnings.push(
+          `dropped ${marks.dropped} unreadable relist-after-fill record(s); those rungs refill with the round`,
+        );
+      }
     }
     const parsedStranded = parseStrandedCredits(envelope.strandedCredits);
     for (const entry of parsedStranded.entries) {
@@ -2368,6 +2434,72 @@ export class StateFile {
     }
   }
 
+  /** Ladder listings vacated by a fill and not yet replaced. */
+  relistAfterFill(): RelistMark[] {
+    this.assertHealthy();
+    return [...this.relistMarks.values()].map((mark) => ({ ...mark }));
+  }
+
+  /** Persist an order's fill proof together with the mark that brings its
+   *  rung back at the paced rate: one write, so a restart sees both or
+   *  neither. */
+  upsertTaken(order: ManagedOrder, mark: RelistMark): void {
+    this.assertHealthy();
+    const had = this.relistMarks.get(mark.orderId);
+    if (had === undefined && this.relistMarks.size >= MAX_RELIST_MARKS) {
+      // Bounded: past the cap a rung refills with the round.
+      this.upsert(order);
+      return;
+    }
+    this.relistMarks.set(mark.orderId, { ...mark });
+    try {
+      this.upsert(order);
+    } catch (err) {
+      if (this.poisoned === null) {
+        if (had === undefined) this.relistMarks.delete(mark.orderId);
+        else this.relistMarks.set(mark.orderId, had);
+      }
+      throw err;
+    }
+  }
+
+  /** Persist the listing that replaces a taken one together with the
+   *  removal of that one's mark. */
+  upsertRelisted(order: ManagedOrder, markOrderId: string): void {
+    this.assertHealthy();
+    const had = this.relistMarks.get(markOrderId);
+    this.relistMarks.delete(markOrderId);
+    try {
+      this.upsert(order);
+    } catch (err) {
+      if (this.poisoned === null && had !== undefined) {
+        this.relistMarks.set(markOrderId, had);
+      }
+      throw err;
+    }
+  }
+
+  /** Forget marks whose rung no longer waits for them. */
+  dropRelistMarks(orderIds: readonly string[]): void {
+    this.assertHealthy();
+    const removed: RelistMark[] = [];
+    for (const id of orderIds) {
+      const mark = this.relistMarks.get(id);
+      if (mark === undefined) continue;
+      removed.push(mark);
+      this.relistMarks.delete(id);
+    }
+    if (removed.length === 0) return;
+    try {
+      this.persist();
+    } catch (err) {
+      if (this.poisoned === null) {
+        for (const mark of removed) this.relistMarks.set(mark.orderId, mark);
+      }
+      throw err;
+    }
+  }
+
   private liveFills(): FillRecord[] {
     const floor = this.clock() - FILL_LOG_WINDOW_S;
     return this.fillLog
@@ -2464,6 +2596,9 @@ export class StateFile {
             fills: this.liveFills(),
             cooldown: this.liveCooldowns(),
           }
+        : {}),
+      ...(this.relistMarks.size > 0
+        ? { relistAfterFill: [...this.relistMarks.values()] }
         : {}),
     };
     let fileDescriptor: number | undefined;
