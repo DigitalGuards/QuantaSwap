@@ -651,17 +651,15 @@ export function OrderBookPanel({
       stale = true;
     };
   }, [pendingId, takeOnChain, ethAccount, qrlAccount]);
-  const mirrorStatusText = bookDownWithChain
+  // Shown only when something is wrong: while the books answer (or are
+  // still being checked) the header carries no status line.
+  const mirrorStatusText: string | null = bookDownWithChain
     ? "Order book not answering."
-    : book === null
-      ? "Checking order discovery."
-      : mirrorSummary.state === "all"
-        ? `All mirrors available (${mirrorSummary.available} of ${mirrorSummary.total}).`
-        : mirrorSummary.state === "partial"
-          ? `Partial order discovery (${mirrorSummary.available} of ${mirrorSummary.total} mirrors available).`
-          : mirrorSummary.state === "checking"
-            ? "Checking order discovery."
-            : "Order discovery unavailable.";
+    : book === null || mirrorSummary.state === "all" || mirrorSummary.state === "checking"
+      ? null
+      : mirrorSummary.state === "partial"
+        ? `Partial order discovery (${mirrorSummary.available} of ${mirrorSummary.total} mirrors available).`
+        : "Order discovery unavailable.";
 
   const Row = ({ row, side }: { row: BookRow; side: "ask" | "bid" }) => {
     const depth = maxCum > 0n ? Math.min(100, Number((row.cumUnits * 1000n) / maxCum) / 10) : 0;
@@ -752,23 +750,21 @@ export function OrderBookPanel({
             <p className="text-muted-foreground">
               {orders === null ? "loading…" : `${asks.length + bids.length} open · QRL/${pair}`}
             </p>
-            <p
-              role="status"
-              aria-live="polite"
-              className={cn(
-                "flex items-center justify-end gap-1.5",
-                book === null || mirrorSummary.state === "checking"
-                  ? "text-muted-foreground"
-                  : mirrorSummary.state === "all"
-                    ? "text-success"
-                    : mirrorSummary.state === "partial"
-                      ? "text-amber-400"
-                      : "text-destructive",
-              )}
-            >
-              <span aria-hidden className="h-1.5 w-1.5 rounded-full bg-current" />
-              {mirrorStatusText}
-            </p>
+            {mirrorStatusText !== null ? (
+              <p
+                role="status"
+                aria-live="polite"
+                className={cn(
+                  "flex items-center justify-end gap-1.5",
+                  !bookDownWithChain && mirrorSummary.state === "partial"
+                    ? "text-amber-400"
+                    : "text-destructive",
+                )}
+              >
+                <span aria-hidden className="h-1.5 w-1.5 rounded-full bg-current" />
+                {mirrorStatusText}
+              </p>
+            ) : null}
           </div>
         </div>
         <div className="flex flex-wrap items-center justify-between gap-2 pt-1">

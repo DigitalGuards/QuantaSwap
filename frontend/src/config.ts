@@ -31,11 +31,25 @@ export const QRL_LEG = {
   explorerAddress: "https://shorscan.com/address/",
 };
 
-// The OrderRegistry on the RC1 Testnet (docs/DEPLOYMENTS.md, deployed 14 Dec
-// 2026). Makers can list orders there. It holds no funds, has no owner and
-// cannot be changed.
-export const QRL_ORDER_REGISTRY =
+// The OrderRegistry on the RC1 Testnet that this page reads and takes
+// orders on (docs/DEPLOYMENTS.md). Makers list orders there. It holds no
+// funds, has no owner and cannot be changed. The build variable
+// VITE_QRL_ORDER_REGISTRY picks the instance (production makers post to the
+// second instance with batch calls); without it the page reads the first
+// instance (14 Dec 2026), which the staging makers use.
+const QRL_ADDRESS_RE = /^Q[0-9a-fA-F]{128}$/;
+const DEFAULT_QRL_ORDER_REGISTRY =
   "QfFf52aa5ad8736777207a57EF6cbC658e9883b928C1833938257a54C0Bb3B8f3ADe62663220E2c41FD5BD9f2f7F043f963aF729B6815c0d56682fF7e0782A64C";
+
+export function parseOrderRegistry(raw: unknown): string {
+  if (raw === undefined || raw === "") return DEFAULT_QRL_ORDER_REGISTRY;
+  if (typeof raw !== "string" || !QRL_ADDRESS_RE.test(raw)) {
+    throw new Error("VITE_QRL_ORDER_REGISTRY must be a Q-prefixed 64-byte address");
+  }
+  return raw;
+}
+
+export const QRL_ORDER_REGISTRY = parseOrderRegistry(import.meta.env.VITE_QRL_ORDER_REGISTRY);
 
 export const ETH_LEG = {
   key: "eth" as const,
