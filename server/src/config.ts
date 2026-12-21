@@ -2,6 +2,20 @@ import { resolve } from "node:path";
 
 export type ProxyTrust = "none" | "loopback" | "all";
 
+/** Optional index of the on-chain OrderRegistry. Off unless an address is set. */
+export interface RegistryConfig {
+  address: string;
+  rpcUrls: string[];
+  confirmations: number;
+  startBlock: number | null;
+  pollMs: number;
+  /** Cross-effect: a confirmed registry cancel or fill closes the same
+   *  maker's open signed book order with the same id. */
+  withdrawSignedOrders: boolean;
+  /** Index snapshot, always `<ORDERBOOK_DATA>.registry`. */
+  dataFile: string;
+}
+
 export interface ServerConfig {
   host: string;
   port: number;
@@ -29,6 +43,7 @@ export interface ServerConfig {
   bodyReadTimeoutMs: number;
   shutdownTimeoutMs: number;
   streamBackpressureMs: number;
+  registry: RegistryConfig | null;
 }
 
 const MAX_FEDERATION_PEERS = 16;
@@ -256,6 +271,109 @@ function corsOrigins(env: NodeJS.ProcessEnv): string[] {
   });
 }
 
+const MAX_REGISTRY_RPC_URLS = 4;
+
+function registryConfig(
+  env: NodeJS.ProcessEnv,
+  dataFile: string,
+  federationDataFile: string,
+  onionOnly: boolean,
+): RegistryConfig | null {
+  const address = env.ORDERBOOK_REGISTRY_ADDRESS ?? "";
+  const withdraw = booleanEnv(
+    env,
+    "ORDERBOOK_REGISTRY_WITHDRAW_SIGNED_ORDERS",
+    false,
+  );
+  if (address === "") {
+    if (withdraw || (env.ORDERBOOK_REGISTRY_RPC_URLS ?? "") !== "") {
+      throw new Error(
+        "ORDERBOOK_REGISTRY_RPC_URLS and ORDERBOOK_REGISTRY_WITHDRAW_SIGNED_ORDERS require ORDERBOOK_REGISTRY_ADDRESS",
+      );
+    }
+    return null;
+  }
+  if (!/^Q[0-9a-fA-F]{128}$/.test(address)) {
+    throw new Error(
+      "ORDERBOOK_REGISTRY_ADDRESS must be Q followed by 128 hex characters",
+    );
+  }
+  if (onionOnly) {
+    // The registry RPC client has no Tor route, so it would reach its
+    // endpoints over the clearnet that an onion-only mirror promises to avoid.
+    throw new Error(
+      "ORDERBOOK_REGISTRY_ADDRESS cannot be combined with ORDERBOOK_FEDERATION_ONION_ONLY=true",
+    );
+  }
+  const rpcUrls = csvEnv(env, "ORDERBOOK_REGISTRY_RPC_URLS");
+  if (rpcUrls.length === 0) {
+    throw new Error(
+      "ORDERBOOK_REGISTRY_ADDRESS requires ORDERBOOK_REGISTRY_RPC_URLS",
+    );
+  }
+  if (rpcUrls.length > MAX_REGISTRY_RPC_URLS) {
+    throw new Error(
+      `ORDERBOOK_REGISTRY_RPC_URLS lists at most ${MAX_REGISTRY_RPC_URLS} endpoints`,
+    );
+  }
+  for (const raw of rpcUrls) {
+    let url: URL;
+    try {
+      url = new URL(raw);
+    } catch {
+      throw new Error("ORDERBOOK_REGISTRY_RPC_URLS contains an invalid URL");
+    }
+    if (
+      (url.protocol !== "https:" && url.protocol !== "http:") ||
+      url.username !== "" ||
+      url.password !== "" ||
+      url.hash !== ""
+    ) {
+      throw new Error(
+        "ORDERBOOK_REGISTRY_RPC_URLS entries must be HTTP(S) URLs without credentials or fragments",
+      );
+    }
+  }
+  const rawStart = env.ORDERBOOK_REGISTRY_START_BLOCK;
+  const startBlock =
+    rawStart === undefined || rawStart === ""
+      ? null
+      : integerEnv(
+          env,
+          "ORDERBOOK_REGISTRY_START_BLOCK",
+          0,
+          0,
+          Number.MAX_SAFE_INTEGER,
+        );
+  const registryFile = `${dataFile}.registry`;
+  if (resolve(registryFile) === resolve(federationDataFile)) {
+    throw new Error(
+      "ORDERBOOK_FEDERATION_DATA cannot be the registry index file <ORDERBOOK_DATA>.registry",
+    );
+  }
+  return {
+    address,
+    rpcUrls,
+    confirmations: integerEnv(
+      env,
+      "ORDERBOOK_REGISTRY_CONFIRMATIONS",
+      3,
+      1,
+      64,
+    ),
+    startBlock,
+    pollMs: integerEnv(
+      env,
+      "ORDERBOOK_REGISTRY_POLL_MS",
+      15_000,
+      5000,
+      600_000,
+    ),
+    withdrawSignedOrders: withdraw,
+    dataFile: registryFile,
+  };
+}
+
 export function readConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
   const rawProxyTrust = env["ORDERBOOK_TRUST_PROXY"] ?? "loopback";
   const inflightMutations = integerEnv(
@@ -463,5 +581,6 @@ export function readConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
       1000,
       60_000,
     ),
+    registry: registryConfig(env, dataFile, federationDataFile, onionOnly),
   };
 }

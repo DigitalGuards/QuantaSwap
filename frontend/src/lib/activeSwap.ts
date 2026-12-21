@@ -84,7 +84,44 @@ export interface ActiveSwap {
   /** Taker-side copy of the pre-funded listing's immutable H/T1 terms.
    *  Null/absent for classic swaps and maker records. */
   acceptedPrelock?: AcceptedPrelockAnchor | null;
+  /** Present when the take went to the OrderRegistry on the QRL chain. Such
+   *  a swap stays on the chain path: it reads the maker's answer from the
+   *  chain and never asks the order book about this order. */
+  chainTake?: ChainTakeRecord;
   createdAt: number;
+}
+
+/** A fill request sent as intent() to the OrderRegistry, saved before the
+ *  wallet is asked so a reload goes on waiting for the maker's answer.
+ *  Accounts are `Q` plus lowercase hex; hashes and bytes are lowercase 0x
+ *  hex. */
+export interface ChainTakeRecord {
+  /** The registry the request went to. */
+  registry: string;
+  /** The order as its maker posted it on the chain. */
+  maker: string;
+  orderId: string;
+  orderBytes: string;
+  /** The FillIntentV2 bytes this browser built, and their SHA-256. */
+  intentBytes: string;
+  intentId: string;
+  intentIssuedAt: number;
+  intentExpiresAt: number;
+  /** The secret behind the request's release commitment. */
+  releaseSecret: string;
+  /** The first block that can hold the maker's answer. */
+  fromBlock: number;
+  /** The intent() transaction, once the wallet reported its hash. */
+  txHash?: string;
+  /** The maker's answer once this browser accepted it. */
+  fill?: ChainFillRecord;
+}
+
+export interface ChainFillRecord {
+  bytes: string;
+  blockNumber: number;
+  blockHash: string;
+  transactionHash: string;
 }
 
 export const SWAP_STORAGE_KEY = `${DEPLOYMENT_STORAGE_PREFIX}.swap`;

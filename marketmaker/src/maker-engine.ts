@@ -5,7 +5,7 @@
 
 import { createHash, randomBytes } from "node:crypto";
 import { assetInfo, type AssetSymbol } from "./assets.js";
-import type { Config } from "./config.js";
+import { REGISTRY_SLOT_S, type Config } from "./config.js";
 import type { LegSender, SendOptions } from "./chains.js";
 import { cancelOpenListing } from "./drain.js";
 import {
@@ -45,6 +45,7 @@ import {
   pushParked,
   withdrawParked,
   earliestValidFillIntent,
+  earliestValidRegistryIntent,
   levelQuote,
   fundsShort,
   inventoryShort,
@@ -53,14 +54,25 @@ import {
   type Direction,
   type ManagedOrder,
   type ManagedProtocolV1,
+  type RegistryIntentV1,
+  type SelectedFillIntentV1,
 } from "./policy.js";
 import {
   allowedTakerOf,
   computeOrderDigest,
   deriveOrderV1Id,
   verifyFillIntentV1,
+  verifyRegistryFillIntentV1,
+  type FillIntentV1Body,
   type ProtocolSigner,
+  type SignedCancelV1,
+  type SignedFillV1,
 } from "./protocol-signing.js";
+import { isRegistryPublishable } from "./registry-calls.js";
+import {
+  BATCH_MIN_LIFE_S,
+  type RegistryFillState,
+} from "./registry-publisher.js";
 import { decideFillSelection } from "./request-policy.js";
 import {
   countInFlight,
@@ -72,6 +84,7 @@ import {
   StateFilePoisonedError,
   StateLeaseLostError,
   StateLeaseUnverifiableError,
+  type RelistMark,
   type StateFile,
 } from "./state.js";
 import type { MakerHealth } from "./health.js";
@@ -108,6 +121,20 @@ export interface EngineDeps {
   exitOnLostLease: (reason: string) => void;
   /** Request mode only: runs once per tick where the ladder runs its refill. */
   requestStep?: () => Promise<void>;
+  /** Present when the OrderRegistry publisher is on. */
+  registry?: EngineRegistry;
+}
+
+/** The OrderRegistry as the engine sees it. With it, the registry side of a
+ *  quote goes on while the book does not answer. */
+export interface EngineRegistry {
+  /** Requests takers posted on chain for this order, earliest first by
+   *  block and log index; absent when MM_REGISTRY_INTENTS is off. */
+  requests?: (orderId: string) => readonly RegistryIntentV1[];
+  /** Whether the publisher can still record a fill of this order. */
+  canRecordFill: (orderId: string) => boolean;
+  /** Where the publisher's fill of this order stands. */
+  fillState: (orderId: string) => RegistryFillState;
 }
 
 export interface MakerEngine {
@@ -117,6 +144,14 @@ export interface MakerEngine {
   /** Persist and publish a signed order that is already in the state. */
   publishSignedOrder(managed: ManagedOrder): Promise<OrderView | null>;
 }
+
+/** The maker's last look at the price before it answers a taker: go on,
+ *  wait for a fresh price (the taker's proposal or request stays
+ *  unanswered), or withdraw the order at the moved mid. */
+type LastLook =
+  | { kind: "go" }
+  | { kind: "wait"; why: string }
+  | { kind: "reprice"; mid: bigint };
 
 export function createMakerEngine(deps: EngineDeps): MakerEngine {
   const {
@@ -170,6 +205,273 @@ export function createMakerEngine(deps: EngineDeps): MakerEngine {
     return { preimage: `0x${raw.toString("hex")}`, hashlock: `0x${digest}` };
   }
 
+  const registry = deps.registry;
+  // MM_REFILL_BATCH: only with the registry on, where the publisher batches
+  // what one tick stores.
+  const refillBatch =
+    cfg.refillBatch && cfg.registry !== null && registry !== undefined;
+  const tickS = Math.ceil(cfg.tickMs / 1000);
+  // MM_REFILL_BATCH: the clock reading of the running tick, so siblings due
+  // within one tick are withdrawn in that tick together.
+  let tickClockS: number | undefined;
+  // The publisher sends a fill no later than two slots before its response
+  // deadline; a request is taken only while a tick more is left on top.
+  const REGISTRY_FILL_LEAD_S =
+    2 * REGISTRY_SLOT_S + Math.ceil(cfg.tickMs / 1000);
+  // Registry on: once the book did not answer, quotes skip their own read of
+  // it for the rest of the tick, so a book that hangs costs one timeout per
+  // tick, and a quote with a request waiting on chain does not wait for it
+  // at all. One read per tick finds the book again.
+  let bookUnavailable = false;
+  let bookProbedInTick = false;
+
+  /** Registry on: a public ladder quote with nothing sent for it, either
+   *  undecided or withdrawn with a signed cancellation. The registry side
+   *  carries these alone while the book does not answer. */
+  function registryQuote(
+    managed: ManagedOrder,
+  ): { protocol: ManagedProtocolV1; withdrawn: boolean } | undefined {
+    const protocol = managed.protocol;
+    if (
+      registry === undefined ||
+      protocol === undefined ||
+      !isRegistryPublishable(managed) ||
+      protocol.selectedIntent !== undefined ||
+      protocol.registryIntent !== undefined ||
+      protocol.fillProof !== undefined ||
+      managed.lockSentAt !== null
+    ) {
+      return undefined;
+    }
+    return { protocol, withdrawn: protocol.cancelProof !== undefined };
+  }
+
+  /** A registry quote neither withdrawn nor expired: it holds its rung on
+   *  chain whatever the book reports. */
+  function liveRegistryQuote(managed: ManagedOrder): boolean {
+    const quote = registryQuote(managed);
+    return (
+      quote !== undefined &&
+      !quote.withdrawn &&
+      quote.protocol.orderAuth.expiresAt > nowS()
+    );
+  }
+
+  /** Requests posted on chain for this order (MM_REGISTRY_INTENTS). */
+  function registryRequests(
+    managed: ManagedOrder,
+  ): readonly RegistryIntentV1[] {
+    return registry?.requests?.(managed.id) ?? [];
+  }
+
+  /** The secret and the swap terms of a selected proposal, set on the record
+   *  the caller persists with the selection, before any fill is signed. */
+  function adoptProposal(
+    managed: ManagedOrder,
+    intent: FillIntentV1Body,
+  ): void {
+    const secret = newSecret();
+    const selectedAt = nowS();
+    managed.preimage = secret.preimage;
+    managed.hashlock = secret.hashlock;
+    managed.initiatorTimeout = selectedAt + cfg.initiatorWindowS;
+    managed.responderTimeout = selectedAt + cfg.responderWindowS;
+    managed.announcedAt = selectedAt;
+    managed.takerEthAccount = intent.takerEthAccount;
+    managed.takerQrlAccount = intent.takerQrlAccount;
+  }
+
+  /** Forget a selected proposal whose window closed before its fill. */
+  function forgetProposal(managed: ManagedOrder): void {
+    managed.preimage = null;
+    managed.hashlock = null;
+    managed.initiatorTimeout = null;
+    managed.responderTimeout = null;
+    managed.announcedAt = null;
+    managed.takerEthAccount = null;
+    managed.takerQrlAccount = null;
+  }
+
+  /** The response deadline of a fill signed at `issuedAt`. */
+  function fillRespondBy(
+    issuedAt: number,
+    protocol: ManagedProtocolV1,
+  ): number {
+    const responseWindowS = Math.min(
+      FILL_RESPONSE_TARGET_S,
+      cfg.responderWindowS - 601,
+    );
+    if (responseWindowS < 60) {
+      throw new Error("responder window is too short for a portable fill");
+    }
+    return Math.min(issuedAt + responseWindowS, protocol.orderAuth.expiresAt);
+  }
+
+  /** The FillV2 for the selected proposal, from the book or the chain. */
+  function signFill(
+    managed: ManagedOrder,
+    protocol: ManagedProtocolV1,
+    answer:
+      | { selectedIntent: SelectedFillIntentV1 }
+      | { registryIntent: RegistryIntentV1 },
+    issuedAt: number,
+    respondBy: number,
+  ): SignedFillV1 {
+    if (
+      managed.hashlock === null ||
+      managed.initiatorTimeout === null ||
+      managed.responderTimeout === null
+    ) {
+      throw new Error(
+        `order ${short(managed.id)} lost its persisted fill terms`,
+      );
+    }
+    const selected =
+      "selectedIntent" in answer
+        ? answer.selectedIntent
+        : answer.registryIntent;
+    return protocolSigner.signFillV1(
+      {
+        orderDigest: protocol.orderDigest,
+        intentDigest: selected.intentDigest,
+        takerEthAccount: selected.intent.takerEthAccount,
+        takerQrlAccount: selected.intent.takerQrlAccount,
+        releaseCommitment: selected.intent.releaseCommitment,
+        hashlock: managed.hashlock,
+        initiatorTimeout: managed.initiatorTimeout,
+        responderTimeout: managed.responderTimeout,
+      },
+      {
+        order: { order: protocol.order, auth: protocol.orderAuth },
+        ...answer,
+        issuedAt,
+        respondBy,
+        ...(managed.request === undefined ? {} : { restricted: true }),
+      },
+    );
+  }
+
+  /** The mid a quote reprices at: its pair's mid moved past the threshold
+   *  since it was signed. A null quotedMidMilli (pre-feed record) always
+   *  reprices. Null when it stays. */
+  function repriceMid(managed: ManagedOrder): bigint | null {
+    const mid = feed.current(nowS(), managed.asset);
+    if (
+      managed.request === undefined &&
+      mid !== null &&
+      (managed.quotedMidMilli === null ||
+        needsReprice(
+          BigInt(managed.quotedMidMilli),
+          mid,
+          cfg.repriceThresholdBps,
+        ))
+    ) {
+      return mid;
+    }
+    return null;
+  }
+
+  /** The last look before a ladder order answers a taker. The reprice check
+   *  of a tick reads the cached mid, which can be minutes old; here the
+   *  maker must have fetched the pair's mid at most MM_FILL_PRICE_MAX_AGE_S
+   *  ago, and fetches it first when the last fetch is older. The age runs
+   *  from the fetch: a source whose own timestamps trail (CoinGecko,
+   *  CoinPaprika) still answers with the newest price it has. A made-to-size
+   *  order keeps its own terms. */
+  async function lastLook(managed: ManagedOrder): Promise<LastLook> {
+    if (managed.request !== undefined) return { kind: "go" };
+    await feed.refreshIfOlder(nowS, managed.asset, cfg.fillPriceMaxAgeS);
+    const now = nowS();
+    const mid = feed.current(now, managed.asset);
+    if (mid === null) return { kind: "wait", why: "no price" };
+    const fetchedAtS = feed.fetchedAtS(managed.asset);
+    if (fetchedAtS !== null && now - fetchedAtS > cfg.fillPriceMaxAgeS) {
+      return { kind: "wait", why: `last fetched ${now - fetchedAtS}s ago` };
+    }
+    if (
+      managed.quotedMidMilli === null ||
+      needsReprice(BigInt(managed.quotedMidMilli), mid, cfg.repriceThresholdBps)
+    ) {
+      return { kind: "reprice", mid };
+    }
+    return { kind: "go" };
+  }
+
+  /** Cancel a listing whose pair's mid moved past the threshold; refill
+   *  reposts the rung at the current price. A failed cancel keeps the
+   *  managed record so the next tick retries: a stale-priced ghost row left
+   *  open on the book is one a taker could take and then wait on forever. */
+  async function repriceOffBook(
+    managed: ManagedOrder,
+    mid: bigint,
+    when: string,
+  ): Promise<void> {
+    try {
+      await cancelManaged(managed);
+    } catch (err) {
+      if (!(err instanceof OrderGoneError)) {
+        log(
+          `order ${short(managed.id)} reprice cancel failed, keeping to retry:`,
+          err instanceof Error ? err.message : err,
+        );
+        return;
+      }
+    }
+    state.delete(managed.id);
+    log(
+      `order ${short(managed.id)} repriced off the book${when} (quoted mid ${managed.quotedMidMilli ?? "unknown"}, now ${mid})`,
+    );
+  }
+
+  /** The signed life left on a ladder rung due for its refresh: withdrawn
+   *  near its expiry and reposted, since a take in its last minute would
+   *  meet the expiry check of the fill. The extra tick covers a skipped one.
+   *  Null while it stays. */
+  function refreshDue(
+    managed: ManagedOrder,
+    protocol: ManagedProtocolV1,
+  ): number | null {
+    const lifeLeftS = protocol.orderAuth.expiresAt - nowS();
+    if (refillBatch && tickClockS !== undefined) {
+      // MM_REFILL_BATCH: judged at the tick's clock reading with one more
+      // tick of margin, so rungs that share an expiry are withdrawn in the
+      // same tick while the tick's own awaits take less than a tick. The
+      // real clock keeps today's rule (lead plus one tick), so a rung never
+      // stays longer than without the setting; at most one tick less.
+      const tickLifeS = protocol.orderAuth.expiresAt - tickClockS;
+      if (
+        managed.request !== undefined ||
+        (tickLifeS >= cfg.orderRefreshLeadS + 2 * tickS &&
+          lifeLeftS >= cfg.orderRefreshLeadS + tickS)
+      ) {
+        return null;
+      }
+      return lifeLeftS;
+    }
+    if (
+      managed.request !== undefined ||
+      lifeLeftS >= cfg.orderRefreshLeadS + Math.ceil(cfg.tickMs / 1000)
+    ) {
+      return null;
+    }
+    return lifeLeftS;
+  }
+
+  /** Persist a ladder listing's fill proof. With MM_REFILL_BATCH the same
+   *  write marks its rung, which then comes back at the paced rate. */
+  function persistLadderFill(managed: ManagedOrder): void {
+    if (refillBatch && managed.request === undefined) {
+      state.upsertTaken(managed, {
+        orderId: managed.id,
+        asset: managed.asset,
+        direction: managed.direction,
+        level: managed.level,
+      });
+      return;
+    }
+    state.upsert(managed);
+  }
+
   function requireMakerToken(managed: ManagedOrder): string {
     if (managed.token === null) {
       throw new Error(`legacy order ${short(managed.id)} has no maker token`);
@@ -193,7 +495,13 @@ export function createMakerEngine(deps: EngineDeps): MakerEngine {
    */
   function lockReport(managed: ManagedOrder, leg: LegKey): SendOptions {
     const token = managed.token;
-    if (managed.protocol?.fillProof === undefined || token === null) return {};
+    // A fill that answers a request posted on chain is unknown to the book.
+    if (
+      managed.protocol?.fillProof === undefined ||
+      managed.protocol.registryIntent !== undefined ||
+      token === null
+    )
+      return {};
     return {
       onSent: (hash) => {
         book
@@ -216,29 +524,294 @@ export function createMakerEngine(deps: EngineDeps): MakerEngine {
     if (protocol.fillProof !== undefined) {
       throw new Error(`order ${short(managed.id)} already has a signed fill`);
     }
+    return book.cancelSigned(
+      managed.id,
+      signCancellation(managed, protocol),
+      { order: protocol.order, auth: protocol.orderAuth },
+      privateMakerToken(managed),
+    );
+  }
+
+  /** The maker's signed cancellation of this order, issued now. */
+  function cancellationOf(protocol: ManagedProtocolV1): SignedCancelV1 {
+    return protocolSigner.signCancelV1(
+      {
+        orderDigest: protocol.orderDigest,
+        reasonCode: CANCEL_REASON_OPERATOR,
+      },
+      {
+        orderNonce: protocol.orderAuth.nonce,
+        expiresAt: protocol.orderAuth.expiresAt,
+        issuedAt: nowS(),
+      },
+    );
+  }
+
+  function signCancellation(
+    managed: ManagedOrder,
+    protocol: ManagedProtocolV1,
+  ): SignedCancelV1 {
     if (protocol.cancelProof === undefined) {
-      protocol.cancelProof = protocolSigner.signCancelV1(
-        {
-          orderDigest: protocol.orderDigest,
-          reasonCode: CANCEL_REASON_OPERATOR,
-        },
-        {
-          orderNonce: protocol.orderAuth.nonce,
-          expiresAt: protocol.orderAuth.expiresAt,
-          issuedAt: nowS(),
-        },
-      );
+      protocol.cancelProof = cancellationOf(protocol);
       // A cancellation signature is a terminal maker decision. Persist the
       // exact proof before publishing it so every retry is byte-for-byte the
       // same after a timeout, disconnect, or process crash.
       state.upsert(managed);
     }
-    return book.cancelSigned(
-      managed.id,
-      protocol.cancelProof,
-      { order: protocol.order, auth: protocol.orderAuth },
-      privateMakerToken(managed),
+    return protocol.cancelProof;
+  }
+
+  /** Registry on: withdraw a quote while the book does not answer. The
+   *  publisher cancels it on chain while enough of its life is left, and the
+   *  book gets the same signed cancellation once it answers again. */
+  function withdrawWithoutBook(
+    managed: ManagedOrder,
+    protocol: ManagedProtocolV1,
+    reason: string,
+  ): void {
+    signCancellation(managed, protocol);
+    log(
+      `order ${short(managed.id)} withdrawn without the book (${reason}); the book gets the signed cancellation once it answers`,
     );
+  }
+
+  /**
+   * Once a request posted on chain is selected and its fill signed, the
+   * order's book listing is withdrawn with a signed cancellation, so a taker
+   * proposing there stops waiting on it. Best effort and never awaited: the
+   * fill goes out on chain whatever the book does. The cancellation stays out
+   * of the order's state, which holds the fill, so the registry record is
+   * never cancelled for it.
+   */
+  function withdrawBookListing(
+    managed: ManagedOrder,
+    protocol: ManagedProtocolV1,
+  ): void {
+    const id = managed.id;
+    const token = privateMakerToken(managed);
+    void (async () => {
+      try {
+        await book.cancelSigned(
+          id,
+          cancellationOf(protocol),
+          { order: protocol.order, auth: protocol.orderAuth },
+          token,
+        );
+        log(
+          `order ${short(id)} withdrawn from the book; its fill answers a request posted on chain`,
+        );
+      } catch (err) {
+        // A listing the book does not hold needs no withdrawal.
+        if (err instanceof OrderGoneError) return;
+        log(
+          `order ${short(id)} listing not withdrawn from the book:`,
+          err instanceof Error ? err.message : err,
+        );
+      }
+    })();
+  }
+
+  /** The earliest valid request a taker posted on chain for this quote
+   *  (MM_REGISTRY_INTENTS) that the maker can still answer, with the
+   *  acceptance checks of a book proposal: the same window, order and taker
+   *  rules. Null when there is none. */
+  function registryRequestToAnswer(
+    managed: ManagedOrder,
+    protocol: ManagedProtocolV1,
+  ): RegistryIntentV1 | null {
+    const requests = registryRequests(managed);
+    if (registry === undefined || requests.length === 0) return null;
+    const now = nowS();
+    // A quote this close to its expiry takes no request: the fill could not
+    // reach the chain before its response deadline. Its refresh withdraws it.
+    if (fillRespondBy(now, protocol) - now <= REGISTRY_FILL_LEAD_S) return null;
+    if (!registry.canRecordFill(managed.id)) return null;
+    return earliestValidRegistryIntent(
+      requests,
+      protocol.orderDigest,
+      now,
+      (candidate) =>
+        verifyRegistryFillIntentV1(
+          candidate.intent,
+          candidate.terms,
+          protocol.orderDigest,
+          {
+            now,
+            orderIssuedAt: protocol.orderAuth.issuedAt,
+            orderExpiresAt: protocol.orderAuth.expiresAt,
+          },
+        ),
+    );
+  }
+
+  /**
+   * Answer the earliest valid request posted on chain for this quote after
+   * the last look at the price, with the same secret and swap terms and the
+   * same FillV2 as a book proposal. "answered" once a request is selected
+   * and its fill signed; the publisher sends `fill` from there. A price past
+   * the reprice threshold returns the mid to withdraw the quote at; "none"
+   * leaves any request unanswered for now.
+   */
+  async function answerRegistryRequest(
+    managed: ManagedOrder,
+    protocol: ManagedProtocolV1,
+  ): Promise<"answered" | "none" | { reprice: bigint }> {
+    if (registryRequestToAnswer(managed, protocol) === null) return "none";
+    const look = await lastLook(managed);
+    if (look.kind === "reprice") return { reprice: look.mid };
+    if (look.kind === "wait") {
+      log(
+        `order ${short(managed.id)} leaves a request posted on chain for now: no fresh price (${look.why})`,
+      );
+      return "none";
+    }
+    // The last look waited on the feed: choose again on what holds now.
+    const chosen = registryRequestToAnswer(managed, protocol);
+    if (chosen === null) return "none";
+    // As for a book proposal: the secret and the selection reach disk before
+    // the fill is signed, and the fill before anything is sent.
+    adoptProposal(managed, chosen.intent);
+    protocol.registryIntent = structuredClone(chosen);
+    state.upsert(managed);
+    log(
+      `order ${short(managed.id)} selected the earliest valid request posted on chain (block ${chosen.block}, log ${chosen.logIndex})`,
+    );
+    signRegistryFill(managed, protocol);
+    return protocol.fillProof !== undefined ? "answered" : "none";
+  }
+
+  /** Sign the fill of a request selected on chain, or forget the selection
+   *  when its window closed first: a restart can come between the two. */
+  function signRegistryFill(
+    managed: ManagedOrder,
+    protocol: ManagedProtocolV1,
+  ): void {
+    const chosen = protocol.registryIntent;
+    if (chosen === undefined || !fillProofMissing(protocol)) return;
+    const issuedAt = nowS();
+    const respondBy = fillRespondBy(issuedAt, protocol);
+    // The taker's reader takes a fill issued inside the request's window.
+    if (
+      registry === undefined ||
+      issuedAt < chosen.terms.issuedAt ||
+      issuedAt >= chosen.terms.expiresAt ||
+      respondBy - issuedAt <= REGISTRY_FILL_LEAD_S ||
+      !registry.canRecordFill(managed.id)
+    ) {
+      delete protocol.registryIntent;
+      forgetProposal(managed);
+      state.upsert(managed);
+      log(
+        `order ${short(managed.id)} request posted on chain passed before its fill was signed`,
+      );
+      return;
+    }
+    protocol.fillProof = signFill(
+      managed,
+      protocol,
+      { registryIntent: chosen },
+      issuedAt,
+      respondBy,
+    );
+    persistLadderFill(managed);
+    log(
+      `order ${short(managed.id)} signed the fill of a request posted on chain; the registry sends it`,
+    );
+    withdrawBookListing(managed, protocol);
+  }
+
+  /** A fill that answers a request posted on chain runs from the chain
+   *  alone. It counts as acknowledged once the publisher reports `fill`
+   *  mined with success, and the order is dropped without a lock when that
+   *  transaction failed or can no longer be sent. False once dropped. */
+  function followRegistryFill(
+    managed: ManagedOrder,
+    protocol: ManagedProtocolV1,
+  ): boolean {
+    signRegistryFill(managed, protocol);
+    if (
+      protocol.registryIntent === undefined ||
+      protocol.fillProof === undefined ||
+      protocol.fillAcknowledged ||
+      managed.lockSentAt !== null
+    ) {
+      return true;
+    }
+    const fill = registry?.fillState(managed.id) ?? "none";
+    if (fill === "on-chain") {
+      // Staged on a clone, as a book acknowledgment is: the live record
+      // grants the lock only once the state file holds it.
+      const staged = structuredClone(managed);
+      if (staged.protocol === undefined) {
+        throw new Error(
+          `order ${short(managed.id)} lost its portable protocol state`,
+        );
+      }
+      staged.protocol.fillAcknowledged = true;
+      state.upsert(staged);
+      protocol.fillAcknowledged = true;
+      log(`order ${short(managed.id)} fill is on chain; the lock follows`);
+      return true;
+    }
+    if (fill === "failed") {
+      state.delete(managed.id);
+      log(
+        `order ${short(managed.id)} fill did not reach the chain; dropped without a lock`,
+      );
+      return false;
+    }
+    return true;
+  }
+
+  /** Registry on: one pass over an undecided quote while the book does not
+   *  answer, in the book's own order: drain and reprice withdraw it, then a
+   *  request posted on chain is answered (or the quote withdrawn when the
+   *  last look finds the price moved), then a rung near its expiry is
+   *  refreshed. True once it no longer holds its rung. */
+  async function advanceQuoteWithoutBook(
+    managed: ManagedOrder,
+    protocol: ManagedProtocolV1,
+  ): Promise<boolean> {
+    const reason = cfg.drain
+      ? "drain"
+      : repriceMid(managed) !== null
+        ? "reprice"
+        : undefined;
+    if (reason !== undefined) {
+      withdrawWithoutBook(managed, protocol, reason);
+      return true;
+    }
+    const answer = await answerRegistryRequest(managed, protocol);
+    if (answer === "answered") return true;
+    if (answer !== "none") {
+      withdrawWithoutBook(
+        managed,
+        protocol,
+        `reprice at the last look, now ${answer.reprice}`,
+      );
+      return true;
+    }
+    if (refreshDue(managed, protocol) !== null) {
+      withdrawWithoutBook(managed, protocol, "refresh");
+      return true;
+    }
+    return false;
+  }
+
+  /** Registry on: a quote withdrawn while the book does not answer keeps
+   *  its signed cancellation for the book and holds no rung meanwhile. It
+   *  goes once its signed expiry passes. */
+  function withdrawnWithoutBook(
+    managed: ManagedOrder,
+    protocol: ManagedProtocolV1,
+  ): true {
+    if (protocol.orderAuth.expiresAt <= nowS()) {
+      state.delete(managed.id);
+      log(
+        `order ${short(managed.id)} expired before its signed cancellation reached the book`,
+      );
+    }
+    return true;
   }
 
   async function publishFill(managed: ManagedOrder): Promise<OrderView> {
@@ -462,16 +1035,45 @@ export function createMakerEngine(deps: EngineDeps): MakerEngine {
     const iLeg = initiatorLeg(managed.direction);
     const rLeg = responderLeg(managed.direction);
     const protocol = managed.protocol;
+    // A fill that answers a request posted on chain never consults the book,
+    // which did not see that request: the chain and the publisher drive it.
+    if (
+      protocol?.registryIntent !== undefined &&
+      !followRegistryFill(managed, protocol)
+    ) {
+      return null;
+    }
+    const chainFill = protocol?.registryIntent !== undefined;
+    const quote = registryQuote(managed);
     let bookStatus: BookStatus = "locking";
     let view: OrderView | null = null;
     let bookError: OrderBookUnavailableError | undefined;
-    try {
-      const snapshot = await fetchBook(managed);
-      bookStatus = snapshot.status;
-      view = snapshot.view;
-    } catch (error) {
-      if (!(error instanceof OrderBookUnavailableError)) throw error;
-      bookError = error;
+    if (
+      !chainFill &&
+      quote !== undefined &&
+      bookUnavailable &&
+      (bookProbedInTick || registryRequests(managed).length > 0)
+    ) {
+      bookError = new OrderBookUnavailableError(
+        "order book did not answer earlier in this tick",
+      );
+    } else if (!chainFill) {
+      if (quote !== undefined && bookUnavailable) bookProbedInTick = true;
+      try {
+        const snapshot = await fetchBook(managed);
+        bookStatus = snapshot.status;
+        view = snapshot.view;
+        bookUnavailable = false;
+      } catch (error) {
+        if (!(error instanceof OrderBookUnavailableError)) throw error;
+        bookError = error;
+        // This failed read is the tick's one look at the book: the quotes
+        // after it go on without the book until the next tick.
+        if (registry !== undefined) {
+          bookUnavailable = true;
+          bookProbedInTick = true;
+        }
+      }
     }
     if (view !== null) persistAuthenticatedFillObservation(managed, view);
     // The moment this maker first saw the taker's release: a cooldown for a
@@ -528,6 +1130,18 @@ export function createMakerEngine(deps: EngineDeps): MakerEngine {
       : [null, null, null, null, null, null];
 
     if (bookError !== undefined && !canContinueWithoutBook(managed, iState)) {
+      // Registry on: the registry side of a quote goes on alone. Requests
+      // posted on chain are answered, and quotes are withdrawn and replaced
+      // on their usual schedule, on chain only. A quote that stays keeps its
+      // rung through this error, as it does without the registry.
+      if (
+        quote !== undefined &&
+        (quote.withdrawn
+          ? withdrawnWithoutBook(managed, quote.protocol)
+          : await advanceQuoteWithoutBook(managed, quote.protocol))
+      ) {
+        return null;
+      }
       throw bookError;
     }
     if (bookError !== undefined) {
@@ -563,6 +1177,17 @@ export function createMakerEngine(deps: EngineDeps): MakerEngine {
     ) {
       if (protocol.orderAuth.expiresAt <= nowS()) {
         state.delete(managed.id);
+        return null;
+      }
+      // The book lost this listing; the chain did not. The registry side
+      // takes its turn first (drain and reprice withdraw it, a request
+      // posted on chain is answered, a rung near its expiry is refreshed),
+      // then the listing goes back to the book.
+      if (
+        quote !== undefined &&
+        !quote.withdrawn &&
+        (await advanceQuoteWithoutBook(managed, quote.protocol))
+      ) {
         return null;
       }
       const published = await publishSignedOrder(managed);
@@ -678,35 +1303,9 @@ export function createMakerEngine(deps: EngineDeps): MakerEngine {
     // threshold: cancel it and let refill repost the rung at the current
     // price. A null quotedMidMilli (pre-feed record) always reprices.
     if (bookStatus === "open" && protocol?.fillProof === undefined) {
-      const mid = feed.current(nowS(), managed.asset);
-      if (
-        managed.request === undefined &&
-        mid !== null &&
-        (managed.quotedMidMilli === null ||
-          needsReprice(
-            BigInt(managed.quotedMidMilli),
-            mid,
-            cfg.repriceThresholdBps,
-          ))
-      ) {
-        try {
-          await cancelManaged(managed);
-        } catch (err) {
-          if (!(err instanceof OrderGoneError)) {
-            // Cancel failed: keep the managed record so next tick retries.
-            // A stale-priced ghost row left open on the book is one a taker
-            // could take and then wait on forever.
-            log(
-              `order ${short(managed.id)} reprice cancel failed, keeping to retry:`,
-              err instanceof Error ? err.message : err,
-            );
-            return view;
-          }
-        }
-        state.delete(managed.id);
-        log(
-          `order ${short(managed.id)} repriced off the book (quoted mid ${managed.quotedMidMilli ?? "unknown"}, now ${mid})`,
-        );
+      const mid = repriceMid(managed);
+      if (mid !== null) {
+        await repriceOffBook(managed, mid, "");
         return view;
       }
       // Liveness ping so the listing stays in the take-by-terms matchable
@@ -731,42 +1330,65 @@ export function createMakerEngine(deps: EngineDeps): MakerEngine {
         selected.auth.expiresAt <= nowS()
       ) {
         delete protocol.selectedIntent;
-        managed.preimage = null;
-        managed.hashlock = null;
-        managed.initiatorTimeout = null;
-        managed.responderTimeout = null;
-        managed.announcedAt = null;
-        managed.takerEthAccount = null;
-        managed.takerQrlAccount = null;
+        forgetProposal(managed);
         state.upsert(managed);
         selected = undefined;
       }
       if (selected === undefined) {
-        const candidates = await book.intents(
-          managed.id,
-          privateMakerToken(managed),
-        );
-        const selectedNow = earliestValidFillIntent(
-          candidates,
-          protocol.orderDigest,
-          nowS(),
-          (candidate) =>
-            verifyFillIntentV1(
-              candidate.intent,
-              candidate.auth,
-              protocol.orderDigest,
-              {
-                now: nowS(),
-                orderIssuedAt: protocol.orderAuth.issuedAt,
-                orderExpiresAt: protocol.orderAuth.expiresAt,
-                // A made-to-size order answers its two named accounts only.
-                ...(managed.request === undefined
-                  ? {}
-                  : { allowedTaker: allowedTakerOf(protocol.order) }),
-              },
-            ),
-        );
+        let candidates: SelectedFillIntentV1[] = [];
+        try {
+          candidates = await book.intents(
+            managed.id,
+            privateMakerToken(managed),
+          );
+        } catch (err) {
+          // Registry on: a book that lists the quote but cannot serve its
+          // proposals holds up no request posted on chain. The quote goes on
+          // as one with no valid proposal. Otherwise the error stands.
+          if (
+            !(err instanceof OrderBookUnavailableError) ||
+            quote === undefined
+          ) {
+            throw err;
+          }
+          bookUnavailable = true;
+        }
+        const chooseProposal = () =>
+          earliestValidFillIntent(
+            candidates,
+            protocol.orderDigest,
+            nowS(),
+            (candidate) =>
+              verifyFillIntentV1(
+                candidate.intent,
+                candidate.auth,
+                protocol.orderDigest,
+                {
+                  now: nowS(),
+                  orderIssuedAt: protocol.orderAuth.issuedAt,
+                  orderExpiresAt: protocol.orderAuth.expiresAt,
+                  // A made-to-size order answers its two named accounts only.
+                  ...(managed.request === undefined
+                    ? {}
+                    : { allowedTaker: allowedTakerOf(protocol.order) }),
+                },
+              ),
+          );
+        let selectedNow = chooseProposal();
         if (selectedNow === null) {
+          // No valid book proposal: a request posted on chain comes next.
+          if (quote !== undefined && !quote.withdrawn) {
+            const answer = await answerRegistryRequest(managed, quote.protocol);
+            if (answer === "answered") return null;
+            if (answer !== "none") {
+              await repriceOffBook(
+                managed,
+                answer.reprice,
+                " at the last look",
+              );
+              return view;
+            }
+          }
           // Proposals are served above, so this runs only when none is
           // valid. A ladder rung near its signed expiry is withdrawn here and
           // refill reposts its level in this tick: a take in the rung's last
@@ -774,12 +1396,8 @@ export function createMakerEngine(deps: EngineDeps): MakerEngine {
           // extra tick covers a skipped tick: a take served two ticks after
           // this check still finds at least the lead minus one tick, which
           // the config keeps at 60 s or more.
-          const lifeLeftS = protocol.orderAuth.expiresAt - nowS();
-          if (
-            managed.request !== undefined ||
-            lifeLeftS >= cfg.orderRefreshLeadS + Math.ceil(cfg.tickMs / 1000)
-          )
-            return view;
+          const lifeLeftS = refreshDue(managed, protocol);
+          if (lifeLeftS === null) return view;
           try {
             await cancelManaged(managed);
           } catch (err) {
@@ -796,6 +1414,30 @@ export function createMakerEngine(deps: EngineDeps): MakerEngine {
           state.delete(managed.id);
           log(
             `order ${short(managed.id)} refreshed off the book with ${lifeLeftS}s of signed life left`,
+          );
+          return view;
+        }
+
+        // The last look runs before the selection reaches disk, as the fill
+        // gate below does: without a fresh price the proposal stays on the
+        // book for a later tick, and a moved price withdraws the order.
+        const look = await lastLook(managed);
+        if (look.kind === "wait") {
+          log(
+            `order ${short(managed.id)} leaves a proposal for now: no fresh price (${look.why})`,
+          );
+          return view;
+        }
+        if (look.kind === "reprice") {
+          await repriceOffBook(managed, look.mid, " at the last look");
+          return view;
+        }
+        // The fetch can take seconds: choose again, so a proposal that
+        // lapsed meanwhile never reaches disk.
+        selectedNow = chooseProposal();
+        if (selectedNow === null) {
+          log(
+            `order ${short(managed.id)} proposal lapsed during the last look`,
           );
           return view;
         }
@@ -839,15 +1481,7 @@ export function createMakerEngine(deps: EngineDeps): MakerEngine {
           }
         }
 
-        const secret = newSecret();
-        const selectedAt = nowS();
-        managed.preimage = secret.preimage;
-        managed.hashlock = secret.hashlock;
-        managed.initiatorTimeout = selectedAt + cfg.initiatorWindowS;
-        managed.responderTimeout = selectedAt + cfg.responderWindowS;
-        managed.announcedAt = selectedAt;
-        managed.takerEthAccount = selectedNow.intent.takerEthAccount;
-        managed.takerQrlAccount = selectedNow.intent.takerQrlAccount;
+        adoptProposal(managed, selectedNow.intent);
         protocol.selectedIntent = selectedNow;
         state.upsert(managed);
         selected = selectedNow;
@@ -856,17 +1490,7 @@ export function createMakerEngine(deps: EngineDeps): MakerEngine {
       if (fillProofMissing(protocol)) {
         const issuedAt = nowS();
         if (issuedAt >= selected.auth.expiresAt) return view;
-        const responseWindowS = Math.min(
-          FILL_RESPONSE_TARGET_S,
-          cfg.responderWindowS - 601,
-        );
-        if (responseWindowS < 60) {
-          throw new Error("responder window is too short for a portable fill");
-        }
-        const respondBy = Math.min(
-          issuedAt + responseWindowS,
-          protocol.orderAuth.expiresAt,
-        );
+        const respondBy = fillRespondBy(issuedAt, protocol);
         if (respondBy - issuedAt < 60) {
           const cancelled = await cancelManaged(managed);
           state.delete(managed.id);
@@ -875,36 +1499,15 @@ export function createMakerEngine(deps: EngineDeps): MakerEngine {
           );
           return cancelled;
         }
-        if (
-          managed.hashlock === null ||
-          managed.initiatorTimeout === null ||
-          managed.responderTimeout === null
-        ) {
-          throw new Error(
-            `order ${short(managed.id)} lost its persisted fill terms`,
-          );
-        }
-        protocol.fillProof = protocolSigner.signFillV1(
-          {
-            orderDigest: protocol.orderDigest,
-            intentDigest: selected.intentDigest,
-            takerEthAccount: selected.intent.takerEthAccount,
-            takerQrlAccount: selected.intent.takerQrlAccount,
-            releaseCommitment: selected.intent.releaseCommitment,
-            hashlock: managed.hashlock,
-            initiatorTimeout: managed.initiatorTimeout,
-            responderTimeout: managed.responderTimeout,
-          },
-          {
-            order: { order: protocol.order, auth: protocol.orderAuth },
-            selectedIntent: selected,
-            issuedAt,
-            respondBy,
-            ...(managed.request === undefined ? {} : { restricted: true }),
-          },
+        protocol.fillProof = signFill(
+          managed,
+          protocol,
+          { selectedIntent: selected },
+          issuedAt,
+          respondBy,
         );
         if (managed.request === undefined) {
-          state.upsert(managed);
+          persistLadderFill(managed);
         } else {
           // The fill spends the hour and day budgets, so the log entry and
           // the proof reach disk in one write.
@@ -1027,11 +1630,15 @@ export function createMakerEngine(deps: EngineDeps): MakerEngine {
         // book read. An acknowledged portable fill may keep progressing during
         // a coordination outage because its exact terminal proof is durable.
         let fresh: Awaited<ReturnType<typeof fetchBook>> | null = null;
-        try {
-          fresh = await fetchBook(managed);
-        } catch (error) {
-          if (!(error instanceof OrderBookUnavailableError)) throw error;
-          if (!canContinueWithoutBook(managed, iState)) throw error;
+        // A fill that answers a request posted on chain has no book row to
+        // read: the book never saw it.
+        if (!chainFill) {
+          try {
+            fresh = await fetchBook(managed);
+          } catch (error) {
+            if (!(error instanceof OrderBookUnavailableError)) throw error;
+            if (!canContinueWithoutBook(managed, iState)) throw error;
+          }
         }
         if (fresh !== null && fresh.view !== null) {
           persistAuthenticatedFillObservation(managed, fresh.view);
@@ -1373,12 +1980,197 @@ export function createMakerEngine(deps: EngineDeps): MakerEngine {
     return view;
   }
 
+  /** The ladder's balances for one refill: native coin on each leg and each
+   *  configured token on the Ethereum leg. */
+  interface RefillFunds {
+    balances: Record<LegKey, bigint>;
+    tokenBalances: Map<AssetSymbol, bigint>;
+  }
+
+  /** The quote of one rung and the inputs of its post decision. Logs once
+   *  when the pair direction turns too thin to quote, and once when it is
+   *  funded again. */
+  function rungDecision(args: {
+    asset: AssetSymbol;
+    direction: Direction;
+    level: number;
+    mid: bigint;
+    myOpenCount: number;
+    inflight: number;
+    funds: RefillFunds;
+  }): {
+    quote: ReturnType<typeof levelQuote>;
+    refillInput: Parameters<typeof shouldPost>[0];
+  } {
+    const { asset, direction, level, mid, myOpenCount, inflight, funds } = args;
+    const { balances, tokenBalances } = funds;
+    const info = assetInfo(asset);
+    const policy = cfg.assetPolicies.get(asset);
+    if (policy === undefined) throw new Error(`${asset} has no ladder policy`);
+    const fromLeg = initiatorLeg(direction);
+    const quote = levelQuote({
+      direction,
+      level,
+      baseUnits: policy.baseUnits,
+      midPriceMilli: mid,
+      stepBps: cfg.levelStepBps,
+      assetDecimals: info.decimals,
+    });
+    // From-side inventory is the asset's ERC-20 balance when the maker
+    // escrows a token, native coin otherwise. The ETH native balance is
+    // always the gas budget for a token pair's ETH-leg actions (approve,
+    // lockToken, claim), so it must hold its reserve even when the
+    // listed inventory is a token.
+    const fromToken = direction === "eth->qrl" && info.tokenAddress !== null;
+    const balanceWei = fromToken
+      ? (tokenBalances.get(asset) ?? 0n)
+      : balances[fromLeg];
+    const reserveWei = fromToken
+      ? policy.reserveUnits
+      : fromLeg === "eth"
+        ? cfg.ethReserveWei
+        : cfg.qrlReserveWei;
+    const [gasBalanceWei, gasReserveWei] =
+      info.tokenAddress !== null
+        ? [balances.eth, cfg.ethReserveWei]
+        : [balanceWei, reserveWei];
+    const refillInput = {
+      direction,
+      myOpenCount,
+      ordersPerDirection: policy.ordersPerDirection,
+      ordersPerLevel: cfg.ordersPerLevel,
+      inflightCount: inflight,
+      maxInflight: cfg.maxInflight,
+      balanceWei,
+      reserveWei,
+      orderWei: BigInt(quote.fromAmount),
+      gasBalanceWei,
+      gasReserveWei,
+    };
+    const shortKey = `${asset} ${direction}`;
+    if (inventoryShort(refillInput)) {
+      if (!underfunded.has(shortKey)) {
+        underfunded.add(shortKey);
+        const fromSymbol = direction === "eth->qrl" ? asset : "QRL";
+        const fromDecimals = direction === "eth->qrl" ? info.decimals : 18;
+        const needed = reserveWei + BigInt(quote.fromAmount);
+        const reasons: string[] = [];
+        if (balanceWei < needed) {
+          reasons.push(
+            `${fromSymbol} ${fmtUnits(balanceWei, fromDecimals)} below ${fmtUnits(needed, fromDecimals)} ` +
+              `(rung ${level} listing plus reserve)`,
+          );
+        }
+        if (info.tokenAddress !== null && gasBalanceWei < gasReserveWei) {
+          reasons.push(
+            `ETH gas ${fmtUnits(gasBalanceWei, 18)} below reserve ${fmtUnits(gasReserveWei, 18)}`,
+          );
+        }
+        log(
+          `${shortKey} not quoting: ${reasons.join("; ")}; fund the wallet or lower the order size`,
+        );
+      }
+    } else if (!fundsShort(refillInput) && underfunded.delete(shortKey)) {
+      log(`${shortKey} funded again; quoting resumes`);
+    }
+    return { quote, refillInput };
+  }
+
+  /** A signed ladder listing, ready to persist. `createdAt` defaults to a
+   *  clock reading taken after signing. */
+  function signListing(args: {
+    asset: AssetSymbol;
+    direction: Direction;
+    level: number;
+    mid: bigint;
+    quote: ReturnType<typeof levelQuote>;
+    issuedAt: number;
+    expiresAt: number;
+    createdAt?: number;
+  }): ManagedOrder {
+    const { asset, direction, level, mid, quote, issuedAt, expiresAt } = args;
+    const makerToken = randomBytes(32).toString("hex");
+    const signed = protocolSigner.signOrderV1(
+      {
+        direction,
+        asset,
+        fromAmount: quote.fromAmount,
+        toAmount: quote.toAmount,
+        makerEthAccount: eth.address,
+        makerQrlAccount: qrl.address,
+      },
+      { makerToken, issuedAt, expiresAt },
+    );
+    const orderDigest = computeOrderDigest(signed.order, signed.auth);
+    return {
+      id: deriveOrderV1Id(signed.order.makerQrlAccount, signed.auth.nonce),
+      deployment,
+      token: makerToken,
+      protocol: {
+        version: 2,
+        orderDigest,
+        order: signed.order,
+        orderAuth: signed.auth,
+        fillAcknowledged: false,
+        releaseObserved: false,
+      },
+      direction,
+      asset,
+      level,
+      quotedMidMilli: mid.toString(),
+      fromAmount: quote.fromAmount,
+      toAmount: quote.toAmount,
+      preimage: null,
+      hashlock: null,
+      initiatorTimeout: null,
+      responderTimeout: null,
+      announcedAt: null,
+      takerEthAccount: null,
+      takerQrlAccount: null,
+      lockSentAt: null,
+      claimSentAt: null,
+      sponsorSentAt: null,
+      refundSentAt: null,
+      withdrawSentAt: null,
+      pushSentAt: null,
+      withdrawAttempts: 0,
+      pushAttempts: 0,
+      createdAt: args.createdAt ?? nowS(),
+    };
+  }
+
+  /** Listings that hold a rung of their pair this tick, per level. An
+   *  unknown row may be a persisted signed create whose response was lost.
+   *  Its rung stays reserved until advance() resolves or retries it, so an
+   *  outage cannot make the bot mint duplicate listings. With the registry
+   *  on, a quote the book has not taken yet is live on chain and keeps its
+   *  rung too. */
+  function rungHolders(
+    managed: readonly ManagedOrder[],
+    views: Map<string, OrderView | null>,
+    asset: AssetSymbol,
+    direction: Direction,
+  ): ManagedOrder[] {
+    return managed.filter((m) => {
+      if (m.direction !== direction || m.asset !== asset) return false;
+      const knownView = views.get(m.id);
+      return !(
+        knownView !== undefined &&
+        knownView?.status !== "open" &&
+        !liveRegistryQuote(m)
+      );
+    });
+  }
+
   async function refill(views: Map<string, OrderView | null>): Promise<void> {
+    // Registry on: the publisher posts every quote signed here, so the
+    // ladder is refilled while the book defers new listings; the book gets
+    // them once it answers again.
     if (
       cfg.drain ||
       control.leaseLost ||
       control.stopping ||
-      !admissionBackoff.canAttempt(nowS())
+      (registry === undefined && !admissionBackoff.canAttempt(nowS()))
     )
       return;
     const managed = state.all();
@@ -1407,9 +2199,13 @@ export function createMakerEngine(deps: EngineDeps): MakerEngine {
         );
       }
     }
+    const funds: RefillFunds = { balances, tokenBalances };
+    if (refillBatch) {
+      await refillRound(managed, views, inflight, funds);
+      return;
+    }
 
     for (const asset of cfg.assets) {
-      const info = assetInfo(asset);
       const policy = cfg.assetPolicies.get(asset);
       if (policy === undefined) continue; // loadConfig builds one per asset
 
@@ -1423,19 +2219,12 @@ export function createMakerEngine(deps: EngineDeps): MakerEngine {
         // Each rung posts a signed listing, so stop the moment this process is
         // no longer the writer for this state file.
         if (isHalted()) return;
-        const fromLeg = initiatorLeg(direction);
         // Refill the lowest under-stocked rung of the pair's price ladder
         // (one per tick, per pair and direction, so a taken level reappears
         // gradually). Each rung carries up to ordersPerLevel identical
         // listings so concurrent takers can run the same trade side by side.
         const openByLevel = new Map<number, number>();
-        for (const m of managed) {
-          if (m.direction !== direction || m.asset !== asset) continue;
-          const knownView = views.get(m.id);
-          // An unknown row may be a persisted signed create whose response
-          // was lost. Reserve its rung until advance() resolves or retries it
-          // so an outage cannot make the bot mint duplicate listings.
-          if (knownView !== undefined && knownView?.status !== "open") continue;
+        for (const m of rungHolders(managed, views, asset, direction)) {
           openByLevel.set(m.level, (openByLevel.get(m.level) ?? 0) + 1);
         }
         let myOpenCount = 0;
@@ -1449,134 +2238,233 @@ export function createMakerEngine(deps: EngineDeps): MakerEngine {
         }
         if (level < 0) continue;
 
-        const quote = levelQuote({
+        const { quote, refillInput } = rungDecision({
+          asset,
           direction,
           level,
-          baseUnits: policy.baseUnits,
-          midPriceMilli: mid,
-          stepBps: cfg.levelStepBps,
-          assetDecimals: info.decimals,
-        });
-        // From-side inventory is the asset's ERC-20 balance when the maker
-        // escrows a token, native coin otherwise. The ETH native balance is
-        // always the gas budget for a token pair's ETH-leg actions (approve,
-        // lockToken, claim), so it must hold its reserve even when the
-        // listed inventory is a token.
-        const fromToken =
-          direction === "eth->qrl" && info.tokenAddress !== null;
-        const balanceWei = fromToken
-          ? (tokenBalances.get(asset) ?? 0n)
-          : balances[fromLeg];
-        const reserveWei = fromToken
-          ? policy.reserveUnits
-          : fromLeg === "eth"
-            ? cfg.ethReserveWei
-            : cfg.qrlReserveWei;
-        const [gasBalanceWei, gasReserveWei] =
-          info.tokenAddress !== null
-            ? [balances.eth, cfg.ethReserveWei]
-            : [balanceWei, reserveWei];
-        const refillInput = {
-          direction,
+          mid,
           myOpenCount,
-          ordersPerDirection: policy.ordersPerDirection,
-          ordersPerLevel: cfg.ordersPerLevel,
-          inflightCount: inflight,
-          maxInflight: cfg.maxInflight,
-          balanceWei,
-          reserveWei,
-          orderWei: BigInt(quote.fromAmount),
-          gasBalanceWei,
-          gasReserveWei,
-        };
-        const shortKey = `${asset} ${direction}`;
-        if (inventoryShort(refillInput)) {
-          if (!underfunded.has(shortKey)) {
-            underfunded.add(shortKey);
-            const fromSymbol = direction === "eth->qrl" ? asset : "QRL";
-            const fromDecimals = direction === "eth->qrl" ? info.decimals : 18;
-            const needed = reserveWei + BigInt(quote.fromAmount);
-            const reasons: string[] = [];
-            if (balanceWei < needed) {
-              reasons.push(
-                `${fromSymbol} ${fmtUnits(balanceWei, fromDecimals)} below ${fmtUnits(needed, fromDecimals)} ` +
-                  `(rung ${level} listing plus reserve)`,
-              );
-            }
-            if (info.tokenAddress !== null && gasBalanceWei < gasReserveWei) {
-              reasons.push(
-                `ETH gas ${fmtUnits(gasBalanceWei, 18)} below reserve ${fmtUnits(gasReserveWei, 18)}`,
-              );
-            }
-            log(
-              `${shortKey} not quoting: ${reasons.join("; ")}; fund the wallet or lower the order size`,
-            );
-          }
-        } else if (!fundsShort(refillInput) && underfunded.delete(shortKey)) {
-          log(`${shortKey} funded again; quoting resumes`);
-        }
+          inflight,
+          funds,
+        });
         if (!shouldPost(refillInput)) continue;
         if (state.retainedAdmissionCount(nowS()) >= LOCAL_RETAINED_ORDER_BUDGET)
           return;
 
-        const makerToken = randomBytes(32).toString("hex");
         const issuedAt = nowS();
-        const signed = protocolSigner.signOrderV1(
-          {
-            direction,
-            asset,
-            fromAmount: quote.fromAmount,
-            toAmount: quote.toAmount,
-            makerEthAccount: eth.address,
-            makerQrlAccount: qrl.address,
-          },
-          { makerToken, issuedAt, expiresAt: issuedAt + cfg.orderLifetimeS },
-        );
-        const orderDigest = computeOrderDigest(signed.order, signed.auth);
-        const pending: ManagedOrder = {
-          id: deriveOrderV1Id(signed.order.makerQrlAccount, signed.auth.nonce),
-          deployment,
-          token: makerToken,
-          protocol: {
-            version: 2,
-            orderDigest,
-            order: signed.order,
-            orderAuth: signed.auth,
-            fillAcknowledged: false,
-            releaseObserved: false,
-          },
-          direction,
+        const pending = signListing({
           asset,
+          direction,
           level,
-          quotedMidMilli: mid.toString(),
-          fromAmount: quote.fromAmount,
-          toAmount: quote.toAmount,
-          preimage: null,
-          hashlock: null,
-          initiatorTimeout: null,
-          responderTimeout: null,
-          announcedAt: null,
-          takerEthAccount: null,
-          takerQrlAccount: null,
-          lockSentAt: null,
-          claimSentAt: null,
-          sponsorSentAt: null,
-          refundSentAt: null,
-          withdrawSentAt: null,
-          pushSentAt: null,
-          withdrawAttempts: 0,
-          pushAttempts: 0,
-          createdAt: nowS(),
-        };
+          mid,
+          quote,
+          issuedAt,
+          expiresAt: issuedAt + cfg.orderLifetimeS,
+        });
         // Persist the signed listing before publish. Maker identity plus nonce
         // form its stable id, so a timed-out create retries the exact artifact.
         state.upsert(pending);
-        const order = await publishSignedOrder(pending);
-        if (order === null) return;
+        // Registry on: while the book does not answer, or defers new listings,
+        // the quote goes on chain alone; a later tick lists it on the book.
+        const order =
+          registry !== undefined &&
+          (bookUnavailable || !admissionBackoff.canAttempt(nowS()))
+            ? null
+            : await publishSignedOrder(pending);
+        if (order === null) {
+          if (registry === undefined) return;
+          log(
+            `signed ${direction} ${asset} L${level} order ${short(pending.id)} for the registry; the book takes it once it answers (${quote.fromAmount} -> ${quote.toAmount})`,
+          );
+          continue;
+        }
         log(
           `posted ${direction} ${asset} L${level} order ${short(order.id)} (${quote.fromAmount} -> ${quote.toAmount})`,
         );
       }
+    }
+  }
+
+  /**
+   * MM_REFILL_BATCH: every missing listing of every pair and direction is
+   * signed and stored in one pass with no await in between, under one clock
+   * reading, so the registry publisher finds them together and posts them in
+   * one batch. A rung a taker took comes back at the paced rate, one listing
+   * per pair and direction per tick. Each listing passes the same checks as
+   * a paced one, and the counts move with every listing signed, so a later
+   * rung sees the earlier ones. The book calls follow in the same order once
+   * everything is stored: a listing persisted before its publish is what
+   * advance() recovers after a crash, as on the paced path.
+   */
+  async function refillRound(
+    managed: readonly ManagedOrder[],
+    views: Map<string, OrderView | null>,
+    inflight: number,
+    funds: RefillFunds,
+  ): Promise<void> {
+    const minPostLifeS = cfg.registry?.minPostLifeS;
+    if (minPostLifeS === undefined) return;
+    const roundNow = nowS();
+    const signedNow: {
+      pending: ManagedOrder;
+      quote: ReturnType<typeof levelQuote>;
+    }[] = [];
+    // A new listing takes its pair's latest idle expiry when that leaves the
+    // publisher time to batch its post, so a staggered ladder lines up in
+    // one round. One tick on top covers the pump after this tick.
+    const adoptAfterS = minPostLifeS + BATCH_MIN_LIFE_S + tickS;
+    const marks = state.relistAfterFill();
+    const liveIds = new Set(managed.map((m) => m.id));
+    const staleMarks: string[] = marks
+      .filter((mark) => !cfg.assets.includes(mark.asset))
+      .map((mark) => mark.orderId);
+
+    signing: for (const asset of cfg.assets) {
+      const policy = cfg.assetPolicies.get(asset);
+      if (policy === undefined) continue;
+      const mid = feed.current(roundNow, asset);
+      if (mid === null) continue;
+
+      for (const direction of ["eth->qrl", "qrl->eth"] as const) {
+        if (isHalted()) return;
+        const holders = rungHolders(managed, views, asset, direction);
+        const openByLevel = new Map<number, number>();
+        let latestIdle = 0;
+        for (const m of holders) {
+          openByLevel.set(m.level, (openByLevel.get(m.level) ?? 0) + 1);
+          const p = m.protocol;
+          if (
+            p !== undefined &&
+            m.request === undefined &&
+            m.lockSentAt === null &&
+            p.selectedIntent === undefined &&
+            p.registryIntent === undefined &&
+            p.fillProof === undefined &&
+            p.cancelProof === undefined &&
+            p.orderAuth.expiresAt > roundNow
+          ) {
+            latestIdle = Math.max(latestIdle, p.orderAuth.expiresAt);
+          }
+        }
+        let myOpenCount = 0;
+        for (const count of openByLevel.values()) myOpenCount += count;
+
+        // Marks of this pair by rung. A mark whose rung was filled meanwhile
+        // and whose taken order has left the state waits for nothing.
+        const marksAt = new Map<number, RelistMark[]>();
+        for (const mark of marks) {
+          if (mark.asset !== asset || mark.direction !== direction) continue;
+          if (mark.level >= policy.ordersPerDirection) {
+            staleMarks.push(mark.orderId);
+            continue;
+          }
+          const list = marksAt.get(mark.level) ?? [];
+          list.push(mark);
+          marksAt.set(mark.level, list);
+        }
+        for (const [level, list] of marksAt) {
+          const deficit = Math.max(
+            cfg.ordersPerLevel - (openByLevel.get(level) ?? 0),
+            0,
+          );
+          let excess = list.length - deficit;
+          for (const mark of [...list]) {
+            if (excess <= 0) break;
+            if (liveIds.has(mark.orderId)) continue;
+            staleMarks.push(mark.orderId);
+            list.splice(list.indexOf(mark), 1);
+            excess -= 1;
+          }
+        }
+
+        // Lowest rung first. Within a rung the listings that refill with the
+        // round come first, then at most one taken listing per pair and
+        // direction per tick. A listing that cannot be posted ends the
+        // pair's round, as it ends the paced refill.
+        let pacedUsed = false;
+        rungs: for (let level = 0; level < policy.ordersPerDirection; level++) {
+          const deficit = Math.max(
+            cfg.ordersPerLevel - (openByLevel.get(level) ?? 0),
+            0,
+          );
+          const waiting = marksAt.get(level) ?? [];
+          const paced = Math.min(waiting.length, deficit);
+          const slots: (RelistMark | null)[] = [];
+          for (let k = 0; k < deficit - paced; k += 1) slots.push(null);
+          if (!pacedUsed && paced > 0) {
+            const mark = waiting[0];
+            if (mark !== undefined) slots.push(mark);
+          }
+          for (const mark of slots) {
+            const { quote, refillInput } = rungDecision({
+              asset,
+              direction,
+              level,
+              mid,
+              myOpenCount,
+              inflight,
+              funds,
+            });
+            if (!shouldPost(refillInput)) break rungs;
+            if (
+              state.retainedAdmissionCount(roundNow) >=
+              LOCAL_RETAINED_ORDER_BUDGET
+            ) {
+              // The budget is shared: the round stops here and the
+              // listings signed so far go on to the book.
+              break signing;
+            }
+            const fullExpiry = roundNow + cfg.orderLifetimeS;
+            const expiresAt =
+              latestIdle - roundNow > adoptAfterS
+                ? Math.min(latestIdle, fullExpiry)
+                : fullExpiry;
+            const pending = signListing({
+              asset,
+              direction,
+              level,
+              mid,
+              quote,
+              issuedAt: roundNow,
+              expiresAt,
+              createdAt: roundNow,
+            });
+            // Persisted before any publish, as on the paced path. The
+            // listing that replaces a taken one clears that one's mark in
+            // the same write.
+            if (mark === null) state.upsert(pending);
+            else {
+              state.upsertRelisted(pending, mark.orderId);
+              pacedUsed = true;
+            }
+            openByLevel.set(level, (openByLevel.get(level) ?? 0) + 1);
+            myOpenCount += 1;
+            latestIdle = Math.max(latestIdle, expiresAt);
+            signedNow.push({ pending, quote });
+          }
+        }
+      }
+    }
+    if (staleMarks.length > 0) state.dropRelistMarks(staleMarks);
+
+    for (const { pending, quote } of signedNow) {
+      if (isHalted()) return;
+      const { direction, asset, level } = pending;
+      // While the book does not answer, or defers new listings, the quote
+      // goes on chain alone; a later tick lists it on the book.
+      const order =
+        bookUnavailable || !admissionBackoff.canAttempt(nowS())
+          ? null
+          : await publishSignedOrder(pending);
+      if (order === null) {
+        log(
+          `signed ${direction} ${asset} L${level} order ${short(pending.id)} for the registry; the book takes it once it answers (${quote.fromAmount} -> ${quote.toAmount})`,
+        );
+        continue;
+      }
+      log(
+        `posted ${direction} ${asset} L${level} order ${short(order.id)} (${quote.fromAmount} -> ${quote.toAmount})`,
+      );
     }
   }
 
@@ -1613,13 +2501,23 @@ export function createMakerEngine(deps: EngineDeps): MakerEngine {
   async function tick(): Promise<void> {
     if (control.running || control.stopping || control.leaseLost) return;
     control.running = true;
+    bookProbedInTick = false;
+    tickClockS = refillBatch ? nowS() : undefined;
     const startingOrderCount = state.all().length;
     health.markTickStarted(startingOrderCount);
     let errorCount = 0;
     try {
       await feed.maybeRefresh(nowS());
       const views = new Map<string, OrderView | null>();
-      for (const managed of state.all()) {
+      const orders = state.all();
+      // Requests posted on chain are answered before anything that may wait
+      // on the book.
+      if (registry?.requests !== undefined) {
+        const later = (m: ManagedOrder): number =>
+          registryRequests(m).length > 0 ? 0 : 1;
+        orders.sort((a, b) => later(a) - later(b));
+      }
+      for (const managed of orders) {
         if (leaseIsLost()) break;
         try {
           views.set(managed.id, await advance(managed));
@@ -1698,7 +2596,11 @@ export function createMakerEngine(deps: EngineDeps): MakerEngine {
       } catch {
         // A poisoned state file is already forcing process shutdown.
       }
+      // Registry on: a book that does not answer degrades the status, even
+      // in a tick whose quotes all went on without it.
+      health.markBookUnavailable(bookUnavailable);
       health.markTickCompleted(orderCount, errorCount);
+      tickClockS = undefined;
       control.running = false;
     }
   }

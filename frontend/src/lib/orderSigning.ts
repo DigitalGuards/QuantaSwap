@@ -939,6 +939,73 @@ export async function signFillIntentV1({
   return { intent, auth };
 }
 
+/** A FillIntentV2 for the OrderRegistry: the same canonical bytes as the
+ *  signed request, without a proof. The taker's own intent() transaction
+ *  authenticates them, and the registry intent id is their SHA-256. */
+export interface UnsignedFillIntentV1 {
+  intent: FillIntentV1Body;
+  issuedAt: number;
+  expiresAt: number;
+  requestNonce: string;
+  bytes: Uint8Array;
+  intentId: string;
+}
+
+export function buildUnsignedFillIntentV1({
+  body,
+  order,
+  releaseSecret,
+  now = Math.floor(Date.now() / 1000),
+  lifetimeS = FILL_INTENT_LIFETIME_S,
+}: {
+  body: Omit<FillIntentV1Body, "releaseCommitment">;
+  /** The order's digest and validity window, from its checked OrderV2. */
+  order: { orderDigest: string; issuedAt: number; expiresAt: number };
+  releaseSecret: string;
+  now?: number;
+  lifetimeS?: number;
+}): UnsignedFillIntentV1 {
+  if (
+    !Number.isSafeInteger(now) ||
+    Object.is(now, -0) ||
+    !Number.isSafeInteger(lifetimeS) ||
+    lifetimeS <= 0 ||
+    lifetimeS > FILL_INTENT_LIFETIME_S
+  ) {
+    throw new Error("Fill requests must expire within 120 seconds");
+  }
+  if (now < order.issuedAt) throw new Error("This order is not valid yet");
+  const expiresAt = Math.min(now + lifetimeS, order.expiresAt);
+  if (expiresAt <= now) throw new Error("This order has already expired");
+  const orderDigestHex = canonicalBytes32(body.orderDigest, "intent.orderDigest");
+  if (orderDigestHex !== canonicalBytes32(order.orderDigest, "order.orderDigest")) {
+    throw new Error("Fill request does not match a valid portable order");
+  }
+  const requestNonce = nonceHex();
+  const intent: FillIntentV1Body = {
+    orderDigest: orderDigestHex,
+    takerEthAccount: canonicalEthAddress(body.takerEthAccount, "intent.takerEthAccount"),
+    takerQrlAccount: canonicalQrlAddress(body.takerQrlAccount, "intent.takerQrlAccount"),
+    releaseCommitment: computeReleaseCommitment(
+      orderDigestHex,
+      requestNonce,
+      canonicalBytes32(releaseSecret, "releaseSecret"),
+    ),
+  };
+  const auth = { scheme: "qrl-sign-message-v2" as const, issuedAt: now, expiresAt };
+  const bytes = protocolMessageBytes(
+    buildFillIntentV1Payload(intent, { ...auth, nonce: requestNonce }),
+  );
+  return {
+    intent,
+    issuedAt: now,
+    expiresAt,
+    requestNonce,
+    bytes,
+    intentId: intentDigest(intent, { issuedAt: now, expiresAt, nonce: requestNonce }),
+  };
+}
+
 export async function signFillV1({
   body,
   order,

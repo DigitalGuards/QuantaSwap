@@ -1,6 +1,6 @@
 import { strict as assert } from "node:assert";
 import { describe, it } from "node:test";
-import { corsHeaders, preflightHeaders } from "./cors.js";
+import { corsHeaders, corsMode, preflightHeaders } from "./cors.js";
 
 const ALLOWED = ["https://swap.example"];
 
@@ -75,5 +75,18 @@ describe("order-book CORS policy", () => {
       ),
       null,
     );
+  });
+
+  void it("serves the public reads, the registry views included, to any origin", () => {
+    for (const path of [
+      "/api/orders",
+      "/api/status",
+      "/api/registry/orders",
+      "/api/registry/makers",
+    ]) {
+      assert.equal(corsMode("GET", path), "public-read");
+    }
+    assert.equal(corsMode("POST", "/api/registry/orders"), "configured-origin");
+    assert.equal(corsMode("GET", "/api/orders/abc"), "configured-origin");
   });
 });

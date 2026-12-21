@@ -5,6 +5,26 @@
 
 export type CorsMode = "public-read" | "configured-origin";
 
+/** GET routes whose answers hold only public data and may be read from any
+ *  origin. */
+const PUBLIC_READ_PATHS = new Set([
+  "/api/health",
+  "/api/status",
+  "/api/prices",
+  "/api/orders",
+  "/api/quotes",
+  "/api/orders/stream",
+  "/api/registry/orders",
+  "/api/registry/makers",
+  "/api/federation/v2/events",
+]);
+
+export function corsMode(method: string, path: string): CorsMode {
+  return method === "GET" && PUBLIC_READ_PATHS.has(path)
+    ? "public-read"
+    : "configured-origin";
+}
+
 export function corsHeaders(
   origin: string | undefined,
   mode: CorsMode,

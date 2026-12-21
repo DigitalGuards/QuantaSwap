@@ -244,7 +244,7 @@
     {
       "file": "src/protocol-signing.ts",
       "rule": "@typescript-eslint/dot-notation",
-      "count": 19
+      "count": 15
     },
     {
       "file": "src/protocol-signing.ts",

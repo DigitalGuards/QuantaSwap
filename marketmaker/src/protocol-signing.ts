@@ -247,6 +247,14 @@ export interface SignedFillIntentV1 {
   auth: ProtocolAuthV1;
 }
 
+/** The validity window and request nonce of a fill intent. A proposal a
+ *  taker posts on the OrderRegistry carries only these: the taker's own
+ *  `intent` transaction authenticates it, so it has no signature fields. */
+export type FillIntentWindowV1 = Pick<
+  ProtocolAuthV1,
+  "issuedAt" | "expiresAt" | "nonce"
+>;
+
 export interface FillV1Body {
   orderDigest: string;
   intentDigest: string;
@@ -283,10 +291,18 @@ interface SignOrderV1Options {
 
 interface SignFillV1Options {
   order: SignedOrderV1;
-  selectedIntent: {
+  /** The signed proposal the book relayed. Exactly one of this and
+   *  `registryIntent` names the intent the fill answers. */
+  selectedIntent?: {
     intentDigest: string;
     intent: FillIntentV1Body;
     auth: ProtocolAuthV1;
+  };
+  /** A proposal a taker posted on the OrderRegistry. */
+  registryIntent?: {
+    intentDigest: string;
+    intent: FillIntentV1Body;
+    terms: FillIntentWindowV1;
   };
   respondBy: number;
   issuedAt?: number;
@@ -761,6 +777,40 @@ function fillIntentBodyIsCanonical(value: unknown): value is FillIntentV1Body {
   );
 }
 
+/** The window and nonce rules of a fill intent at `now`, the same for a
+ *  signed proposal and for one posted on the OrderRegistry. */
+function intentWindowIsCanonical(
+  issuedAt: unknown,
+  expiresAt: unknown,
+  nonce: unknown,
+  now: number,
+): boolean {
+  return (
+    typeof issuedAt === "number" &&
+    Number.isSafeInteger(issuedAt) &&
+    !Object.is(issuedAt, -0) &&
+    issuedAt >= 0 &&
+    typeof expiresAt === "number" &&
+    Number.isSafeInteger(expiresAt) &&
+    !Object.is(expiresAt, -0) &&
+    expiresAt > issuedAt &&
+    expiresAt - issuedAt <= MAX_FILL_INTENT_LIFETIME_S &&
+    issuedAt <= now + MAX_CLOCK_SKEW_S &&
+    expiresAt > now &&
+    typeof nonce === "string" &&
+    CANONICAL_BYTES32_RE.test(nonce)
+  );
+}
+
+function intentWindowTermsAreCanonical(
+  value: unknown,
+  now: number,
+): value is FillIntentWindowV1 {
+  if (!hasExactKeys(value, ["issuedAt", "expiresAt", "nonce"])) return false;
+  const { issuedAt, expiresAt, nonce } = value;
+  return intentWindowIsCanonical(issuedAt, expiresAt, nonce, now);
+}
+
 function protocolAuthIsCanonical(
   value: unknown,
   now: number,
@@ -779,26 +829,13 @@ function protocolAuthIsCanonical(
   ) {
     return false;
   }
-  const issuedAt = value["issuedAt"];
-  const expiresAt = value["expiresAt"];
   const scheme = value["scheme"];
   const descriptor = value["descriptor"];
+  const { issuedAt, expiresAt, nonce } = value;
   return (
     value["version"] === "2" &&
     scheme === "qrl-sign-message-v2" &&
-    typeof issuedAt === "number" &&
-    Number.isSafeInteger(issuedAt) &&
-    !Object.is(issuedAt, -0) &&
-    issuedAt >= 0 &&
-    typeof expiresAt === "number" &&
-    Number.isSafeInteger(expiresAt) &&
-    !Object.is(expiresAt, -0) &&
-    expiresAt > issuedAt &&
-    expiresAt - issuedAt <= MAX_FILL_INTENT_LIFETIME_S &&
-    issuedAt <= now + MAX_CLOCK_SKEW_S &&
-    expiresAt > now &&
-    typeof value["nonce"] === "string" &&
-    CANONICAL_BYTES32_RE.test(value["nonce"]) &&
+    intentWindowIsCanonical(issuedAt, expiresAt, nonce, now) &&
     typeof value["signature"] === "string" &&
     SIGNATURE_RE.test(value["signature"]) &&
     typeof value["publicKey"] === "string" &&
@@ -864,18 +901,8 @@ export function verifyFillIntentV1(
   options: VerifyFillIntentV1Options = {},
 ): boolean {
   try {
-    const now = options.now ?? Math.floor(Date.now() / 1000);
-    if (
-      !Number.isSafeInteger(now) ||
-      now < 0 ||
-      now > Number.MAX_SAFE_INTEGER - MAX_CLOCK_SKEW_S
-    ) {
-      return false;
-    }
-    if (
-      typeof expectedOrderDigest !== "string" ||
-      !CANONICAL_BYTES32_RE.test(expectedOrderDigest)
-    ) {
+    const now = verificationTime(options.now);
+    if (now === null || !canonicalOrderDigest(expectedOrderDigest)) {
       return false;
     }
     if (
@@ -884,39 +911,7 @@ export function verifyFillIntentV1(
     ) {
       return false;
     }
-    if (body.orderDigest !== expectedOrderDigest) return false;
-    const allowed = options.allowedTaker;
-    if (
-      allowed !== undefined &&
-      (body.takerEthAccount !== allowed.eth.toLowerCase() ||
-        body.takerQrlAccount !== `Q${allowed.qrl.slice(1).toLowerCase()}`)
-    ) {
-      return false;
-    }
-
-    const orderIssuedAt = options.orderIssuedAt;
-    if (
-      orderIssuedAt !== undefined &&
-      (!Number.isSafeInteger(orderIssuedAt) ||
-        orderIssuedAt < 0 ||
-        auth.issuedAt < orderIssuedAt)
-    ) {
-      return false;
-    }
-    const orderExpiresAt = options.orderExpiresAt;
-    if (
-      orderExpiresAt !== undefined &&
-      (!Number.isSafeInteger(orderExpiresAt) ||
-        orderExpiresAt < 0 ||
-        auth.expiresAt > orderExpiresAt)
-    ) {
-      return false;
-    }
-    if (
-      orderIssuedAt !== undefined &&
-      orderExpiresAt !== undefined &&
-      orderExpiresAt <= orderIssuedAt
-    ) {
+    if (!intentFitsOrder(body, auth, expectedOrderDigest, options)) {
       return false;
     }
     const payloadValue = buildFillIntentV1Payload(body, auth, auth.scheme);
@@ -924,6 +919,98 @@ export function verifyFillIntentV1(
   } catch {
     return false;
   }
+}
+
+/**
+ * The same acceptance checks for a proposal a taker posted on the
+ * OrderRegistry: canonical body, window, nonce, order digest, the order's
+ * validity window and an allowed taker. It carries no signature: the
+ * registry readers check that the event's taker topic, the account that sent
+ * the `intent` transaction, is the body's takerQrlAccount.
+ */
+export function verifyRegistryFillIntentV1(
+  body: unknown,
+  terms: unknown,
+  expectedOrderDigest: string,
+  options: VerifyFillIntentV1Options = {},
+): boolean {
+  try {
+    const now = verificationTime(options.now);
+    if (now === null || !canonicalOrderDigest(expectedOrderDigest)) {
+      return false;
+    }
+    if (
+      !fillIntentBodyIsCanonical(body) ||
+      !intentWindowTermsAreCanonical(terms, now)
+    ) {
+      return false;
+    }
+    return intentFitsOrder(body, terms, expectedOrderDigest, options);
+  } catch {
+    return false;
+  }
+}
+
+function verificationTime(now: number | undefined): number | null {
+  const value = now ?? Math.floor(Date.now() / 1000);
+  if (
+    !Number.isSafeInteger(value) ||
+    value < 0 ||
+    value > Number.MAX_SAFE_INTEGER - MAX_CLOCK_SKEW_S
+  ) {
+    return null;
+  }
+  return value;
+}
+
+function canonicalOrderDigest(value: unknown): boolean {
+  return typeof value === "string" && CANONICAL_BYTES32_RE.test(value);
+}
+
+/** The order rules of a proposal: it names this order, an allowed taker,
+ *  and a window inside the order's own. */
+function intentFitsOrder(
+  body: FillIntentV1Body,
+  window: Pick<FillIntentWindowV1, "issuedAt" | "expiresAt">,
+  expectedOrderDigest: string,
+  options: VerifyFillIntentV1Options,
+): boolean {
+  if (body.orderDigest !== expectedOrderDigest) return false;
+  const allowed = options.allowedTaker;
+  if (
+    allowed !== undefined &&
+    (body.takerEthAccount !== allowed.eth.toLowerCase() ||
+      body.takerQrlAccount !== `Q${allowed.qrl.slice(1).toLowerCase()}`)
+  ) {
+    return false;
+  }
+
+  const orderIssuedAt = options.orderIssuedAt;
+  if (
+    orderIssuedAt !== undefined &&
+    (!Number.isSafeInteger(orderIssuedAt) ||
+      orderIssuedAt < 0 ||
+      window.issuedAt < orderIssuedAt)
+  ) {
+    return false;
+  }
+  const orderExpiresAt = options.orderExpiresAt;
+  if (
+    orderExpiresAt !== undefined &&
+    (!Number.isSafeInteger(orderExpiresAt) ||
+      orderExpiresAt < 0 ||
+      window.expiresAt > orderExpiresAt)
+  ) {
+    return false;
+  }
+  if (
+    orderIssuedAt !== undefined &&
+    orderExpiresAt !== undefined &&
+    orderExpiresAt <= orderIssuedAt
+  ) {
+    return false;
+  }
+  return true;
 }
 
 function walletFromExtendedSeed(input: string | Uint8Array): WalletWithCleanup {
@@ -1166,26 +1253,61 @@ export class ProtocolSigner {
       throw new Error("fill order context is not authenticated by this maker");
     }
     const expectedOrderDigest = computeOrderDigest(order, orderAuth);
-    const selected = options.selectedIntent;
+    const verifyOptions: VerifyFillIntentV1Options = {
+      now: unsignedAuth.issuedAt,
+      orderIssuedAt: orderAuth.issuedAt,
+      orderExpiresAt: orderAuth.expiresAt,
+      ...(restricted ? { allowedTaker: allowedTakerOf(order) } : {}),
+    };
+    const fromBook = options.selectedIntent;
+    const fromRegistry = options.registryIntent;
+    let selected: {
+      intentDigest: string;
+      intent: FillIntentV1Body;
+      window: FillIntentWindowV1;
+      accepted: boolean;
+    };
+    if (fromBook !== undefined && fromRegistry === undefined) {
+      selected = {
+        intentDigest: fromBook.intentDigest,
+        intent: fromBook.intent,
+        window: fromBook.auth,
+        accepted: verifyFillIntentV1(
+          fromBook.intent,
+          fromBook.auth,
+          expectedOrderDigest,
+          verifyOptions,
+        ),
+      };
+    } else if (fromRegistry !== undefined && fromBook === undefined) {
+      selected = {
+        intentDigest: fromRegistry.intentDigest,
+        intent: fromRegistry.intent,
+        window: fromRegistry.terms,
+        accepted: verifyRegistryFillIntentV1(
+          fromRegistry.intent,
+          fromRegistry.terms,
+          expectedOrderDigest,
+          verifyOptions,
+        ),
+      };
+    } else {
+      throw new Error("a fill answers exactly one selected intent");
+    }
     if (
       fill.orderDigest !== expectedOrderDigest ||
       selected.intentDigest !==
-        computeFillIntentDigest(selected.intent, selected.auth) ||
+        computeFillIntentDigest(selected.intent, selected.window) ||
       fill.intentDigest !== selected.intentDigest ||
       fill.takerEthAccount !== selected.intent.takerEthAccount ||
       fill.takerQrlAccount !== selected.intent.takerQrlAccount ||
       fill.releaseCommitment !== selected.intent.releaseCommitment ||
-      !verifyFillIntentV1(selected.intent, selected.auth, expectedOrderDigest, {
-        now: unsignedAuth.issuedAt,
-        orderIssuedAt: orderAuth.issuedAt,
-        orderExpiresAt: orderAuth.expiresAt,
-        ...(restricted ? { allowedTaker: allowedTakerOf(order) } : {}),
-      })
+      !selected.accepted
     ) {
       throw new Error("fill does not authenticate the selected live intent");
     }
     if (
-      unsignedAuth.issuedAt >= selected.auth.expiresAt ||
+      unsignedAuth.issuedAt >= selected.window.expiresAt ||
       unsignedAuth.expiresAt > orderAuth.expiresAt
     ) {
       throw new Error(

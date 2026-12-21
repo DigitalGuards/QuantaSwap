@@ -1,5 +1,9 @@
 import { createServer, type Server } from "node:http";
 import { LOCAL_RETAINED_ORDER_BUDGET } from "./admission.js";
+import {
+  DISABLED_REGISTRY_HEALTH,
+  type RegistryHealth,
+} from "./registry-health.js";
 
 export type MakerStatus = "starting" | "ok" | "degraded";
 
@@ -34,6 +38,9 @@ export interface HealthSnapshot {
   lastTickErrorAt: string | null;
   lastTickErrorCount: number;
   consecutiveFailedTicks: number;
+  /** Registry on: the order book did not answer at its last read. The
+   *  registry side goes on alone meanwhile, and the status is degraded. */
+  bookUnavailable: boolean;
   quoteAdmission: {
     state: "active" | "waiting-retention" | "backoff";
     retainedOrders: number;
@@ -52,6 +59,10 @@ export interface HealthSnapshot {
   parkedCounterpartyCredits: number;
   /** Present on a request maker only. */
   requestMode?: RequestModeHealth;
+  /** The OrderRegistry publisher. Reported only: it never changes the
+   *  status, because the registry is a second transport and quoting and
+   *  settlement go on without it. */
+  registry: RegistryHealth;
 }
 
 const iso = (value: number | null): string | null =>
@@ -69,11 +80,13 @@ export class MakerHealth {
   private lastTickErrorAtMs: number | null = null;
   private lastTickErrorCount = 0;
   private consecutiveFailedTicks = 0;
+  private bookUnavailable = false;
   private retainedOrders = 0;
   private admissionRetryAt = 0;
   private strandedCredits = 0;
   private parkedCounterpartyCredits = 0;
   private requestMode: RequestModeHealth | null = null;
+  private registry: RegistryHealth = DISABLED_REGISTRY_HEALTH;
 
   constructor(
     private readonly opts: {
@@ -106,6 +119,17 @@ export class MakerHealth {
   /** Set by a request maker each tick; a ladder maker never calls it. */
   markRequestMode(info: RequestModeHealth): void {
     this.requestMode = { ...info, lastRefusals: [...info.lastRefusals] };
+  }
+
+  /** Set by the OrderRegistry publisher after each of its passes. */
+  markRegistry(info: RegistryHealth): void {
+    this.registry = { ...info };
+  }
+
+  /** Set after each tick by a maker with the registry on: whether the order
+   *  book failed its last read. It leaves the tick error counts alone. */
+  markBookUnavailable(unavailable: boolean): void {
+    this.bookUnavailable = unavailable;
   }
 
   markQuoteAdmission(retainedOrders: number, retryAt: number): void {
@@ -143,6 +167,7 @@ export class MakerHealth {
     if (
       (progressAt !== null && now - progressAt > this.opts.staleAfterMs) ||
       this.lastTickErrorCount > 0 ||
+      this.bookUnavailable ||
       this.admissionRetryAt * 1000 > now
     ) {
       status = "degraded";
@@ -161,6 +186,7 @@ export class MakerHealth {
       lastTickErrorAt: iso(this.lastTickErrorAtMs),
       lastTickErrorCount: this.lastTickErrorCount,
       consecutiveFailedTicks: this.consecutiveFailedTicks,
+      bookUnavailable: this.bookUnavailable,
       quoteAdmission: {
         state:
           this.admissionRetryAt * 1000 > now
@@ -177,6 +203,7 @@ export class MakerHealth {
       },
       strandedCredits: this.strandedCredits,
       parkedCounterpartyCredits: this.parkedCounterpartyCredits,
+      registry: { ...this.registry },
       ...(this.requestMode === null
         ? {}
         : {

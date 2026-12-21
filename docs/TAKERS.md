@@ -13,7 +13,7 @@ Wire-level details for every endpoint used here:
 [LIQUIDITY_PROVIDERS.md](LIQUIDITY_PROVIDERS.md).
 
 **Testnet only.** QuantaSwap has not completed a real-value deployment review.
-Use Sepolia assets and QRL 2.0 test network funds until that milestone is
+Use Sepolia assets and QRL v2.0 RC1 Testnet Quanta until that milestone is
 explicitly closed in the project release notes.
 
 ## The taker lifecycle
@@ -119,9 +119,10 @@ Fund both printed addresses:
   sponsor claims submit your payout claim themselves. Keep a small balance
   anyway so you can always claim and refund on your own.
 
-Testnet sources: QRL from the [ShorScan faucet](https://shorscan.com/faucet),
-Sepolia ETH from any public Sepolia faucet, Sepolia USDC from
-[faucet.circle.com](https://faucet.circle.com).
+Testnet sources: QRL v2.0 RC1 Testnet Quanta from the
+[ShorScan faucet](https://shorscan.com/faucet) (1 Quanta per claim, once per address and per IP every
+24 hours; RC1 test Quanta is scarce, so size trial swaps to match), Sepolia ETH from any public
+Sepolia faucet, Sepolia USDC from [faucet.circle.com](https://faucet.circle.com).
 
 ## Commands
 

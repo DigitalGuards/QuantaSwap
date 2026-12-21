@@ -50,6 +50,11 @@ export function HowItWorksPage() {
           book vanished mid-swap, your funds would still complete or come back through the contracts
           alone.
         </p>
+        <p>
+          Makers can also post their orders on the QRL RC1 Testnet, in the order registry contract.
+          This page reads those orders from the network itself, so they stay listed when the order
+          book is not answering.
+        </p>
       </Section>
 
       <Section icon={Lock} title="Step 1: Both sides lock">

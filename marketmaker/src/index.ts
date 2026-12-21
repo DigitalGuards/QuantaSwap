@@ -42,14 +42,40 @@ import {
 import { listenHealthServer, MakerHealth } from "./health.js";
 import { AdmissionBackoff } from "./admission.js";
 
-import { createMakerEngine, type EngineControl } from "./maker-engine.js";
+import {
+  createMakerEngine,
+  type EngineControl,
+  type EngineRegistry,
+} from "./maker-engine.js";
 import { RequestMaker, type BalanceReader } from "./request-mode.js";
+import { rpc } from "./htlc.js";
+import { assertRegistryRuntime, Web3RegistryChain } from "./registry-chain.js";
+import { QrlNonceLane } from "./registry-lane.js";
+import { RegistryIntentReader } from "./registry-intents.js";
+import { RegistryPublisher } from "./registry-publisher.js";
 
 const cfg: Config = loadConfig();
 const deployment = makeDeploymentIdentity(cfg);
 const book = new OrderBookClient(cfg.orderbookUrl, cfg.netTimeoutMs);
 const eth = new EthLeg(cfg);
-const qrl = new QrlLeg(cfg);
+// With the OrderRegistry on, every QRL send of the maker's account takes its
+// nonce from one lane, shared by the settlement sends and the registry.
+const nonceLane =
+  cfg.registry === null
+    ? undefined
+    : new QrlNonceLane(async () => {
+        const raw = await rpc(
+          cfg.qrlRpcUrl,
+          "qrl_getTransactionCount",
+          [qrl.address, "pending"],
+          cfg.netTimeoutMs,
+        );
+        if (typeof raw !== "string" || !/^0x[0-9a-fA-F]{1,16}$/.test(raw)) {
+          throw new Error("QRL RPC returned a malformed pending nonce");
+        }
+        return BigInt(raw);
+      });
+const qrl = new QrlLeg(cfg, nonceLane);
 const protocolSigner = new ProtocolSigner(cfg.qrlHexseed);
 const stateLease = StateProcessLease.acquire(cfg.stateFile, {
   deploymentFingerprint: deployment.configFingerprint,
@@ -129,6 +155,26 @@ const feed = new PriceFeed({
 
 // Set below when this process is a request maker.
 let requestMaker: RequestMaker | undefined;
+// Set in main() once the registry passed its boot check.
+let registryPublisher: RegistryPublisher | undefined;
+let intentReader: RegistryIntentReader | undefined;
+
+// The registry as the engine sees it. With it on, the registry side of each
+// quote goes on while the book does not answer.
+const engineRegistry: EngineRegistry | undefined =
+  cfg.registry === null
+    ? undefined
+    : {
+        ...(cfg.registry.intents
+          ? {
+              requests: (orderId: string) =>
+                intentReader?.requestsFor(orderId) ?? [],
+            }
+          : {}),
+        canRecordFill: (orderId) =>
+          registryPublisher?.canRecordFill(orderId) ?? false,
+        fillState: (orderId) => registryPublisher?.fillState(orderId) ?? "none",
+      };
 
 const engine = createMakerEngine({
   cfg,
@@ -150,6 +196,7 @@ const engine = createMakerEngine({
   requestStep: async () => {
     await requestMaker?.step();
   },
+  ...(engineRegistry === undefined ? {} : { registry: engineRegistry }),
 });
 if (cfg.requestMode !== null) {
   const balances: BalanceReader = {
@@ -209,6 +256,20 @@ async function pollRequests(): Promise<void> {
 let tickTimer: ReturnType<typeof setInterval> | undefined;
 let healthServer: Server | undefined;
 
+// A pass of the publisher right after each tick sends a fill the tick just
+// signed before the next tick locks; it never waits on the tick. A request
+// read on chain while a tick runs gets another tick right after that one.
+let requestWaiting = false;
+function runTick(): void {
+  void engine.tick().then(() => {
+    void registryPublisher?.pump();
+    if (requestWaiting && !control.running && !control.stopping) {
+      requestWaiting = false;
+      runTick();
+    }
+  });
+}
+
 async function main(): Promise<void> {
   if (protocolSigner.address.toLowerCase() !== qrl.address.toLowerCase()) {
     throw new Error(
@@ -248,7 +309,85 @@ async function main(): Promise<void> {
     assertDeliveryGasPolicy(legRpc.eth),
     assertDeliveryGasPolicy(legRpc.qrl),
   ]);
+  if (cfg.registry !== null && nonceLane !== undefined) {
+    // The address must hold the OrderRegistry runtime on the pinned chain,
+    // or the maker refuses to start.
+    const runtime = await assertRegistryRuntime(
+      legRpc.qrl,
+      cfg.registry.address,
+    );
+    if (cfg.registry.batchMax > 1) {
+      log(
+        runtime.batch
+          ? `registry batches on: up to ${cfg.registry.batchMax} orders and ${cfg.registry.batchMaxBytes} bytes of calldata per transaction`
+          : "registry batches off: the registry at MM_REGISTRY_ADDRESS has no postMany or cancelMany; every action goes out on its own",
+      );
+    }
+    const chain = new Web3RegistryChain({
+      rpcUrl: cfg.qrlRpcUrl,
+      registry: cfg.registry.address,
+      hexseed: cfg.qrlHexseed,
+      chainId: BigInt(cfg.qrlChainId),
+      timeoutMs: cfg.netTimeoutMs,
+      warn: (message) => {
+        log(message);
+      },
+    });
+    if (chain.account.toLowerCase() !== qrl.address.toLowerCase()) {
+      throw new Error("registry sender differs from the QRL leg account");
+    }
+    registryPublisher = new RegistryPublisher({
+      cfg: cfg.registry,
+      chain,
+      lane: nonceLane,
+      chainId: cfg.qrlChainId,
+      journalFile: `${cfg.stateFile}.registry`,
+      orders: () => state.all(),
+      assertOwned: () => {
+        stateLease.assertOwned();
+      },
+      nowS,
+      log,
+      onHealth: (info) => {
+        health.markRegistry(info);
+      },
+      batchRegistry: runtime.batch,
+    });
+    if (cfg.registry.intents) {
+      intentReader = new RegistryIntentReader({
+        chain,
+        chainId: cfg.qrlChainId,
+        registry: cfg.registry.address,
+        cursorFile: `${cfg.stateFile}.registry-intents`,
+        orders: () => state.all(),
+        assertOwned: () => {
+          stateLease.assertOwned();
+        },
+        nowS,
+        log,
+        // A new request is answered by a tick right away. Until the loop
+        // starts, the first tick answers it.
+        onRequest: () => {
+          if (tickTimer === undefined) return;
+          if (control.running) requestWaiting = true;
+          else runTick();
+        },
+      });
+    }
+    log(
+      `registry ${cfg.registry.address.slice(0, 12)}...: posting ${cfg.registry.post ? "on" : "off"}, fills ${cfg.registry.fill ? "on" : "off"}, requests ${cfg.registry.intents ? "answered" : "off"}, at most ${cfg.registry.maxGasPerHour} gas per hour, ${cfg.registry.confirmations} confirmation(s)`,
+    );
+  }
   health.markRuntimeVerified();
+  if (cfg.requestMode === null) {
+    log(
+      !cfg.refillBatch
+        ? "refill batch off: the ladder refills one listing per pair and direction per tick"
+        : cfg.registry === null
+          ? "refill batch inactive: MM_REFILL_BATCH needs MM_REGISTRY_ADDRESS; the ladder refills one listing per pair and direction per tick"
+          : "refill batch on: missing listings of a pair are signed in one tick and posted together; a listing a taker took comes back one per tick",
+    );
+  }
   if (cfg.drain)
     log(
       "drain mode active: cancelling open listings and posting no replacements",
@@ -307,9 +446,12 @@ async function main(): Promise<void> {
     );
   }
   log(`managing ${state.all().length} persisted order(s)`);
+  await intentReader?.poll();
   await engine.tick();
   if (!control.stopping) {
-    tickTimer = setInterval(() => void engine.tick(), cfg.tickMs);
+    registryPublisher?.start();
+    intentReader?.start();
+    tickTimer = setInterval(runTick, cfg.tickMs);
     if (requestMaker !== undefined) {
       log("request mode: publishing quotes and answering requests");
       pollTimer = setInterval(() => void pollRequests(), REQUEST_POLL_MS);
@@ -347,6 +489,8 @@ async function stop(reason: string, exitCode: number): Promise<void> {
   while (control.running) {
     await new Promise<void>((resolve) => setTimeout(resolve, 25));
   }
+  await intentReader?.stop();
+  await registryPublisher?.stop();
   protocolSigner.close();
   if (healthServer !== undefined) {
     await new Promise<void>((resolve) =>

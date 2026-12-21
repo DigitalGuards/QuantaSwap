@@ -149,6 +149,12 @@ export const qrlRpc = async (method: string, params: unknown[]): Promise<unknown
   );
   return rpc(QRL_LEG.rpc, method, params);
 };
+/** One QRL JSON-RPC call without the two identity reads qrlRpc adds to every
+ *  call. Only for the order registry reader (lib/chainBook.ts), which polls
+ *  and runs assertQrlNetwork on its own schedule to save requests on the
+ *  shared RPC route. */
+export const qrlRpcUnchecked = (method: string, params: unknown[]): Promise<unknown> =>
+  rpc(QRL_LEG.rpc, method, params);
 export const ethRpc = (method: string, params: unknown[]) => rpc(ETH_LEG.rpc, method, params);
 
 export async function getLegState(
