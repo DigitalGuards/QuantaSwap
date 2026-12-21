@@ -7,7 +7,7 @@ import deployment from "../../config/protocol-v2.json";
 // revealing the secret). 0 acts as soon as the lock is included at the
 // head block: a testnet-speed choice that accepts depth-1 reorg risk
 // (worst case, the maker's claim broadcast publishes the preimage while the
-// taker's lock reorgs away; see lib/htlc.ts). The QRL leg waits two blocks
+// taker's lock reorgs away; see lib/htlc.ts). The QRL leg waits one block
 // on RC1; the Sepolia leg keeps 0.
 // Production MUST gate on the `finalized` tag instead (ARCHITECTURE
 // section 2 sizes the timelock margins for full ~13 min finality).
@@ -24,11 +24,19 @@ export const QRL_LEG = {
   htlc: deployment.qrlHtlc,
   rpc: "/rpc/qrl",
   // RC1 has several validators, so a short reorganisation is possible there:
-  // wait two blocks (about two minutes) before acting on a QRL lock.
-  confirmations: 2,
+  // wait one block (about a minute) before acting on a QRL lock. Owner call
+  // (21 Dec 2026): testnet speed; two blocks made the taker wait too long.
+  confirmations: 1,
   explorerTx: "https://shorscan.com/tx/",
   explorerAddress: "https://shorscan.com/address/",
 };
+
+// The OrderRegistry the production makers post to on the RC1 Testnet
+// (docs/DEPLOYMENTS.md, second instance with batch calls, block 9827,
+// 18 Dec 2026). It lists orders, holds no funds, has no owner and cannot be
+// changed.
+export const QRL_ORDER_REGISTRY =
+  "Q3634b19188E238d888125c6cF29fBDb298a0e34103cC0DBD39f39766137Bc333d0201f59518fDef497533574B7e565f795205f65D48FE50ecE5208344ff9dC94";
 
 export const ETH_LEG = {
   key: "eth" as const,

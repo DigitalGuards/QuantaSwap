@@ -125,7 +125,7 @@ const capitalize = (text: string): string => text.charAt(0).toUpperCase() + text
 
 const depthWait = (confirmations: number): string =>
   confirmations > 0
-    ? `waiting for ${confirmations} more blocks so it cannot be undone`
+    ? `waiting for ${confirmations === 1 ? "1 more block" : `${confirmations} more blocks`} so it cannot be undone`
     : "confirming it on the network";
 
 function StatusPill({ state }: { state: LegState | undefined }) {

@@ -2,7 +2,7 @@
 import { cleanup, render, screen } from "@testing-library/react";
 import { MemoryRouter } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { QRL_LEG } from "@/config";
+import { QRL_LEG, QRL_ORDER_REGISTRY } from "@/config";
 import { HowItWorksPage } from "./HowItWorksPage";
 
 vi.mock("@/lib/htlc", async (importOriginal) => {
@@ -35,5 +35,12 @@ describe("HowItWorksPage", () => {
         })
         .getAttribute("href"),
     ).toBe(`https://shorscan.com/address/${QRL_LEG.htlc}`);
+    expect(
+      screen
+        .getByRole("link", {
+          name: `View the order registry contract ${QRL_ORDER_REGISTRY} on the explorer`,
+        })
+        .getAttribute("href"),
+    ).toBe(`https://shorscan.com/address/${QRL_ORDER_REGISTRY}`);
   });
 });
