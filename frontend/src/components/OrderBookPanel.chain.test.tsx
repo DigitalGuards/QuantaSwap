@@ -259,6 +259,15 @@ describe("orders read from the QRL chain", () => {
     expect(estimateRegistryCallFee).not.toHaveBeenCalled();
   });
 
+  it("shows no status line while every book answers", async () => {
+    state.book = { orders: [CHAIN_VIEW], quarantinedIds: [], mirrors: [mirror("available")] };
+    renderBook();
+    await chainRow();
+    expect(screen.queryByText(/All mirrors available/)).toBeNull();
+    expect(screen.queryByText("Order book not answering.")).toBeNull();
+    expect(screen.queryByRole("status")).toBeNull();
+  });
+
   it("keeps an open take box on its book row while the mirrors are only checking", async () => {
     state.book = { orders: [OTHER_BOOK_ORDER], quarantinedIds: [], mirrors: [mirror("available")] };
     renderBook();
