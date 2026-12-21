@@ -16,8 +16,9 @@
 //   265 s. When the maker locks on Sepolia (eth->qrl) its lock shows within
 //   a slot of the fill, so 300 s (five slots) covers both. When it locks on
 //   the QRL side (qrl->eth), the lock lands up to a slot after the fill and
-//   needs two more blocks of depth: 145 + 60 + 120, plus a poll and the
-//   taker's own wallet, is about 365 s, so 420 s (seven slots).
+//   needs more depth (QRL_LEG.confirmations, one block since 21 Dec 2026;
+//   the margin below was sized for two): 145 + 60 + 120, plus a poll and
+//   the taker's own wallet, is about 365 s, so 420 s (seven slots).
 // - No answer: once a block dated at least 60 s (one slot) past the
 //   request's expiry shows no fill, or the device clock is 300 s past it.
 
