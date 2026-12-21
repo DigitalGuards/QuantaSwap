@@ -37,6 +37,7 @@ import type {
   ManagedOrder,
   ManagedProtocolV1,
   ManagedRequestV1,
+  RegistryIntentV1,
   SelectedFillIntentV1,
 } from "./policy.js";
 import {
@@ -55,8 +56,10 @@ import {
   isRestricted,
   verifyFillIntentV1,
   verifyOfficialV1Proof,
+  verifyRegistryFillIntentV1,
   type CanonicalOrderV1Body,
   type FillIntentV1Body,
+  type FillIntentWindowV1,
   type MakerOrderAuthV1,
   type ProtocolAuthV1,
   type SignedCancelV1,
@@ -81,7 +84,23 @@ interface StateEnvelope {
   fills?: FillRecord[];
   /** Taker QRL accounts that must wait before a new request is answered. */
   cooldown?: CooldownRecord[];
+  /** Ladder listings a taker took that come back at the paced rate, one
+   *  per pair and direction per tick (MM_REFILL_BATCH). Written in the same
+   *  commit as the fill proof and as the listing that replaces it; absent
+   *  while empty, so a build without the setting reads the file unchanged. */
+  relistAfterFill?: RelistMark[];
 }
+
+/** A ladder listing vacated by a fill, held until a new listing takes its
+ *  place on the same rung. */
+export interface RelistMark {
+  /** The taken order. */
+  orderId: string;
+  asset: AssetSymbol;
+  direction: "eth->qrl" | "qrl->eth";
+  level: number;
+}
+const MAX_RELIST_MARKS = 256;
 
 export type StateMode = "ladder" | "request";
 
@@ -210,6 +229,45 @@ function parseStrandedCredits(raw: unknown): {
     });
   }
   return { entries, dropped };
+}
+
+function parseRelistMarks(raw: unknown): {
+  entries: RelistMark[];
+  dropped: number;
+} {
+  if (!isArray(raw)) return { entries: [], dropped: 0 };
+  const entries: RelistMark[] = [];
+  const seen = new Set<string>();
+  let dropped = 0;
+  for (const item of raw.slice(0, MAX_RELIST_MARKS)) {
+    if (
+      !isRecord(item) ||
+      Object.keys(item).length !== 4 ||
+      typeof item.orderId !== "string" ||
+      !/^[0-9a-f]{64}$/.test(item.orderId) ||
+      seen.has(item.orderId) ||
+      typeof item.asset !== "string" ||
+      !isAssetSymbol(item.asset) ||
+      (item.direction !== "eth->qrl" && item.direction !== "qrl->eth") ||
+      typeof item.level !== "number" ||
+      !Number.isSafeInteger(item.level) ||
+      item.level < 0
+    ) {
+      dropped += 1;
+      continue;
+    }
+    seen.add(item.orderId);
+    entries.push({
+      orderId: item.orderId,
+      asset: item.asset,
+      direction: item.direction,
+      level: item.level,
+    });
+  }
+  return {
+    entries,
+    dropped: dropped + Math.max(raw.length - MAX_RELIST_MARKS, 0),
+  };
 }
 
 type PersistedOrder = Omit<
@@ -1334,12 +1392,100 @@ function parseSelectedIntent(
   };
 }
 
+const TX_HASH_RE = /^0x[0-9a-f]{128}$/;
+
+function parseIntentWindow(raw: unknown, field: string): FillIntentWindowV1 {
+  const terms = proofObject(raw, field);
+  exactProofKeys(terms, ["issuedAt", "expiresAt", "nonce"], field);
+  const { issuedAt: rawIssuedAt, expiresAt: rawExpiresAt, nonce } = terms;
+  const issuedAt = proofInteger(rawIssuedAt, `${field}.issuedAt`);
+  const expiresAt = proofInteger(rawExpiresAt, `${field}.expiresAt`);
+  if (expiresAt <= issuedAt || expiresAt - issuedAt > 120) {
+    throw new Error(`${field} lifetime is malformed`);
+  }
+  return {
+    issuedAt,
+    expiresAt,
+    nonce: proofString(nonce, BYTES32_RE, `${field}.nonce`),
+  };
+}
+
+/** A request read from the OrderRegistry and selected for this order. It is
+ *  re-checked on every load with the rules applied when it was selected. */
+function parseRegistryIntent(
+  raw: unknown,
+  field: string,
+  orderDigest: string,
+  orderAuth: MakerOrderAuthV1,
+): RegistryIntentV1 {
+  const selected = proofObject(raw, field);
+  exactProofKeys(
+    selected,
+    [
+      "intentDigest",
+      "intent",
+      "terms",
+      "block",
+      "logIndex",
+      "txHash",
+      "receivedAt",
+    ],
+    field,
+  );
+  const {
+    intent: rawIntent,
+    terms: rawTerms,
+    intentDigest: rawDigest,
+    block,
+    logIndex,
+    txHash,
+    receivedAt,
+  } = selected;
+  const intent = parseIntentBody(rawIntent, `${field}.intent`);
+  const terms = parseIntentWindow(rawTerms, `${field}.terms`);
+  const intentDigest = proofString(
+    rawDigest,
+    BYTES32_RE,
+    `${field}.intentDigest`,
+  );
+  if (intent.orderDigest !== orderDigest)
+    throw new Error(`${field} references another order`);
+  if (computeFillIntentDigest(intent, terms) !== intentDigest) {
+    throw new Error(`${field} digest is malformed`);
+  }
+  if (
+    !verifyRegistryFillIntentV1(intent, terms, orderDigest, {
+      now: terms.issuedAt,
+      orderIssuedAt: orderAuth.issuedAt,
+      orderExpiresAt: orderAuth.expiresAt,
+    })
+  ) {
+    throw new Error(`${field} is malformed`);
+  }
+  return {
+    intentDigest,
+    intent,
+    terms,
+    block: proofInteger(block, `${field}.block`),
+    logIndex: proofInteger(logIndex, `${field}.logIndex`),
+    txHash: proofString(txHash, TX_HASH_RE, `${field}.txHash`),
+    receivedAt: proofInteger(receivedAt, `${field}.receivedAt`),
+  };
+}
+
+/** The proposal a fill answers, from the book or from the OrderRegistry. */
+interface AnsweredIntent {
+  intentDigest: string;
+  intent: FillIntentV1Body;
+  window: { issuedAt: number; expiresAt: number };
+}
+
 function parseFillProof(
   raw: unknown,
   field: string,
   order: CanonicalOrderV1Body,
   orderAuth: MakerOrderAuthV1,
-  selected: SelectedFillIntentV1,
+  selected: AnsweredIntent,
   makerQrlAccount: string,
 ): SignedFillV1 {
   const wrapper = proofObject(raw, field);
@@ -1423,8 +1569,8 @@ function parseFillProof(
     auth.scheme !== orderAuth.scheme ||
     auth.publicKey !== orderAuth.publicKey ||
     auth.descriptor !== orderAuth.descriptor ||
-    auth.issuedAt < selected.auth.issuedAt ||
-    auth.issuedAt >= selected.auth.expiresAt ||
+    auth.issuedAt < selected.window.issuedAt ||
+    auth.issuedAt >= selected.window.expiresAt ||
     auth.expiresAt > orderAuth.expiresAt ||
     auth.expiresAt - auth.issuedAt < 60 ||
     auth.expiresAt - auth.issuedAt > 900 ||
@@ -1574,6 +1720,7 @@ function parseProtocol(
     "fillAcknowledged",
     "releaseObserved",
     "selectedIntent",
+    "registryIntent",
     "fillProof",
     "cancelProof",
   ]);
@@ -1688,10 +1835,42 @@ function parseProtocol(
   ) {
     throw new Error(`${field}.selectedIntent is not from an allowed taker`);
   }
+  const { registryIntent: rawRegistryIntent } = protocol;
+  const registryIntent =
+    rawRegistryIntent === undefined || rawRegistryIntent === null
+      ? undefined
+      : parseRegistryIntent(
+          rawRegistryIntent,
+          `${field}.registryIntent`,
+          orderDigest,
+          orderAuth,
+        );
+  if (
+    registryIntent !== undefined &&
+    (selectedIntent !== undefined || request !== undefined)
+  ) {
+    throw new Error(
+      `${field}.registryIntent conflicts with a book selection or a request order`,
+    );
+  }
+  const answered: AnsweredIntent | undefined =
+    selectedIntent !== undefined
+      ? {
+          intentDigest: selectedIntent.intentDigest,
+          intent: selectedIntent.intent,
+          window: selectedIntent.auth,
+        }
+      : registryIntent !== undefined
+        ? {
+            intentDigest: registryIntent.intentDigest,
+            intent: registryIntent.intent,
+            window: registryIntent.terms,
+          }
+        : undefined;
   const fillProof =
     protocol["fillProof"] === undefined || protocol["fillProof"] === null
       ? undefined
-      : selectedIntent === undefined
+      : answered === undefined
         ? (() => {
             throw new Error(`${field}.fillProof has no selected intent`);
           })()
@@ -1700,7 +1879,7 @@ function parseProtocol(
             `${field}.fillProof`,
             orderBody,
             orderAuth,
-            selectedIntent,
+            answered,
             orderBody.makerQrlAccount,
           );
   const cancelProof =
@@ -1722,14 +1901,14 @@ function parseProtocol(
   if (releaseObserved && (!fillAcknowledged || fillProof === undefined)) {
     throw new Error(`${field}.releaseObserved has no acknowledged fill proof`);
   }
-  if (selectedIntent !== undefined) {
+  if (answered !== undefined) {
     if (
       order.preimage === null ||
       order.hashlock === null ||
       order.initiatorTimeout === null ||
       order.responderTimeout === null ||
-      order.takerEthAccount !== selectedIntent.intent.takerEthAccount ||
-      order.takerQrlAccount !== selectedIntent.intent.takerQrlAccount
+      order.takerEthAccount !== answered.intent.takerEthAccount ||
+      order.takerQrlAccount !== answered.intent.takerQrlAccount
     ) {
       throw new Error(`${field} selected intent projection is malformed`);
     }
@@ -1752,7 +1931,7 @@ function parseProtocol(
   ) {
     throw new Error(`${field} fill projection is malformed`);
   }
-  if (cancelProof !== undefined && selectedIntent !== undefined) {
+  if (cancelProof !== undefined && answered !== undefined) {
     throw new Error(`${field} cancellation follows an intent selection`);
   }
   return {
@@ -1763,6 +1942,7 @@ function parseProtocol(
     fillAcknowledged,
     releaseObserved,
     ...(selectedIntent === undefined ? {} : { selectedIntent }),
+    ...(registryIntent === undefined ? {} : { registryIntent }),
     ...(fillProof === undefined ? {} : { fillProof }),
     ...(cancelProof === undefined ? {} : { cancelProof }),
   };
@@ -1834,6 +2014,7 @@ export class StateFile {
   private stranded = new Map<string, StrandedCredit>();
   private fillLog: FillRecord[] = [];
   private cooldowns = new Map<string, number>();
+  private relistMarks = new Map<string, RelistMark>();
   /** Anything hydration could not read, for the operator. Reported, never
    *  fatal: refusing to start over a reporting record would be worse. */
   readonly warnings: string[] = [];
@@ -1941,6 +2122,16 @@ export class StateFile {
     this.fillLog = parseFillLog(envelope.fills);
     for (const entry of parseCooldowns(envelope.cooldown)) {
       this.cooldowns.set(entry.account, entry.until);
+    }
+    if (this.mode === "ladder") {
+      const marks = parseRelistMarks(envelope.relistAfterFill);
+      for (const mark of marks.entries)
+        this.relistMarks.set(mark.orderId, mark);
+      if (marks.dropped > 0) {
+        this.warnings.push(
+          `dropped ${marks.dropped} unreadable relist-after-fill record(s); those rungs refill with the round`,
+        );
+      }
     }
     const parsedStranded = parseStrandedCredits(envelope.strandedCredits);
     for (const entry of parsedStranded.entries) {
@@ -2243,6 +2434,72 @@ export class StateFile {
     }
   }
 
+  /** Ladder listings vacated by a fill and not yet replaced. */
+  relistAfterFill(): RelistMark[] {
+    this.assertHealthy();
+    return [...this.relistMarks.values()].map((mark) => ({ ...mark }));
+  }
+
+  /** Persist an order's fill proof together with the mark that brings its
+   *  rung back at the paced rate: one write, so a restart sees both or
+   *  neither. */
+  upsertTaken(order: ManagedOrder, mark: RelistMark): void {
+    this.assertHealthy();
+    const had = this.relistMarks.get(mark.orderId);
+    if (had === undefined && this.relistMarks.size >= MAX_RELIST_MARKS) {
+      // Bounded: past the cap a rung refills with the round.
+      this.upsert(order);
+      return;
+    }
+    this.relistMarks.set(mark.orderId, { ...mark });
+    try {
+      this.upsert(order);
+    } catch (err) {
+      if (this.poisoned === null) {
+        if (had === undefined) this.relistMarks.delete(mark.orderId);
+        else this.relistMarks.set(mark.orderId, had);
+      }
+      throw err;
+    }
+  }
+
+  /** Persist the listing that replaces a taken one together with the
+   *  removal of that one's mark. */
+  upsertRelisted(order: ManagedOrder, markOrderId: string): void {
+    this.assertHealthy();
+    const had = this.relistMarks.get(markOrderId);
+    this.relistMarks.delete(markOrderId);
+    try {
+      this.upsert(order);
+    } catch (err) {
+      if (this.poisoned === null && had !== undefined) {
+        this.relistMarks.set(markOrderId, had);
+      }
+      throw err;
+    }
+  }
+
+  /** Forget marks whose rung no longer waits for them. */
+  dropRelistMarks(orderIds: readonly string[]): void {
+    this.assertHealthy();
+    const removed: RelistMark[] = [];
+    for (const id of orderIds) {
+      const mark = this.relistMarks.get(id);
+      if (mark === undefined) continue;
+      removed.push(mark);
+      this.relistMarks.delete(id);
+    }
+    if (removed.length === 0) return;
+    try {
+      this.persist();
+    } catch (err) {
+      if (this.poisoned === null) {
+        for (const mark of removed) this.relistMarks.set(mark.orderId, mark);
+      }
+      throw err;
+    }
+  }
+
   private liveFills(): FillRecord[] {
     const floor = this.clock() - FILL_LOG_WINDOW_S;
     return this.fillLog
@@ -2339,6 +2596,9 @@ export class StateFile {
             fills: this.liveFills(),
             cooldown: this.liveCooldowns(),
           }
+        : {}),
+      ...(this.relistMarks.size > 0
+        ? { relistAfterFill: [...this.relistMarks.values()] }
         : {}),
     };
     let fileDescriptor: number | undefined;

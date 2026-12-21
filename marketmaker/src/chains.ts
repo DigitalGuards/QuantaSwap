@@ -7,6 +7,7 @@ import { Web3, type Transaction } from "@theqrl/web3";
 import type { Config } from "./config.js";
 import { assertQip55ExecutionReady } from "./qip55.js";
 import { assertQrlRuntime, settlementGasLimit, type LegRpc } from "./htlc.js";
+import { NonceInDoubtError, type QrlNonceLane } from "./registry-lane.js";
 
 /** Bound any promise so a hung library call cannot wedge the single-
  *  threaded tick. Used for @theqrl/web3, which takes no abort signal; the
@@ -247,7 +248,16 @@ export class QrlLeg implements LegSender {
   private readonly chainId: bigint;
   private readonly rpc: LegRpc;
 
-  constructor(cfg: QrlLegConfig) {
+  /**
+   * `lane` is set when the OrderRegistry publisher shares this account: every
+   * send then takes an explicit nonce from the shared lane, because the
+   * library would read the mined count and collide with a pending registry
+   * transaction. Without a lane the send is the library's, as before.
+   */
+  constructor(
+    cfg: QrlLegConfig,
+    private readonly lane?: QrlNonceLane,
+  ) {
     this.web3 = new Web3(new Web3.providers.HttpProvider(cfg.qrlRpcUrl));
     const account = this.web3.qrl.accounts.seedToAccount(cfg.qrlHexseed);
     assertQip55ExecutionReady(account.address, cfg.qrlHtlc);
@@ -321,18 +331,20 @@ export class QrlLeg implements LegSender {
         ? settlementGasLimit(qrlUint(estimated))
         : (qrlUint(estimated) * 13n) / 10n;
     await assertQrlRuntime(this.rpc);
-    const sending = this.web3.qrl.sendTransaction({
-      ...base,
-      gas,
-      maxPriorityFeePerGas: tip,
-    });
-    // The library emits the hash once the node took the raw transaction and
-    // answered with its Keccak-512 hash, before it polls for the receipt. The
-    // send starts on the next turn of the event loop, so a listener attached
-    // here is in time.
-    sending.on("transactionHash", (hash: unknown) => {
-      reportSent(options, () => txHashHex(hash));
-    });
+    const tx: Transaction = { ...base, gas, maxPriorityFeePerGas: tip };
+    let sending: ReturnType<Web3["qrl"]["sendTransaction"]>;
+    if (this.lane === undefined) {
+      sending = this.web3.qrl.sendTransaction(tx);
+      // The library emits the hash once the node took the raw transaction
+      // and answered with its Keccak-512 hash, before it polls for the
+      // receipt. The send starts on the next turn of the event loop, so a
+      // listener attached here is in time.
+      sending.on("transactionHash", (hash: unknown) => {
+        reportSent(options, () => txHashHex(hash));
+      });
+    } else {
+      sending = (await this.broadcastInLane(this.lane, tx, options)).sending;
+    }
     const receipt: unknown = await withTimeout(
       sending,
       this.txTimeoutMs,
@@ -341,5 +353,46 @@ export class QrlLeg implements LegSender {
     if (!isRecord(receipt))
       throw new TypeError("QRL transaction response is malformed");
     return txHashHex(receipt.transactionHash);
+  }
+
+  /** Broadcast with the lane's next nonce. The lane is held until the node
+   *  answered the broadcast (its hash, or a refusal) and released before the
+   *  receipt wait, which the caller runs as before. */
+  private broadcastInLane(
+    lane: QrlNonceLane,
+    tx: Transaction,
+    options: SendOptions,
+  ): Promise<{ sending: ReturnType<Web3["qrl"]["sendTransaction"]> }> {
+    return lane.submit(async (nonce) => {
+      const sending = this.web3.qrl.sendTransaction({ ...tx, nonce });
+      const node = { answered: false };
+      const broadcast = new Promise<{
+        sending: ReturnType<Web3["qrl"]["sendTransaction"]>;
+      }>((resolve, reject) => {
+        sending.on("transactionHash", (hash: unknown) => {
+          node.answered = true;
+          reportSent(options, () => txHashHex(hash));
+          resolve({ sending });
+        });
+        sending.then(
+          () => {
+            node.answered = true;
+            resolve({ sending });
+          },
+          (error: unknown) => {
+            node.answered = true;
+            reject(error instanceof Error ? error : new Error(String(error)));
+          },
+        );
+      });
+      try {
+        return await withTimeout(broadcast, this.netTimeoutMs, "qrl broadcast");
+      } catch (error) {
+        // Timed out with the library still sending: the nonce stays taken
+        // until the send settles or the node counts it.
+        if (!node.answered) throw new NonceInDoubtError(error, broadcast);
+        throw error;
+      }
+    });
   }
 }

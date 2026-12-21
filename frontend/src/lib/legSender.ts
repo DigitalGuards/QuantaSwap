@@ -6,7 +6,7 @@ import { requireHex } from "@/utils/guards";
 // behavior notes below are load-bearing.
 
 import type { BrowserProvider } from "ethers";
-import { ETH_LEG, QRL_LEG, legByKey, type LegKey } from "../config";
+import { ETH_LEG, QRL_LEG, QRL_ORDER_REGISTRY, legByKey, type LegKey } from "../config";
 import {
   hexToQ,
   shortAddr,
@@ -166,6 +166,57 @@ function qrlSettlementTx(
   };
 }
 
+/** One QRL transaction from the connected wallet to `to`, a contract this
+ *  build pins (the HTLC, or the order registry). `beforeWallet` runs after
+ *  every check and immediately before the wallet is asked. */
+async function sendQrlCall(
+  h: LegSenderHandles,
+  to: string,
+  data: string,
+  valueWei: bigint,
+  onSent?: SentHashHandler,
+  beforeWallet?: () => void,
+): Promise<void> {
+  if (!h.qrlAccount) throw new Error("QRL wallet not connected");
+  assertOwnAccount(h, "qrl", h.qrlAccount);
+  assertQip55ExecutionReady(h.qrlAccount, to);
+  await assertQrlNetwork((method, params) => h.qrlRequest({ method, params }));
+  let tx: Record<string, unknown> = {
+    from: h.qrlAccount,
+    to,
+    chainId: QRL_LEG.chainIdHex,
+    data,
+    ...(valueWei > 0n ? { value: `0x${valueWei.toString(16)}` } : {}),
+  };
+  if (h.qrlTransport === "extension") {
+    // The extension does not estimate gas; it feeds the dApp's fields
+    // into @theqrl/web3 0.5 signTransaction. Its legacy (gasPrice)
+    // branch fails web3 gas validation, so request type "0x2": the
+    // extension then fills maxFee/maxPriorityFee itself, the exact
+    // shape its own internal sends use. Numeric gas under both keys,
+    // decimal-string value. The relay wallet estimates itself, so it
+    // keeps the minimal hex shape.
+    const estimated = requireHex(await qrlRpc("qrl_estimateGas", [tx]));
+    const gasLimit = Number((BigInt(estimated) * 130n) / 100n);
+    if (!Number.isSafeInteger(gasLimit) || gasLimit <= 0)
+      throw new Error("Invalid QRL gas estimate");
+    tx = {
+      from: h.qrlAccount,
+      to,
+      chainId: QRL_LEG.chainIdHex,
+      value: valueWei.toString(),
+      data,
+      gas: gasLimit,
+      gasLimit,
+      type: "0x2",
+    };
+  }
+  await assertQrlNetwork((method, params) => h.qrlRequest({ method, params }));
+  assertLiveQrlAccount(h, h.qrlAccount);
+  beforeWallet?.();
+  reportSent("qrl", onSent, await h.qrlRequest({ method: "qrl_sendTransaction", params: [tx] }));
+}
+
 // `ethTo` overrides the ETH-leg target for ERC-20 approve transactions
 // (which go to the token contract); everything else goes to the HTLC.
 // The QRL leg always targets its HTLC. Return data is never decoded
@@ -183,49 +234,19 @@ export const makeLegSender =
       reportSent("eth", onSent, tx.hash);
       await tx.wait();
     } else {
-      if (!h.qrlAccount) throw new Error("QRL wallet not connected");
-      assertOwnAccount(h, "qrl", h.qrlAccount);
-      assertQip55ExecutionReady(h.qrlAccount, QRL_LEG.htlc);
-      await assertQrlNetwork((method, params) => h.qrlRequest({ method, params }));
-      let tx: Record<string, unknown> = {
-        from: h.qrlAccount,
-        to: QRL_LEG.htlc,
-        chainId: QRL_LEG.chainIdHex,
-        data,
-        ...(valueWei > 0n ? { value: `0x${valueWei.toString(16)}` } : {}),
-      };
-      if (h.qrlTransport === "extension") {
-        // The extension does not estimate gas; it feeds the dApp's fields
-        // into @theqrl/web3 0.5 signTransaction. Its legacy (gasPrice)
-        // branch fails web3 gas validation, so request type "0x2": the
-        // extension then fills maxFee/maxPriorityFee itself, the exact
-        // shape its own internal sends use. Numeric gas under both keys,
-        // decimal-string value. The relay wallet estimates itself, so it
-        // keeps the minimal hex shape.
-        const estimated = requireHex(await qrlRpc("qrl_estimateGas", [tx]));
-        const gasLimit = Number((BigInt(estimated) * 130n) / 100n);
-        if (!Number.isSafeInteger(gasLimit) || gasLimit <= 0)
-          throw new Error("Invalid QRL gas estimate");
-        tx = {
-          from: h.qrlAccount,
-          to: QRL_LEG.htlc,
-          chainId: QRL_LEG.chainIdHex,
-          value: valueWei.toString(),
-          data,
-          gas: gasLimit,
-          gasLimit,
-          type: "0x2",
-        };
-      }
-      await assertQrlNetwork((method, params) => h.qrlRequest({ method, params }));
-      assertLiveQrlAccount(h, h.qrlAccount);
-      reportSent(
-        "qrl",
-        onSent,
-        await h.qrlRequest({ method: "qrl_sendTransaction", params: [tx] }),
-      );
+      await sendQrlCall(h, QRL_LEG.htlc, data, valueWei, onSent);
     }
   };
+
+/** The taker's intent() call to the order registry, with the same checks and
+ *  transaction shape as a QRL leg send. Nothing waits for a receipt: the
+ *  caller reads its answer from the registry's logs. `beforeWallet` runs
+ *  right before the wallet is asked, after every check that can fail. */
+export const sendRegistryIntent = (
+  h: LegSenderHandles,
+  data: string,
+  opts: { beforeWallet?: () => void; onSent?: SentHashHandler } = {},
+): Promise<void> => sendQrlCall(h, QRL_ORDER_REGISTRY, data, 0n, opts.onSent, opts.beforeWallet);
 
 /** Refund, release and credit-moving calldata. It carries the HTLCv3
  *  settlement gas rule on every transport, because a refund that lands on

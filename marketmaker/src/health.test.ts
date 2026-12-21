@@ -83,6 +83,29 @@ describe("market maker health", () => {
     assert.equal(health.snapshot().consecutiveFailedTicks, 0);
   });
 
+  void it("degrades while the order book does not answer, leaving the tick error counts alone", () => {
+    const health = new MakerHealth({
+      deploymentFingerprint: "sha256:test",
+      assets: ["ETH"],
+      draining: false,
+      staleAfterMs: 60_000,
+    });
+    health.markRuntimeVerified();
+    health.markTickStarted(4);
+    health.markBookUnavailable(true);
+    health.markTickCompleted(4, 0);
+    const down = health.snapshot();
+    assert.equal(down.status, "degraded");
+    assert.equal(down.bookUnavailable, true);
+    assert.equal(down.lastTickErrorCount, 0);
+    assert.equal(down.consecutiveFailedTicks, 0);
+    health.markTickStarted(4);
+    health.markBookUnavailable(false);
+    health.markTickCompleted(4, 0);
+    assert.equal(health.snapshot().status, "ok");
+    assert.equal(health.snapshot().bookUnavailable, false);
+  });
+
   it("degrades when a running tick stops making progress", () => {
     let now = 1_800_000_000_000;
     const health = new MakerHealth({

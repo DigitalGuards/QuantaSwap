@@ -143,6 +143,69 @@ describe("active swap persistence", () => {
     expect(loadActiveSwap()?.prelocked).toBeUndefined();
   });
 
+  it("roundtrips a request sent on the QRL chain, before and after the maker's fill", () => {
+    const chainTake = {
+      registry: `Q${"Ab".repeat(64)}`,
+      maker: `Q${"c".repeat(128)}`,
+      orderId: `0x${"01".repeat(32)}`,
+      orderBytes: "0x5175616e7461",
+      intentBytes: "0x5175616e7462",
+      intentId: `0x${"02".repeat(32)}`,
+      intentIssuedAt: 1_800_000_000,
+      intentExpiresAt: 1_800_000_120,
+      releaseSecret: `0x${"03".repeat(32)}`,
+      fromBlock: 3684,
+    };
+    const waiting: ActiveSwap = { ...swap, role: "taker", hashlock: null, chainTake };
+    saveActiveSwap(waiting);
+    expect(loadActiveSwap()).toEqual(waiting);
+    const filled: ActiveSwap = {
+      ...waiting,
+      chainTake: {
+        ...chainTake,
+        txHash: `0x${"04".repeat(64)}`,
+        fill: {
+          bytes: "0x5175616e7463",
+          blockNumber: 3687,
+          blockHash: `0x${"05".repeat(64)}`,
+          transactionHash: `0x${"06".repeat(64)}`,
+        },
+      },
+    };
+    saveActiveSwap(filled);
+    expect(loadActiveSwap()).toEqual(filled);
+  });
+
+  it.each([
+    ["an account in mixed case", { maker: `Q${"C".repeat(128)}` }],
+    ["a short order id", { orderId: "0x01" }],
+    ["a missing secret", { releaseSecret: undefined }],
+    ["a 32-byte request hash", { txHash: `0x${"04".repeat(32)}` }],
+    ["a fractional block", { fromBlock: 1.5 }],
+  ])("rejects a chain request record with %s and keeps its bytes", (_name, change) => {
+    const raw = JSON.stringify({
+      ...swap,
+      role: "taker",
+      hashlock: null,
+      chainTake: {
+        registry: `Q${"ab".repeat(64)}`,
+        maker: `Q${"c".repeat(128)}`,
+        orderId: `0x${"01".repeat(32)}`,
+        orderBytes: "0x51",
+        intentBytes: "0x52",
+        intentId: `0x${"02".repeat(32)}`,
+        intentIssuedAt: 1_800_000_000,
+        intentExpiresAt: 1_800_000_120,
+        releaseSecret: `0x${"03".repeat(32)}`,
+        fromBlock: 3684,
+        ...change,
+      },
+    });
+    localStorage.setItem(SWAP_STORAGE_KEY, raw);
+    expect(loadActiveSwap()).toBeNull();
+    expect(localStorage.getItem(SWAP_STORAGE_KEY)).toBe(raw);
+  });
+
   it("distinguishes current order-book records from legacy recovery state", () => {
     const { termsBindingVersion: _version, ...legacy } = swap;
     expect(hasCurrentTermBinding(swap)).toBe(true);

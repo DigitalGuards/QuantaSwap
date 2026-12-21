@@ -25,6 +25,7 @@ export function canRetireExpiredUnfundedQuote(
     protocol !== undefined &&
     protocol.orderAuth.expiresAt <= now &&
     protocol.selectedIntent === undefined &&
+    protocol.registryIntent === undefined &&
     protocol.fillProof === undefined &&
     protocol.cancelProof === undefined &&
     !protocol.fillAcknowledged &&

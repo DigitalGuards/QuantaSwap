@@ -54,6 +54,20 @@ Run a client against the order book API. You have two starting points:
   hourly and daily volume, and a cooldown for takers who never lock, and runs the
   same lifecycle and decision core as the ladder. See
   [Request mode](../marketmaker/README.md#request-mode-made-to-size-swaps).
+- **On-chain publishing, optional**: the kit can also post its public orders,
+  their cancels and its accepted fills to the on-chain OrderRegistry
+  (`MM_REGISTRY_ADDRESS`, `MM_REGISTRY_POST`, `MM_REGISTRY_FILL`; all off by
+  default), so anyone can find them without the order book server. The
+  payloads are the unsigned canonical messages the maker already signs for
+  the book, checked with the readers' own rules before they are sent. It costs
+  QRL gas (a post is about 0.00022 Quanta on the RC1 testnet, a 28-order ladder
+  about 0.9 Quanta a day), stays under an hourly spend guard, and never holds
+  up quoting or settlement. While the order book does not answer, the posted
+  ladder stays live on chain: quotes are reposted, repriced and refreshed
+  there. `MM_REGISTRY_INTENTS=true` (off by default, needs posts and fills)
+  also answers fill requests takers post on chain, so a swap can finish
+  while the order book server is down. See
+  [Publishing to the OrderRegistry](../marketmaker/README.md#publishing-to-the-orderregistry-optional).
 - **Write your own**: the API is small. Portable authority is ML-DSA-87 signed;
   bearer capabilities remain only for origin-local presence and private rows.
   `marketmaker/src/orderbook.ts` and
@@ -296,7 +310,8 @@ risk:
   trust choices, policy, monitoring and encrypted backups. Do not clone the
   original operator's secret files, state volume or server access.
 - **Testnet only for now**: real-value production waits on QRL 2.0 mainnet.
-  Current contract addresses: [DEPLOYMENTS.md](DEPLOYMENTS.md). Testnet QRL:
-  the [ShorScan faucet](https://shorscan.com/faucet) (100 QRL per address per
-  24 hours). Funding figures for the reference kit:
+  Current contract addresses: [DEPLOYMENTS.md](DEPLOYMENTS.md). QRL v2.0 RC1
+  Testnet Quanta: the [ShorScan faucet](https://shorscan.com/faucet) (1 Quanta
+  per claim, once per address and per IP every 24 hours; RC1 test Quanta is
+  scarce). Funding figures for the reference kit:
   [marketmaker/README.md](../marketmaker/README.md#funding).

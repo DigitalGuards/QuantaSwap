@@ -620,9 +620,10 @@ export const releaseSignedOrder = async (
 
 /** Fire-and-forget release of a taker's reservation when they abandon or
  *  finish a swap; no-op for makers/sandbox. Funds are always governed
- *  on-chain, so failures are fine to ignore. */
+ *  on-chain, so failures are fine to ignore. A take sent on the QRL chain
+ *  never involved the book, so it has nothing to release there. */
 export const releaseTake = (s: ActiveSwap | null): void => {
-  if (s && s.role === "taker" && s.orderId) {
+  if (s && s.role === "taker" && s.orderId && s.chainTake === undefined) {
     if (s.releaseSecret !== undefined && s.fillDigest !== undefined) {
       void releaseSignedOrder(
         s.orderId,

@@ -19,6 +19,11 @@ import {
   type AssetSymbol,
 } from "./assets.js";
 import { MIN_FALLBACK_INTERVAL_S } from "./price.js";
+import { canonicalQip55QrlAddress, isQip55QrlAddress } from "./qip55.js";
+import {
+  REGISTRY_MAX_BATCH,
+  REGISTRY_MAX_BATCH_BYTES,
+} from "./registry-calls.js";
 import type { StateMode } from "./state.js";
 
 /** Per-asset limits of the request mode, in the asset's base units. */
@@ -57,6 +62,35 @@ export interface RequestModeConfig {
   sponsorFeeEthWei: bigint;
   /** Rows the maker retains (state plus admissions) before it stops signing. */
   maxRetainedRows: number;
+}
+
+/** On-chain OrderRegistry publishing (docs/ORDER_REGISTRY.md). Absent
+ *  unless MM_REGISTRY_ADDRESS is set; every switch is off by default. */
+export interface RegistryConfig {
+  /** The OrderRegistry on the pinned QRL chain, checksummed. */
+  address: string;
+  /** Post each public ladder order and cancel it when the maker withdraws
+   *  it before its expiry. */
+  post: boolean;
+  /** Record each fill this maker accepts for an order it posted. */
+  fill: boolean;
+  /** Answer fill requests takers post on the registry (`intent`), so a
+   *  swap goes ahead while the order book does not answer. */
+  intents: boolean;
+  /** The rolling hour guard holds new posts. All registry gas counts. */
+  maxGasPerHour: bigint;
+  /** Blocks on top of a registry transaction before it counts as done. */
+  confirmations: number;
+  /** Remaining signed lifetime needed before posting a quote. */
+  minPostLifeS: number;
+  /** Most posts or cancels sent together in one postMany or cancelMany,
+   *  from 1 (every action its own transaction, the default) to 32. Batches
+   *  go only to a registry runtime that takes them. */
+  batchMax: number;
+  /** Most calldata bytes in one batch. The default fits an RPC route that
+   *  takes 50 KB requests; a maker sending to its own node can raise it up
+   *  to the encoder's ceiling. */
+  batchMaxBytes: number;
 }
 
 /** Ladder policy for one ETH-leg asset. */
@@ -114,6 +148,12 @@ export interface Config {
   priceFallbackIntervalS: number;
   /** Stop posting when the cached price is older than this. */
   priceMaxAgeS: number;
+  /** Before it answers a taker on a ladder order, the maker must have
+   *  fetched the pair's price at most this many seconds ago: an older fetch
+   *  is repeated first, and without a fresh fetch the taker waits. A move
+   *  past the reprice threshold withdraws the order. The age runs from the
+   *  fetch; priceMaxAgeS bounds the source's own timestamp. */
+  fillPriceMaxAgeS: number;
   /** Cancel-and-repost open listings when the mid drifts beyond this. */
   repriceThresholdBps: bigint;
   /** Ladder step in basis points per level (asks above, bids below mid). */
@@ -159,6 +199,14 @@ export interface Config {
   /** Present when this process is a request maker. A ladder process has
    *  null and behaves as before. */
   requestMode: RequestModeConfig | null;
+  /** Present when MM_REGISTRY_ADDRESS is set. */
+  registry: RegistryConfig | null;
+  /** MM_REFILL_BATCH: a ladder pair's missing listings are signed and
+   *  stored in one tick, so the registry publisher posts them together, and
+   *  a new listing takes its pair's latest expiry when that leaves enough
+   *  life for a batch. A listing a taker took still comes back one per pair
+   *  and direction per tick. Takes effect only with the registry on. */
+  refillBatch: boolean;
 }
 
 /** Defaults of the request mode per asset, in human units. */
@@ -202,6 +250,16 @@ export function envBool(name: string, fallback: boolean): boolean {
   if (raw !== "true" && raw !== "false")
     throw new Error(`${name} must be true or false`);
   return raw === "true";
+}
+
+/** A switch spelled on or off. */
+export function envOnOff(name: string, fallback: boolean): boolean {
+  const raw = env(name, fallback ? "on" : "off")
+    .trim()
+    .toLowerCase();
+  if (raw !== "on" && raw !== "off")
+    throw new Error(`${name} must be on or off`);
+  return raw === "on";
 }
 
 export function envWei(name: string, fallback: bigint): bigint {
@@ -369,6 +427,138 @@ export function loadRequestModeConfig(
   };
 }
 
+/** Approximate length of one QRL slot in seconds. */
+export const REGISTRY_SLOT_S = 60;
+
+/** Two slots for inclusion, the reader's depth, its default poll interval,
+ *  one minute for a response, and the maker's refresh window. */
+export function registryPostLifeS(
+  confirmations: number,
+  leadS: number,
+  tickS: number,
+): number {
+  return (2 + confirmations) * REGISTRY_SLOT_S + 15 + 60 + leadS + tickS;
+}
+
+/** Default spend guard: a 28-order ladder that reposts every rung every
+ *  10 minutes posts 168 orders an hour, about 14.9 million gas. */
+export const DEFAULT_REGISTRY_MAX_GAS_PER_HOUR = 20_000_000n;
+/** The guard must leave room for at least one post, one fill and a cancel. */
+const MIN_REGISTRY_MAX_GAS_PER_HOUR = 250_000n;
+/** 16,384 calldata bytes (8 typical orders) and the 7,219-byte ML-DSA-87
+ *  signature and key, sent as hex, fit a 50 KB JSON-RPC request. */
+export const DEFAULT_REGISTRY_BATCH_MAX_BYTES = 16_384;
+const MIN_REGISTRY_BATCH_MAX_BYTES = 4_096;
+
+/** OrderRegistry settings. Off unless MM_REGISTRY_ADDRESS is set; a switch
+ *  without an address, an address without a switch, a fill switch without
+ *  posting and a request maker are refused, so a misread setting never
+ *  starts a maker that does something else than the operator meant. */
+export function loadRegistryConfig(
+  requestMode: RequestModeConfig | null,
+  leadS = DEFAULT_ORDER_REFRESH_LEAD_S,
+  tickS = 15,
+): RegistryConfig | null {
+  const address = env("MM_REGISTRY_ADDRESS", "").trim();
+  const post = envBool("MM_REGISTRY_POST", false);
+  const fill = envBool("MM_REGISTRY_FILL", false);
+  const intents = envBool("MM_REGISTRY_INTENTS", false);
+  const rawGas = env(
+    "MM_REGISTRY_MAX_GAS_PER_HOUR",
+    DEFAULT_REGISTRY_MAX_GAS_PER_HOUR.toString(),
+  );
+  const rawConfirmations = env("MM_REGISTRY_CONFIRMATIONS", "3");
+  const rawBatchMax = env("MM_REGISTRY_BATCH_MAX", "1");
+  const rawBatchMaxBytes = env(
+    "MM_REGISTRY_BATCH_MAX_BYTES",
+    DEFAULT_REGISTRY_BATCH_MAX_BYTES.toString(),
+  );
+  if (address === "") {
+    if (post || fill || intents) {
+      throw new Error(
+        "MM_REGISTRY_POST, MM_REGISTRY_FILL and MM_REGISTRY_INTENTS need MM_REGISTRY_ADDRESS",
+      );
+    }
+    return null;
+  }
+  if (!isQip55QrlAddress(address)) {
+    throw new Error(
+      "MM_REGISTRY_ADDRESS must be a 64-byte QRL address (Q and 128 hex digits, valid checksum)",
+    );
+  }
+  if (!post && !fill) {
+    throw new Error(
+      "MM_REGISTRY_ADDRESS is set but MM_REGISTRY_POST and MM_REGISTRY_FILL are both false: set MM_REGISTRY_POST=true, or clear the address",
+    );
+  }
+  if (fill && !post) {
+    throw new Error(
+      "MM_REGISTRY_FILL records fills of orders this maker posted on chain, so it needs MM_REGISTRY_POST=true",
+    );
+  }
+  if (intents && !(post && fill)) {
+    throw new Error(
+      "MM_REGISTRY_INTENTS answers requests for orders this maker posted, with a fill recorded on chain, so it needs MM_REGISTRY_POST=true and MM_REGISTRY_FILL=true",
+    );
+  }
+  if (requestMode !== null) {
+    throw new Error(
+      "MM_REGISTRY_* applies to the ladder maker: a request maker signs private orders, which are never published on chain",
+    );
+  }
+  if (!/^[0-9]{1,15}$/.test(rawGas)) {
+    throw new Error("MM_REGISTRY_MAX_GAS_PER_HOUR must be a whole gas amount");
+  }
+  const maxGasPerHour = BigInt(rawGas);
+  if (maxGasPerHour < MIN_REGISTRY_MAX_GAS_PER_HOUR) {
+    throw new Error(
+      `MM_REGISTRY_MAX_GAS_PER_HOUR must be at least ${MIN_REGISTRY_MAX_GAS_PER_HOUR}`,
+    );
+  }
+  const confirmations = Number(rawConfirmations);
+  if (
+    !/^[0-9]+$/.test(rawConfirmations) ||
+    !Number.isSafeInteger(confirmations) ||
+    confirmations < 1 ||
+    confirmations > 64
+  ) {
+    throw new Error(
+      "MM_REGISTRY_CONFIRMATIONS must be a whole number from 1 to 64",
+    );
+  }
+  const batchMax = Number(rawBatchMax);
+  if (
+    !/^[0-9]{1,2}$/.test(rawBatchMax) ||
+    batchMax < 1 ||
+    batchMax > REGISTRY_MAX_BATCH
+  ) {
+    throw new Error(
+      `MM_REGISTRY_BATCH_MAX must be a whole number from 1 to ${REGISTRY_MAX_BATCH}`,
+    );
+  }
+  const batchMaxBytes = Number(rawBatchMaxBytes);
+  if (
+    !/^[0-9]{1,6}$/.test(rawBatchMaxBytes) ||
+    batchMaxBytes < MIN_REGISTRY_BATCH_MAX_BYTES ||
+    batchMaxBytes > REGISTRY_MAX_BATCH_BYTES
+  ) {
+    throw new Error(
+      `MM_REGISTRY_BATCH_MAX_BYTES must be a whole number from ${MIN_REGISTRY_BATCH_MAX_BYTES} to ${REGISTRY_MAX_BATCH_BYTES}`,
+    );
+  }
+  return {
+    address: canonicalQip55QrlAddress(address),
+    post,
+    fill,
+    intents,
+    maxGasPerHour,
+    confirmations,
+    minPostLifeS: registryPostLifeS(confirmations, leadS, tickS),
+    batchMax,
+    batchMaxBytes,
+  };
+}
+
 function parseAssets(raw: string): AssetSymbol[] {
   const out: AssetSymbol[] = [];
   for (const part of raw.split(",")) {
@@ -436,18 +626,6 @@ export function loadConfig(): Config {
   const ethOrderWei = envWei("MM_ETH_ORDER_WEI", 2n * 10n ** 16n); // 0.02 ETH base size
   const ethReserveWei = envWei("MM_ETH_RESERVE_WEI", 5n * 10n ** 16n);
   const healthPort = envInt("MM_HEALTH_PORT", 8092);
-  const orderLifetimeS = Number(
-    env("MM_ORDER_LIFETIME_S", String(DEFAULT_ORDER_LIFETIME_S)),
-  );
-  if (
-    !Number.isSafeInteger(orderLifetimeS) ||
-    orderLifetimeS < 180 ||
-    orderLifetimeS > 1800
-  ) {
-    throw new Error(
-      "MM_ORDER_LIFETIME_S must be an integer between 180 and 1800",
-    );
-  }
   if (healthPort > 65_535)
     throw new Error("MM_HEALTH_PORT must be at most 65535");
   const priceFallbackIntervalS = envInt(
@@ -460,6 +638,7 @@ export function loadConfig(): Config {
     );
   }
   const requestMode = loadRequestModeConfig(assets);
+
   // A request maker has its own state file: a ladder instance's default path
   // is never picked up by accident.
   const stateFile = env("MM_STATE_FILE", "");
@@ -495,6 +674,28 @@ export function loadConfig(): Config {
   const orderRefreshLeadS = Number(
     env("MM_ORDER_REFRESH_LEAD_S", String(DEFAULT_ORDER_REFRESH_LEAD_S)),
   );
+  const registry = loadRegistryConfig(requestMode, orderRefreshLeadS, tickS);
+  const defaultLife =
+    registry === null
+      ? DEFAULT_ORDER_LIFETIME_S
+      : Math.max(600, registry.minPostLifeS + REGISTRY_SLOT_S);
+  const orderLifetimeS = Number(
+    env("MM_ORDER_LIFETIME_S", String(defaultLife)),
+  );
+  if (
+    !Number.isSafeInteger(orderLifetimeS) ||
+    orderLifetimeS < 180 ||
+    orderLifetimeS > 1800
+  ) {
+    throw new Error(
+      "MM_ORDER_LIFETIME_S must be an integer between 180 and 1800",
+    );
+  }
+  if (registry !== null && orderLifetimeS <= registry.minPostLifeS) {
+    throw new Error(
+      `MM_ORDER_LIFETIME_S must exceed ${String(registry.minPostLifeS)} seconds for MM_REGISTRY_CONFIRMATIONS, reader polling, refresh and response time`,
+    );
+  }
   const minOrderRefreshLeadS = 60 + tickS;
   const maxOrderRefreshLeadS = orderLifetimeS - 60 - tickS;
   if (
@@ -559,6 +760,7 @@ export function loadConfig(): Config {
     priceRefreshS: envInt("MM_PRICE_REFRESH_S", 300),
     priceFallbackIntervalS,
     priceMaxAgeS: envInt("MM_PRICE_MAX_AGE_S", 1800),
+    fillPriceMaxAgeS: envInt("MM_FILL_PRICE_MAX_AGE_S", 30),
     repriceThresholdBps: envWei("MM_REPRICE_THRESHOLD_BPS", 100n), // 1%
     levelStepBps: envWei("MM_LEVEL_STEP_BPS", 50n), // 0.5% per rung
     ethReserveWei,
@@ -586,5 +788,7 @@ export function loadConfig(): Config {
     drain: envBool("MM_DRAIN", false),
     sponsorClaims: envBool("MM_SPONSOR_CLAIMS", true),
     requestMode,
+    registry,
+    refillBatch: envOnOff("MM_REFILL_BATCH", false),
   };
 }
