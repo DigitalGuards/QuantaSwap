@@ -15,6 +15,7 @@ import { Wallet, keccak256 } from "ethers";
 import {
   EthLeg,
   MAX_QRL_TIP_WEI,
+  MAX_SUGGESTED_QRL_TIP_WEI,
   MIN_QRL_TIP_WEI,
   QrlLeg,
   suggestedQrlTip,
@@ -416,11 +417,11 @@ describe("QrlLeg fee inputs", () => {
     assert.ok(!methods.includes("qrl_gasPrice"), "no dead gasPrice read");
   });
 
-  it("caps a hostile suggestion at MAX_QRL_TIP_WEI", async () => {
+  it("caps a hostile suggestion at MAX_SUGGESTED_QRL_TIP_WEI", async () => {
     tipAnswer = { result: `0x${(10_000n * GWEI).toString(16)}` };
     const fees = await signedFees();
-    assert.equal(fees.maxPriorityFeePerGas, MAX_QRL_TIP_WEI);
-    assert.equal(fees.maxFeePerGas, 2n * BASE_FEE + MAX_QRL_TIP_WEI);
+    assert.equal(fees.maxPriorityFeePerGas, MAX_SUGGESTED_QRL_TIP_WEI);
+    assert.equal(fees.maxFeePerGas, 2n * BASE_FEE + MAX_SUGGESTED_QRL_TIP_WEI);
   });
 
   it("falls back to the floor on a node without the method", async () => {
@@ -658,13 +659,19 @@ describe("suggestedQrlTip", () => {
     const log = collect();
     assert.equal(
       await suggestedQrlTip(
-        () => Promise.resolve(MAX_QRL_TIP_WEI + 1n),
+        () => Promise.resolve(MAX_SUGGESTED_QRL_TIP_WEI + 1n),
         log.warn,
       ),
-      MAX_QRL_TIP_WEI,
+      MAX_SUGGESTED_QRL_TIP_WEI,
     );
     assert.equal(log.lines.length, 1);
     assert.match(log.lines[0]!, /capped/);
+  });
+
+  void it("leaves a capped suggestion room for five 25% raises", () => {
+    let tip = MAX_SUGGESTED_QRL_TIP_WEI;
+    for (let i = 0; i < 5; i += 1) tip = (tip * 5n) / 4n + 1n;
+    assert.ok(tip <= MAX_QRL_TIP_WEI, `${tip}`);
   });
 
   it("falls back to the floor and logs on a failed read or an unusable answer", async () => {
