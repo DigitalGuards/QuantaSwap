@@ -134,9 +134,10 @@ async function estimateQrlSettlementGas(tx: Record<string, unknown>): Promise<bi
 /** The QRL leg's transaction shape, per transport. The extension does not
  *  estimate: it feeds these fields into @theqrl/web3 signTransaction, whose
  *  legacy branch fails gas validation, so it gets type "0x2" with numeric
- *  gas under both keys and a decimal-string value. The relay wallet does
- *  estimate, and honours an explicit `gas` when one is supplied, which is
- *  how the settlement buffer reaches it. */
+ *  gas under both keys and an explicit value, as a hex quantity like every
+ *  other amount in JSON-RPC. The relay wallet does estimate, and honours an
+ *  explicit `gas` when one is supplied, which is how the settlement buffer
+ *  reaches it. */
 function qrlSettlementTx(
   account: string,
   data: string,
@@ -149,7 +150,7 @@ function qrlSettlementTx(
       from: account,
       to: QRL_LEG.htlc,
       chainId: QRL_LEG.chainIdHex,
-      value: valueWei.toString(),
+      value: `0x${valueWei.toString(16)}`,
       data,
       gas: Number(gasLimit),
       gasLimit: Number(gasLimit),
@@ -193,9 +194,9 @@ async function sendQrlCall(
     // into @theqrl/web3 0.5 signTransaction. Its legacy (gasPrice)
     // branch fails web3 gas validation, so request type "0x2": the
     // extension then fills maxFee/maxPriorityFee itself, the exact
-    // shape its own internal sends use. Numeric gas under both keys,
-    // decimal-string value. The relay wallet estimates itself, so it
-    // keeps the minimal hex shape.
+    // shape its own internal sends use. Numeric gas under both keys, and
+    // the value always present as a hex quantity. The relay wallet
+    // estimates itself, so it keeps the minimal hex shape.
     const estimated = requireHex(await qrlRpc("qrl_estimateGas", [tx]));
     const gasLimit = Number((BigInt(estimated) * 130n) / 100n);
     if (!Number.isSafeInteger(gasLimit) || gasLimit <= 0)
@@ -204,7 +205,7 @@ async function sendQrlCall(
       from: h.qrlAccount,
       to,
       chainId: QRL_LEG.chainIdHex,
-      value: valueWei.toString(),
+      value: `0x${valueWei.toString(16)}`,
       data,
       gas: gasLimit,
       gasLimit,
