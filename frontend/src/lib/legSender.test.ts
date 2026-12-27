@@ -214,9 +214,37 @@ describe("secret-bearing claim preflight", () => {
       // explicit canonical hex quantity.
       expect(sent?.params?.[0]).toMatchObject(
         transport === "extension"
-          ? { gas: Number(expected), gasLimit: Number(expected) }
+          ? { value: "0x0", gas: Number(expected), gasLimit: Number(expected) }
           : { gas: `0x${expected.toString(16)}` },
       );
+    }
+  });
+
+  // A decimal string such as "1500" is no JSON-RPC quantity, and a wallet may
+  // refuse the request for it.
+  it("writes the amount of a QRL lock as a hex quantity on both transports", async () => {
+    for (const transport of ["extension", "relay"] as const) {
+      vi.stubGlobal("fetch", settlementFetch({ qrlEstimate: "0x10000" }));
+      const qrlRequest = vi.fn(
+        async ({ method }: { method: string; params?: unknown[] }): Promise<unknown> => {
+          if (method === "qrl_chainId") return QRL_LEG.chainIdHex;
+          if (method === "qrl_getBlockByNumber")
+            return { number: "0x0", hash: QRL_LEG.genesisHash };
+          if (method === "qrl_sendTransaction") return `0x${"12".repeat(64)}`;
+          throw new Error("Unexpected wallet request");
+        },
+      );
+      await makeLegSender({
+        browserProvider: null,
+        ensureSepolia: vi.fn(),
+        qrlAccount: QRL_ACCOUNT,
+        qrlTransport: transport,
+        qrlRequest,
+      })("qrl", DATA, 1_500_000_000_000_000_000n);
+      const sent = qrlRequest.mock.calls
+        .map(([args]) => args)
+        .find((args) => args.method === "qrl_sendTransaction");
+      expect(sent?.params?.[0]).toMatchObject({ value: "0x14d1120d7b160000" });
     }
   });
 
@@ -514,7 +542,7 @@ describe("the order registry request", () => {
           from: QRL_ACCOUNT,
           to: QRL_ORDER_REGISTRY,
           chainId: QRL_LEG.chainIdHex,
-          value: "0",
+          value: "0x0",
           data: DATA,
           gas: Math.floor((0x10000 * 130) / 100),
           gasLimit: Math.floor((0x10000 * 130) / 100),
