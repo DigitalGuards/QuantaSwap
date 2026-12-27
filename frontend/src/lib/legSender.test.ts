@@ -226,12 +226,12 @@ describe("secret-bearing claim preflight", () => {
     for (const transport of ["extension", "relay"] as const) {
       vi.stubGlobal("fetch", settlementFetch({ qrlEstimate: "0x10000" }));
       const qrlRequest = vi.fn(
-        async ({ method }: { method: string; params?: unknown[] }): Promise<unknown> => {
-          if (method === "qrl_chainId") return QRL_LEG.chainIdHex;
+        ({ method }: { method: string; params?: unknown[] }): Promise<unknown> => {
+          if (method === "qrl_chainId") return Promise.resolve(QRL_LEG.chainIdHex);
           if (method === "qrl_getBlockByNumber")
-            return { number: "0x0", hash: QRL_LEG.genesisHash };
-          if (method === "qrl_sendTransaction") return `0x${"12".repeat(64)}`;
-          throw new Error("Unexpected wallet request");
+            return Promise.resolve({ number: "0x0", hash: QRL_LEG.genesisHash });
+          if (method === "qrl_sendTransaction") return Promise.resolve(`0x${"12".repeat(64)}`);
+          return Promise.reject(new Error("Unexpected wallet request"));
         },
       );
       await makeLegSender({
