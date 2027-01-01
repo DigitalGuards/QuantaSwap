@@ -1,5 +1,5 @@
 import { NavLink, Link } from "react-router";
-import { Wallet, LogOut, Moon, Sun } from "lucide-react";
+import { Lock, LogOut, Moon, Sun, Wallet } from "lucide-react";
 import { Logo } from "@/components/Logo";
 import { AddressFingerprint } from "@/components/AddressFingerprint";
 import { Button } from "@/components/UI/Button";
@@ -21,6 +21,8 @@ interface WalletSlotProps {
   explorerBase: string;
   explorerName: string;
   pending?: boolean;
+  /** The chosen wallet is locked: no account until its unlock. */
+  locked?: boolean;
   onConnect: () => void;
   onDisconnect?: (() => void) | undefined;
 }
@@ -31,11 +33,23 @@ function WalletSlot({
   explorerBase,
   explorerName,
   pending,
+  locked,
   onConnect,
   onDisconnect,
 }: WalletSlotProps) {
+  const disconnectButton = onDisconnect ? (
+    <Button
+      variant="ghost"
+      size="sm"
+      className="px-2 text-muted-foreground"
+      onClick={onDisconnect}
+      aria-label={`Disconnect ${label}`}
+    >
+      <LogOut className="h-4 w-4" />
+    </Button>
+  ) : null;
+  const chainLabel = label.startsWith("QRL") ? "QRL" : "ETH";
   if (account) {
-    const chainLabel = label.startsWith("QRL") ? "QRL" : "ETH";
     return (
       <div className="flex items-center gap-1">
         <a
@@ -51,17 +65,24 @@ function WalletSlot({
           </span>
           <AddressFingerprint address={account} className="hidden xl:inline" />
         </a>
-        {onDisconnect ? (
-          <Button
-            variant="ghost"
-            size="sm"
-            className="px-2 text-muted-foreground"
-            onClick={onDisconnect}
-            aria-label={`Disconnect ${label}`}
-          >
-            <LogOut className="h-4 w-4" />
-          </Button>
-        ) : null}
+        {disconnectButton}
+      </div>
+    );
+  }
+  if (locked) {
+    return (
+      <div className="flex items-center gap-1">
+        <Button
+          size="sm"
+          variant="outline"
+          onClick={onConnect}
+          aria-label={`${label} locked. Choose a wallet`}
+        >
+          <Lock className="h-4 w-4" />
+          <span className="md:hidden">{chainLabel}</span>
+          <span className="hidden whitespace-nowrap md:inline">{label} locked</span>
+        </Button>
+        {disconnectButton}
       </div>
     );
   }
@@ -123,8 +144,11 @@ export function Header(props: Props) {
             explorerBase={QRL_LEG.explorerAddress}
             explorerName="ShorScan"
             pending={props.qrlStatus === "pairing"}
+            locked={props.qrlStatus === "locked"}
             onConnect={props.onConnectQrl}
-            onDisconnect={props.qrlAccount ? props.onDisconnectQrl : undefined}
+            onDisconnect={
+              props.qrlAccount || props.qrlStatus === "locked" ? props.onDisconnectQrl : undefined
+            }
           />
           {props.onToggleTheme ? (
             <Button

@@ -1,4 +1,4 @@
-import { isArray } from "@/utils/guards";
+import { isArray, isRecord } from "@/utils/guards";
 import { isProviderDetail } from "@/lib/providerGuards";
 // QRL leg wallet with an EIP-6963 picker across the two QRL-capable
 // transports: the QRL browser extension (injected provider) and MyQRLWallet
@@ -26,14 +26,20 @@ import {
   type Eip6963ProviderInfo,
 } from "@qrlwallet/connect-ui/wallets";
 import { createApprovalRequests, isApprovalMethod } from "@qrlwallet/connect-ui/flow";
+import {
+  createExtensionSession,
+  type ExtensionSession,
+  type ExtensionSessionProvider,
+  type ExtensionSessionState,
+} from "@qrlwallet/connect-ui/extension";
 import { rememberInjectedWallet, rememberedInjectedWallet } from "@/lib/injectedWalletMemory";
 import {
   bindAuthorizedMessageSigner,
   getAuthorizedQrlAccount,
+  isQrlAddress,
   requireQrlAccount,
 } from "@/lib/qrlAddress";
 import {
-  activateExtensionAfterRelayRetirement,
   ChannelTaskGuard,
   ConnectionAttemptGuard,
   RelayResetGuard,
@@ -41,7 +47,11 @@ import {
 } from "@/lib/relayReset";
 import { errorMessage } from "@/utils/errorMessage";
 
-export type QrlStatus = "disconnected" | "pairing" | "connected";
+/**
+ * "locked" keeps the chosen extension without an account: it shares none while
+ * it is locked, and its account comes back by itself after the unlock.
+ */
+export type QrlStatus = "disconnected" | "pairing" | "connected" | "locked";
 /** Which transport is active; drives the qrl_sendTransaction param shape. */
 export type QrlTransport = "relay" | "extension";
 
@@ -53,11 +63,41 @@ const QRL_CONNECT_RDNS = QRL_CONNECT_PROVIDER_INFO.rdns;
 export interface QrlProvider {
   request(args: { method: string; params?: unknown[] | object }): Promise<unknown>;
   on?(event: string, handler: (...args: unknown[]) => void): void;
+  removeListener?(event: string, handler: (...args: unknown[]) => void): void;
 }
 
 interface Eip6963Detail {
   info: { uuid: string; name: string; icon: string; rdns: string };
   provider: QrlProvider;
+}
+
+/** The extension that holds the QRL leg, with the session that follows its account. */
+interface ActiveExtension {
+  provider: QrlProvider;
+  session: ExtensionSession;
+}
+
+/** The provider as the session needs it: an event it cannot report never fires. */
+function sessionProvider(provider: QrlProvider): ExtensionSessionProvider {
+  return {
+    request: (args) => provider.request(args),
+    on: (event, listener) => provider.on?.(event, listener),
+    removeListener: (event, listener) => provider.removeListener?.(event, listener),
+  };
+}
+
+/**
+ * Whether an extension that counted as locked answers again: with an account,
+ * or with 4100 when this site has lost its permission. It opens no prompt, and
+ * a failed request says nothing about the lock.
+ */
+async function answersAgain(provider: QrlProvider): Promise<boolean> {
+  try {
+    const accounts = await provider.request({ method: "qrl_accounts" });
+    return isArray(accounts) && accounts.length > 0;
+  } catch (err) {
+    return isRecord(err) && err.code === 4100;
+  }
 }
 
 /**
@@ -93,8 +133,7 @@ export type DiscoveredQrlWallet = MyQrlWalletRow | OtherQrlWalletRow;
 export function useQrlWallet() {
   const sdkRef = useRef<QRLConnect | null>(null);
   const detailMapRef = useRef(new Map<string, Eip6963Detail>());
-  const extensionRef = useRef<QrlProvider | null>(null);
-  const wiredExtensionProvidersRef = useRef(new WeakSet<QrlProvider>());
+  const extensionRef = useRef<ActiveExtension | null>(null);
   const kindRef = useRef<QrlTransport | null>(null);
   const userDisconnectedRef = useRef(false);
   const wasConnectedRef = useRef(false);
@@ -102,15 +141,12 @@ export function useQrlWallet() {
   const disconnectInFlightRef = useRef<Promise<unknown> | null>(null);
   const relayResetGuardRef = useRef(new RelayResetGuard());
   const connectionAttemptGuardRef = useRef(new ConnectionAttemptGuard());
-  // The extension this tab had connected before a reload, read once, and the
-  // generation of its restore. A choice, a disconnect or an unmount moves the
-  // generation on, so a late restore answer connects nothing.
+  // The extension this tab had connected before a reload, read once.
   const [extensionRestore] = useState(() => {
     const remembered = rememberedInjectedWallet("qrl");
     return remembered !== null && QRL_EXTENSION_RDNS.has(remembered) ? remembered : null;
   });
   const extensionRestoreDoneRef = useRef(false);
-  const restoreGenerationRef = useRef(0);
   const [wallets, setWallets] = useState<DiscoveredQrlWallet[]>([]);
   const [announced, setAnnounced] = useState<Eip6963ProviderInfo[]>([]);
   const [approvals] = useState(createApprovalRequests);
@@ -123,17 +159,28 @@ export function useQrlWallet() {
   const [uri, setUri] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  const setTransport = useCallback((next: QrlTransport | null, extensionRdns?: string) => {
-    kindRef.current = next;
-    setKind(next);
-    setRdns(
-      next === "relay" ? QRL_CONNECT_RDNS : next === "extension" ? (extensionRdns ?? null) : null,
-    );
-    // A reload of this tab restores a connected extension. Every other
-    // transport change forgets it; the relay restores from the SDK's stored
-    // session.
-    rememberInjectedWallet("qrl", next === "extension" ? (extensionRdns ?? null) : null);
+  /** Ends the extension's session: a late answer or event of it changes nothing. */
+  const endExtension = useCallback(() => {
+    const ended = extensionRef.current;
+    extensionRef.current = null;
+    ended?.session.dispose();
   }, []);
+
+  const setTransport = useCallback(
+    (next: QrlTransport | null, extensionRdns?: string) => {
+      if (next !== "extension") endExtension();
+      kindRef.current = next;
+      setKind(next);
+      setRdns(
+        next === "relay" ? QRL_CONNECT_RDNS : next === "extension" ? (extensionRdns ?? null) : null,
+      );
+      // A reload of this tab restores a connected or locked extension. Every
+      // other transport change forgets it; the relay restores from the SDK's
+      // stored session.
+      rememberInjectedWallet("qrl", next === "extension" ? (extensionRdns ?? null) : null);
+    },
+    [endExtension],
+  );
 
   const sdk = useCallback((): QRLConnect => {
     if (!sdkRef.current) {
@@ -159,7 +206,6 @@ export function useQrlWallet() {
     const retirement = (async (): Promise<unknown> => {
       try {
         await sdk().disconnect();
-        extensionRef.current = null;
         userDisconnectedRef.current = false;
         wasConnectedRef.current = false;
         setTransport(null);
@@ -284,7 +330,6 @@ export function useQrlWallet() {
         if (!attemptIsCurrent() || !relayResetGuardRef.current.isCurrent(resetGeneration)) {
           return;
         }
-        extensionRef.current = null;
         setTransport("relay");
         userDisconnectedRef.current = false;
         wasConnectedRef.current = false;
@@ -431,51 +476,90 @@ export function useQrlWallet() {
   /** Header button: open the wallet picker (re-poll announcements first). */
   const connect = useCallback(() => {
     // The user takes over the choice: a restore still waiting for its answer
-    // connects nothing.
-    restoreGenerationRef.current += 1;
+    // connects nothing. A connected or locked extension and a request that
+    // waits in the extension stay until another wallet is chosen.
+    if (
+      kindRef.current !== "extension" &&
+      !connectionAttemptGuardRef.current.isPending("extension")
+    ) {
+      endExtension();
+    }
     setError(null);
     window.dispatchEvent(new Event("eip6963:requestProvider"));
     setPickerOpen(true);
-  }, []);
+  }, [endExtension]);
 
   const closePicker = useCallback(() => setPickerOpen(false), []);
 
-  /** Makes an injected QRL extension the active transport for its account. */
-  const activateExtension = useCallback(
-    (detail: Eip6963Detail, accounts: unknown) => {
-      const first = requireQrlAccount(accounts);
-      extensionRef.current = detail.provider;
-      setTransport("extension", detail.info.rdns);
-      setAccount(first);
-      setStatus("connected");
-      setError(null);
-      if (!wiredExtensionProvidersRef.current.has(detail.provider)) {
-        wiredExtensionProvidersRef.current.add(detail.provider);
-        detail.provider.on?.("accountsChanged", (accs) => {
-          if (kindRef.current !== "extension" || extensionRef.current !== detail.provider) {
-            return;
-          }
-          if (isArray(accs) && accs.length === 0) {
-            extensionRef.current = null;
-            setTransport(null);
-            setAccount(null);
-            setStatus("disconnected");
-            return;
-          }
-          try {
-            setAccount(requireQrlAccount(accs));
-          } catch (err) {
-            extensionRef.current = null;
-            setTransport(null);
-            setAccount(null);
-            setStatus("disconnected");
-            setError(errorMessage(err));
-          }
-        });
+  /** Shows what the extension's session reports. */
+  const followExtension = useCallback(
+    (detail: Eip6963Detail, state: ExtensionSessionState) => {
+      // Nothing is decided while the extension is asked.
+      if (state.status === "pending") return;
+      if (state.status === "connected") {
+        try {
+          const next = requireQrlAccount(state.accounts);
+          setTransport("extension", detail.info.rdns);
+          setAccount(next);
+          setStatus("connected");
+          setError(null);
+          setPickerOpen(false);
+          return;
+        } catch (err) {
+          setError(errorMessage(err));
+        }
+      } else if (state.status === "locked") {
+        setTransport("extension", detail.info.rdns);
+        setAccount(null);
+        setStatus("locked");
+        return;
+      } else if (state.error !== null && state.error.operation !== "restore") {
+        // A check after a reload that fails forgets the extension without a message.
+        setError(state.error.message);
       }
+      setTransport(null);
+      setAccount(null);
+      setStatus("disconnected");
     },
     [setTransport],
   );
+
+  /** Starts a session with the extension; it replaces the one before. */
+  const openExtension = useCallback(
+    (detail: Eip6963Detail): ExtensionSession => {
+      endExtension();
+      const session = createExtensionSession(sessionProvider(detail.provider), {
+        validateAccount: isQrlAddress,
+        onStateChange: (state) => followExtension(detail, state),
+      });
+      extensionRef.current = { provider: detail.provider, session };
+      return session;
+    },
+    [endExtension, followExtension],
+  );
+
+  useEffect(() => endExtension, [endExtension]);
+
+  // The unlock reaches the page as an account event. Some wallets send no
+  // events, and none tells a page that its permission went during the lock, so
+  // a locked wallet is asked again whenever the person comes back to the page.
+  useEffect(() => {
+    if (status !== "locked") return;
+    const lookAgain = async () => {
+      const extension = extensionRef.current;
+      if (extension === null || document.visibilityState === "hidden") return;
+      if (!(await answersAgain(extension.provider))) return;
+      // An event may have brought the account while the wallet was asked.
+      if (extension.session.getState().status === "locked") await extension.session.restore();
+    };
+    const onReturn = () => void lookAgain();
+    window.addEventListener("focus", onReturn);
+    document.addEventListener("visibilitychange", onReturn);
+    return () => {
+      window.removeEventListener("focus", onReturn);
+      document.removeEventListener("visibilitychange", onReturn);
+    };
+  }, [status]);
 
   /** Connect the wallet the user clicked in the picker. */
   const connectWallet = useCallback(
@@ -486,7 +570,6 @@ export function useQrlWallet() {
       if (relayResetGuardRef.current.active) return;
       const attemptGeneration = connectionAttemptGuardRef.current.begin(selectionKind);
       if (attemptGeneration === null) return;
-      restoreGenerationRef.current += 1;
       setPickerOpen(false);
       if (selectionKind === "relay") {
         try {
@@ -508,65 +591,21 @@ export function useQrlWallet() {
         return;
       }
       try {
-        const activation = await activateExtensionAfterRelayRetirement(
-          retireRelay,
-          async () => {
-            if (!connectionAttemptGuardRef.current.isCurrent(attemptGeneration)) {
-              throw new Error("Wallet connection attempt changed");
-            }
-            return detail.provider.request({
-              method: "qrl_requestAccounts",
-            });
-          },
-          (accounts) => {
-            if (!connectionAttemptGuardRef.current.isCurrent(attemptGeneration)) {
-              throw new Error("Wallet connection attempt changed");
-            }
-            activateExtension(detail, accounts);
-          },
-        );
-
+        // Every relay session is retired before the extension is asked.
+        const retirementError = await retireRelay();
         if (!connectionAttemptGuardRef.current.isCurrent(attemptGeneration)) return;
-        if (!activation.ok) {
-          const message = `Could not retire relay session: ${errorMessage(activation.retirementError)}`;
+        if (retirementError !== null) {
+          const message = `Could not retire relay session: ${errorMessage(retirementError)}`;
           setError(message);
           setStatusDetail(message);
           return;
         }
-      } catch (err) {
-        if (connectionAttemptGuardRef.current.isCurrent(attemptGeneration)) {
-          setError(errorMessage(err));
-        }
+        await openExtension(detail).connect();
       } finally {
         connectionAttemptGuardRef.current.finish(attemptGeneration);
       }
     },
-    [activateExtension, retireRelay, showPairing],
-  );
-
-  // Reconnects the extension this tab had connected before a reload. The
-  // probe is the one createExtensionSession's restore() sends in
-  // @qrlwallet/connect-ui: qrl_accounts never opens a prompt and answers with
-  // the accounts the extension already shares with this site. A locked
-  // extension or a withdrawn grant shares none, so the page stays
-  // disconnected and forgets the extension without a message.
-  const restoreExtension = useCallback(
-    async (detail: Eip6963Detail) => {
-      const generation = ++restoreGenerationRef.current;
-      const stillIdle = () =>
-        generation === restoreGenerationRef.current &&
-        kindRef.current === null &&
-        !connectionAttemptGuardRef.current.isPending() &&
-        !relayResetGuardRef.current.active;
-      try {
-        const accounts = await detail.provider.request({ method: "qrl_accounts" });
-        if (stillIdle()) activateExtension(detail, accounts);
-      } catch {
-        // No shared account, or a failed check.
-        if (stillIdle()) rememberInjectedWallet("qrl", null);
-      }
-    },
-    [activateExtension],
+    [openExtension, retireRelay, showPairing],
   );
 
   // One restore per load, once the remembered extension announces itself. As
@@ -587,15 +626,11 @@ export function useQrlWallet() {
     ) {
       return;
     }
-    void restoreExtension(detail);
-  }, [announced, extensionRestore, pickerOpen, restoreExtension, sdk]);
-
-  useEffect(
-    () => () => {
-      restoreGenerationRef.current += 1;
-    },
-    [],
-  );
+    // The check never opens a prompt: qrl_accounts answers with the accounts
+    // the extension already shares with this site. A locked extension shares
+    // none until its unlock; a withdrawn grant ends the session.
+    void openExtension(detail).restore();
+  }, [announced, extensionRestore, openExtension, pickerOpen, sdk]);
 
   // Explicit reset: tears down the existing relay pairing and rotates
   // channel/keys. Relay-only concept.
@@ -635,11 +670,9 @@ export function useQrlWallet() {
     if (relayResetGuardRef.current.active || connectionAttemptGuardRef.current.isPending()) {
       return;
     }
-    restoreGenerationRef.current += 1;
     if (kindRef.current === "extension") {
       // No standard revoke call for injected providers; forget the local
       // selection, same convention as the ETH leg.
-      extensionRef.current = null;
       userDisconnectedRef.current = false;
       wasConnectedRef.current = false;
       setTransport(null);
@@ -665,7 +698,7 @@ export function useQrlWallet() {
       const authorizedRequest = bindAuthorizedMessageSigner(args, account);
       const send = (): Promise<unknown> => {
         if (kindRef.current === "extension") {
-          const provider = extensionRef.current;
+          const provider = extensionRef.current?.provider;
           if (!provider) throw new Error("QRL extension not connected");
           return provider.request(authorizedRequest);
         }

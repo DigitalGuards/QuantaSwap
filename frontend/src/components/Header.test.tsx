@@ -35,6 +35,32 @@ describe("Header connected-wallet identities", () => {
     expect(qrlLink.textContent).not.toContain(QRL_ADDRESS);
   });
 
+  it("says that the QRL wallet is locked and keeps both ways out", () => {
+    const onConnectQrl = vi.fn();
+    const onDisconnectQrl = vi.fn();
+    render(
+      <MemoryRouter>
+        <Header
+          ethAccount={null}
+          onConnectEth={vi.fn()}
+          onDisconnectEth={vi.fn()}
+          qrlAccount={null}
+          qrlStatus="locked"
+          onConnectQrl={onConnectQrl}
+          onDisconnectQrl={onDisconnectQrl}
+        />
+      </MemoryRouter>,
+    );
+
+    const locked = screen.getByRole("button", { name: "QRL wallet locked. Choose a wallet" });
+    expect(locked.textContent).toContain("QRL wallet locked");
+    fireEvent.click(locked);
+    expect(onConnectQrl).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole("button", { name: "Disconnect QRL wallet" }));
+    expect(onDisconnectQrl).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("button", { name: "Connect ETH wallet" })).toBeTruthy();
+  });
+
   it("shows the Swap, How it works and Makers & takers navigation links and toggles the day/night switch", () => {
     const onToggleTheme = vi.fn();
     render(

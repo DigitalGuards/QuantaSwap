@@ -96,6 +96,16 @@ export default function App() {
         </div>
       ) : null}
 
+      {qrl.status === "locked" ? (
+        <div
+          role="status"
+          className="border-b border-border bg-muted/40 px-4 py-2 text-center text-sm text-foreground"
+        >
+          {qrl.approvalWallet?.name ?? "Your QRL wallet"} is locked. Open it from the browser
+          toolbar and unlock it. This page then connects again by itself.
+        </div>
+      ) : null}
+
       <main className="mx-auto w-full max-w-5xl flex-1 px-4">
         <Routes>
           <Route
