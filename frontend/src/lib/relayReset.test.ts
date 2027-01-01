@@ -1,6 +1,5 @@
 import { describe, expect, it } from "vitest";
 import {
-  activateExtensionAfterRelayRetirement,
   ChannelTaskGuard,
   ConnectionAttemptGuard,
   RelayResetGuard,
@@ -57,67 +56,6 @@ describe("relay reset event generation", () => {
     expect(guard.isCurrent(relay as number)).toBe(true);
     guard.invalidate();
     expect(guard.isCurrent(relay as number)).toBe(false);
-  });
-
-  it("retires relay state before extension approval and activation", async () => {
-    const order: string[] = [];
-    const result = await activateExtensionAfterRelayRetirement(
-      async () => {
-        order.push("retire relay");
-        return null;
-      },
-      async () => {
-        order.push("request approval");
-        return ["account"];
-      },
-      (accounts) => {
-        order.push("activate extension");
-        return accounts[0];
-      },
-    );
-
-    expect(order).toEqual(["retire relay", "request approval", "activate extension"]);
-    expect(result).toEqual({ ok: true, value: "account" });
-  });
-
-  it("blocks extension approval and activation when relay retirement fails", async () => {
-    const retirementError = new Error("relay still live");
-    let requested = false;
-    let activated = false;
-    const result = await activateExtensionAfterRelayRetirement(
-      async () => retirementError,
-      async () => {
-        requested = true;
-        return ["account"];
-      },
-      () => {
-        activated = true;
-      },
-    );
-
-    expect(requested).toBe(false);
-    expect(activated).toBe(false);
-    expect(result).toEqual({ ok: false, retirementError });
-  });
-
-  it("does not activate extension transport after rejected approval", async () => {
-    const order: string[] = [];
-    await expect(
-      activateExtensionAfterRelayRetirement(
-        async () => {
-          order.push("retire relay");
-          return null;
-        },
-        async () => {
-          order.push("request approval");
-          throw new Error("user rejected");
-        },
-        () => {
-          order.push("activate extension");
-        },
-      ),
-    ).rejects.toThrow("user rejected");
-    expect(order).toEqual(["retire relay", "request approval"]);
   });
 
   it("deduplicates authorization per channel without blocking a replacement", async () => {

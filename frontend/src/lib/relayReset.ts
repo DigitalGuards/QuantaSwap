@@ -40,22 +40,6 @@ export function shouldIgnoreRelayResetEvent(
 
 export type WalletConnectionKind = "relay" | "extension";
 
-export type ExtensionActivationResult<T> =
-  { ok: true; value: T } | { ok: false; retirementError: unknown };
-
-/** Retire every relay session before requesting and activating an extension. */
-export async function activateExtensionAfterRelayRetirement<TAccounts, TResult>(
-  retireRelay: () => Promise<unknown>,
-  requestAccounts: () => Promise<TAccounts>,
-  activate: (accounts: TAccounts) => TResult | Promise<TResult>,
-): Promise<ExtensionActivationResult<TResult>> {
-  const retirementError = await retireRelay();
-  if (retirementError !== null) return { ok: false, retirementError };
-
-  const accounts = await requestAccounts();
-  return { ok: true, value: await activate(accounts) };
-}
-
 /** Serializes picker selections and generation-binds their async results. */
 export class ConnectionAttemptGuard {
   private generation = 0;
